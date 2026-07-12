@@ -127,6 +127,14 @@ fn log(args: LogArgs) -> Result<()> {
 async fn check(args: CheckArgs) -> Result<()> {
     let url = config::interpolate_env(&args.upstream)?;
     let cfg = config::parse_pg_url(&url)?;
+
+    if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
+        println!("✗ transaction-mode pooling: {reason}");
+        println!("  dbshield's read-only guard cannot be enforced there.");
+        println!("  Use session mode — for Supabase, port 5432 instead of 6543.");
+        anyhow::bail!("transaction-mode pooling detected");
+    }
+
     println!(
         "connecting to {}:{}/{} as {} ...",
         cfg.host, cfg.port, cfg.database, cfg.user
@@ -177,6 +185,14 @@ async fn check(args: CheckArgs) -> Result<()> {
         tables.len(),
         user_tables
     );
+    match proxy::preflight::probe(&cfg, proxy::preflight::DEFAULT_PROBE_ITERATIONS).await? {
+        Some(reason) => {
+            println!("✗ transaction-mode pooling: {reason}");
+            println!("  Use a direct connection or session-mode pooling.");
+            anyhow::bail!("transaction-mode pooling detected");
+        }
+        None => println!("✓ no transaction pooling detected (best-effort probe)"),
+    }
     println!("all checks passed");
     Ok(())
 }
