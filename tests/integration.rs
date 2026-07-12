@@ -385,6 +385,64 @@ async fn discard_all_extended_reapplies_guards() {
     );
 }
 
+// A client that pipelines a second batch past DISCARD ALL's Sync — without
+// waiting for DISCARD ALL's ReadyForQuery — must be refused, not silently
+// desynced. Guard re-application reads upstream out-of-band until the next
+// ReadyForQuery; a pipelined batch already in flight would have its responses
+// swallowed by that reader, desyncing response routing (a later masked SELECT
+// could be relayed with stale mask state). Deny-by-default: the pipelined
+// statement gets a protocol_violation error and the session is torn down.
+#[tokio::test]
+async fn discard_all_pipelined_batch_is_refused() {
+    let env = start_env(|_s| {}).await;
+
+    // Extended protocol: prepare both statements first (serialized), then
+    // poll both executions concurrently — tokio-postgres enqueues both
+    // Bind/Execute/Sync batches in the same poll cycle, so the SELECT's
+    // batch is flushed behind DISCARD ALL's Sync before DISCARD ALL's
+    // ReadyForQuery can come back.
+    let client = through_proxy(&env).await;
+    let discard_stmt = client.prepare("DISCARD ALL").await.unwrap();
+    let select_stmt = client.prepare("SELECT 1").await.unwrap();
+    let (discard, pipelined) = tokio::join!(
+        client.execute(&discard_stmt, &[]),
+        client.query_one(&select_stmt, &[]),
+    );
+    // DISCARD ALL itself completed upstream; the pipelined statement is the
+    // one refused.
+    discard.expect("DISCARD ALL itself should complete");
+    let err = pipelined.expect_err("pipelined statement must be refused");
+    assert_eq!(
+        err.code(),
+        Some(&SqlState::PROTOCOL_VIOLATION),
+        "expected fail-closed protocol_violation, got: {err:?}"
+    );
+    assert!(db_msg(&err).contains("DISCARD ALL"), "{}", db_msg(&err));
+    // The session is torn down (fail closed), not left desynced.
+    assert!(
+        client.query_one("SELECT 2", &[]).await.is_err(),
+        "session must be torn down after a pipelined DISCARD ALL batch"
+    );
+
+    // Same gate through the simple protocol (two Query messages in one flush).
+    let client2 = through_proxy(&env).await;
+    let (discard, pipelined) = tokio::join!(
+        client2.simple_query("DISCARD ALL"),
+        client2.simple_query("SELECT 1"),
+    );
+    discard.expect("DISCARD ALL itself should complete");
+    let err = pipelined.expect_err("pipelined statement must be refused");
+    assert_eq!(
+        err.code(),
+        Some(&SqlState::PROTOCOL_VIOLATION),
+        "expected fail-closed protocol_violation, got: {err:?}"
+    );
+    assert!(
+        client2.simple_query("SELECT 2").await.is_err(),
+        "session must be torn down after a pipelined DISCARD ALL batch"
+    );
+}
+
 // ===========================================================================
 // M3: audit log — every statement exactly once
 // ===========================================================================

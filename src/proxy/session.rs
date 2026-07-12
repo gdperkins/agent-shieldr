@@ -1235,6 +1235,37 @@ impl Session {
         }
 
         if reapply {
+            // Guard re-application reads upstream out-of-band until the next
+            // ReadyForQuery. A well-behaved client serializes around DISCARD
+            // ALL (waits for this ReadyForQuery before sending more), so the
+            // expect queue is empty here. If it is NOT empty, the client
+            // pipelined another batch past DISCARD ALL's Sync — that batch is
+            // already in flight upstream and its responses would be swallowed
+            // by the guard reader, desyncing response routing (a later masked
+            // SELECT could be relayed with stale mask state). Fail closed:
+            // complete the DISCARD ALL (relay its ReadyForQuery), refuse the
+            // pipelined work with an error, and tear the session down.
+            //
+            // SQLSTATE 08P01 protocol_violation: the client broke a wire-level
+            // requirement of the proxy, and class 08 (connection exception)
+            // matches the connection being closed — this is not a statement
+            // policy rejection (42501) or a transaction-state error (25xxx).
+            if !self.expect.is_empty() {
+                self.send_client(&frame.to_bytes()).await?;
+                let err = build_error_response(
+                    "08P01",
+                    "dbshield: pipelining statements immediately after DISCARD ALL is not \
+                     supported; wait for its ReadyForQuery before sending more",
+                    None,
+                );
+                self.send_client(&err).await?;
+                self.audit_rejected(
+                    "<pipelined batch after DISCARD ALL>",
+                    "Pipeline",
+                    "statements pipelined past DISCARD ALL's Sync; session closed (fail closed)",
+                );
+                bail!("client pipelined past DISCARD ALL's Sync; failing closed");
+            }
             self.reapply_guards().await?;
         }
 

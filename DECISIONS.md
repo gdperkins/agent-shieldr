@@ -117,6 +117,20 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   the shared ReadyForQuery handler, so both protocols re-apply guards
   identically. Regression: `discard_all_extended_reapplies_guards` in
   `tests/integration.rs`.
+- **Pipelining past `DISCARD ALL`'s Sync fails closed.** Guard re-application
+  issues the guard SQL out-of-band and consumes upstream responses up to the
+  next ReadyForQuery. That is correct for clients that serialize around
+  `DISCARD ALL` (wait for its ReadyForQuery before sending more — what every
+  standard driver does in normal use). A client that pipelines another batch
+  past `DISCARD ALL`'s Sync would have that batch's responses swallowed by the
+  guard reader, desyncing response routing — a later masked SELECT could be
+  relayed with stale mask state. The ReadyForQuery handler refuses that
+  interleaving instead: if the response-routing queue is non-empty when guard
+  re-application is due, the client receives SQLSTATE 08P01
+  (protocol_violation) and the session is torn down. Deny-by-default: refuse
+  the rare interleaving rather than serve with possibly-degraded masking.
+  Regression: `discard_all_pipelined_batch_is_refused` in
+  `tests/integration.rs`.
 
 ## Operational / production
 
@@ -146,12 +160,6 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   is resolved once; a proxy left running across midnight keeps writing to the
   start day's file. Use an external rotator (logrotate with `copytruncate`) or
   restart daily if calendar-based files matter.
-- **`reapply_guards` reads upstream out-of-band.** Re-applying guards after
-  `DISCARD ALL` issues the guard SQL and consumes its responses directly rather
-  than through the `Expect` queue. This is correct for clients that serialize
-  simple queries (wait for ReadyForQuery before the next), which all standard
-  drivers do; a client that pipelines a query immediately after `DISCARD ALL`
-  without waiting could have that query's response consumed by the guard reader.
 
 ## Pooler preflight (Supabase)
 
