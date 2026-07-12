@@ -12,6 +12,9 @@
 //!   3. `Upstream::verify_guards` — per-session read-back (client_side.rs).
 
 use crate::config::UpstreamConfig;
+use crate::errors::DbShieldError;
+use anyhow::{bail, Context, Result};
+use std::time::Duration;
 
 /// Read-back iterations for the startup probe. Tests raise this for
 /// near-certain detection against a live transaction pooler.
@@ -70,6 +73,105 @@ pub fn verdict(samples: &[ProbeSample]) -> Option<String> {
         }
     }
     None
+}
+
+/// One statement per read-back = one transaction per read-back under a
+/// transaction pooler, which is exactly the reassignment boundary we probe.
+const PROBE_SQL: &str = "SELECT current_setting('default_transaction_read_only'), \
+     current_setting('statement_timeout'), pg_backend_pid()::text";
+
+/// Behavioral startup probe. Sets the read-only guard plus a sentinel
+/// statement_timeout on a throwaway connection, then reads them back across
+/// separate statements while a second "churn" connection competes for pooled
+/// backends. On a pinned backend (direct connection or session pooling) the
+/// settings persist by definition, so any mismatch proves transaction
+/// pooling — false positives are impossible.
+///
+/// A churn-connection failure only degrades the probe (common legitimate
+/// condition: max_connections pressure). Errors on the probe connection
+/// itself are returned as `Err` — control queries never legitimately fail,
+/// so the caller fails closed.
+pub async fn probe(cfg: &UpstreamConfig, iterations: usize) -> Result<Option<String>> {
+    tokio::time::timeout(Duration::from_secs(30), probe_inner(cfg, iterations))
+        .await
+        .context("pooler probe timed out after 30s")?
+}
+
+async fn probe_inner(cfg: &UpstreamConfig, iterations: usize) -> Result<Option<String>> {
+    let mut conn = super::upstream::connect(cfg)
+        .await
+        .context("opening probe connection")?;
+    conn.simple_query(&format!(
+        "SET default_transaction_read_only = on; SET statement_timeout = {SENTINEL_TIMEOUT_MS};"
+    ))
+    .await
+    .context("applying probe sentinels")?;
+
+    let churn = match super::upstream::connect(cfg).await {
+        Ok(mut c) => Some(tokio::spawn(async move {
+            while c.simple_query("SELECT 1").await.is_ok() {}
+        })),
+        Err(e) => {
+            tracing::warn!(error = %e, "churn connection failed; running degraded probe");
+            None
+        }
+    };
+
+    let mut samples = Vec::with_capacity(iterations);
+    let mut failure: Option<anyhow::Error> = None;
+    for _ in 0..iterations {
+        match conn.simple_query(PROBE_SQL).await {
+            Ok(rows) => match parse_sample(&rows) {
+                Some(s) => samples.push(s),
+                None => {
+                    failure = Some(anyhow::anyhow!("probe query returned a malformed row"));
+                    break;
+                }
+            },
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if let Some(task) = churn {
+        task.abort();
+    }
+    if let Some(e) = failure {
+        return Err(e.context("probe read-back failed"));
+    }
+    Ok(verdict(&samples))
+}
+
+fn parse_sample(rows: &[Vec<Option<String>>]) -> Option<ProbeSample> {
+    let row = rows.first()?;
+    Some(ProbeSample {
+        read_only: row.first()?.clone()?,
+        statement_timeout: row.get(1)?.clone()?,
+        backend_pid: row.get(2)?.clone()?,
+    })
+}
+
+/// Heuristic, then probe. `Err` means: refuse to serve this upstream.
+pub async fn ensure_session_safe(cfg: &UpstreamConfig, iterations: usize) -> Result<()> {
+    let refusal = |reason: String| {
+        DbShieldError::TransactionPooling(format!(
+            "transaction-mode pooling detected ({reason}): dbshield's read-only guard \
+             cannot be enforced. Use a direct connection or session-mode pooling — \
+             for Supabase, port 5432 instead of 6543."
+        ))
+    };
+    if let Some(reason) = known_transaction_pooler(cfg) {
+        bail!(refusal(reason));
+    }
+    if let Some(reason) = probe(cfg, iterations)
+        .await
+        .context("pooler probe failed")?
+    {
+        bail!(refusal(reason));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
