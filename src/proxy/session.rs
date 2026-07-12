@@ -153,6 +153,10 @@ pub struct Session {
     mask_totals: HashMap<(String, String), u64>,
     /// The catalog was already refreshed once this session.
     refreshed_catalog: bool,
+    /// A DISCARD ALL executed via the extended protocol wiped the session
+    /// state upstream; guards must be re-applied at the next ReadyForQuery.
+    /// (The simple-protocol path carries this on `SimpleCtx` instead.)
+    pending_reapply: bool,
 }
 
 impl Session {
@@ -184,6 +188,7 @@ impl Session {
             txn_status: b'I',
             mask_totals: HashMap::new(),
             refreshed_catalog: false,
+            pending_reapply: false,
         }
     }
 
@@ -980,6 +985,12 @@ impl Session {
         if let Some(portal) = self.portals.get_mut(&ctx.portal) {
             portal.rows_total += ctx.rows;
         }
+        // A DISCARD ALL run through the extended protocol resets the upstream
+        // session (including default_transaction_read_only): re-apply guards
+        // at the next ReadyForQuery, exactly as the simple-protocol path does.
+        if ctx.info.reapply_guards && failure.is_none() {
+            self.pending_reapply = true;
+        }
         self.apply_cursor_bookkeeping(&ctx.info, ctx.rows);
 
         let masks = ctx.masks.clone().flatten();
@@ -1197,14 +1208,15 @@ impl Session {
         self.txn_status = status;
         self.upstream_errored = false;
 
-        let mut reapply = false;
+        // An extended-protocol DISCARD ALL sets this when its Execute finished.
+        let mut reapply = std::mem::take(&mut self.pending_reapply);
         match self.expect.front() {
             Some(Expect::Sync) => {
                 self.expect.pop_front();
             }
             Some(Expect::SimpleQuery(_)) => {
                 if let Some(Expect::SimpleQuery(mut ctx)) = self.expect.pop_front() {
-                    reapply = ctx.reapply_guards_flag;
+                    reapply |= ctx.reapply_guards_flag;
                     if !ctx.errored {
                         // Statements that never produced CommandComplete
                         // (e.g. an empty query string).

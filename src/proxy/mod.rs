@@ -262,15 +262,42 @@ impl Proxy {
         self.shared.clone()
     }
 
+    /// Accepts connections until the listener fails fatally. Equivalent to
+    /// `run_until` with a future that never resolves.
     pub async fn run(self) -> Result<()> {
+        self.run_until(std::future::pending::<()>()).await
+    }
+
+    /// Accepts connections until `shutdown` resolves, then stops accepting and
+    /// returns. In-flight connections are left to finish on their own tasks.
+    pub async fn run_until(self, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+        tokio::pin!(shutdown);
         loop {
-            let (socket, peer) = self.listener.accept().await?;
-            let shared = self.shared.clone();
-            tokio::spawn(async move {
-                if let Err(e) = client_side::serve_connection(socket, peer, shared).await {
-                    tracing::debug!(%peer, error = %e, "connection ended with error");
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((socket, peer)) => {
+                        let shared = self.shared.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = client_side::serve_connection(socket, peer, shared).await
+                            {
+                                tracing::debug!(%peer, error = %e, "connection ended with error");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        // A per-connection accept error (EMFILE/ENFILE from fd
+                        // exhaustion, ECONNABORTED, ...) must not tear down the
+                        // whole proxy. Log it, pause briefly to avoid a hot spin
+                        // on a persistent error, and keep serving.
+                        tracing::warn!(error = %e, "accept failed; continuing to listen");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                },
+                _ = &mut shutdown => {
+                    tracing::info!("shutdown signal received; no longer accepting connections");
+                    return Ok(());
                 }
-            });
+            }
         }
     }
 }

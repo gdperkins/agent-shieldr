@@ -30,6 +30,9 @@ fn main() -> Result<()> {
 async fn run(args: RunArgs) -> Result<()> {
     let settings = config::resolve(&args)?;
     let audit = audit::spawn_writer(&settings.audit_path).await?;
+    // Retained across the proxy's lifetime so the audit log can be drained on
+    // shutdown even though `audit` itself is moved into the proxy.
+    let audit_drain = audit.clone();
     let listen = settings.listen;
     let dbname = settings.upstream.database.clone();
 
@@ -45,7 +48,38 @@ async fn run(args: RunArgs) -> Result<()> {
         addr.port(),
         dbname
     );
-    proxy.run().await
+
+    let result = proxy.run_until(shutdown_signal()).await;
+    // Drain buffered audit events to disk before exiting, so a graceful
+    // shutdown never loses the tail of the audit trail.
+    audit_drain.flush().await;
+    result
+}
+
+/// Resolves on Ctrl-C (SIGINT) or, on Unix, SIGTERM — the signals a process
+/// manager (systemd, Docker, k8s) uses to request a graceful stop.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 fn print_banner(settings: &config::Settings) {

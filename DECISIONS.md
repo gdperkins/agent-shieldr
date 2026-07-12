@@ -98,6 +98,60 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   (matches libpq semantics); `verify-ca`/`verify-full` load native roots and
   verify. Client→proxy is always plaintext trust auth on loopback only;
   non-loopback binds are refused without `--allow-remote`.
+- **`verify-ca` also verifies the hostname** (rustls's webpki verifier checks
+  the SAN/CN against the connection host, which libpq's `verify-ca` does not —
+  only `verify-full` does). This is stricter than libpq and fails *closed*
+  (a valid chain with a mismatched hostname is rejected). Deny-by-default: use
+  `require` if you want encryption without any certificate checking, or ensure
+  the server certificate covers the host you connect to.
+
+## Session guards / read-only durability
+
+- **`DISCARD ALL` re-applies the session guards on both protocols.** `DISCARD
+  ALL` runs `RESET ALL`, which reverts `default_transaction_read_only` to the
+  server default (typically `off`) — dropping layer 2 for the rest of the
+  session. The simple-protocol path re-applied guards at ReadyForQuery; the
+  extended protocol (Parse/Bind/Execute) did **not**, so an agent could issue
+  `DISCARD ALL` as a prepared statement and silently disable read-only
+  enforcement. Fixed: `finish_execute` sets a `pending_reapply` flag honored by
+  the shared ReadyForQuery handler, so both protocols re-apply guards
+  identically. Regression: `discard_all_extended_reapplies_guards` in
+  `tests/integration.rs`.
+
+## Operational / production
+
+- **Graceful shutdown drains the audit log.** On SIGINT/SIGTERM the proxy stops
+  accepting new connections and the audit channel is drained + fsynced before
+  the process exits (`AuditHandle::flush`, a FIFO barrier through the writer
+  channel), so the tail of the audit trail is never lost on a clean stop.
+  In-flight connections are not forcibly awaited; their already-emitted events
+  are still flushed because they were queued before the barrier.
+- **The audit writer batches fsyncs.** It writes the event that woke it, drains
+  everything already queued, then fsyncs once — per-statement durability when
+  idle, without an fsync per line under load.
+- **A failed `accept()` no longer kills the proxy.** Transient per-connection
+  accept errors (`EMFILE`/`ENFILE` under fd pressure, `ECONNABORTED`, …) are
+  logged and skipped after a short pause instead of propagating out of the
+  listener loop and terminating the whole proxy.
+
+## Known limitations (post-audit, not yet addressed)
+
+- **No connection cap or idle timeout.** Every accepted client gets one
+  dedicated upstream connection held for the session's lifetime. The listener
+  now survives fd exhaustion (above), but there is no upper bound on concurrent
+  sessions and no idle-session reaper. Acceptable for the intended single-agent
+  loopback deployment; a multi-tenant deployment should add a `Semaphore` cap
+  and a read/idle timeout.
+- **The audit filename's date is fixed at startup.** `dbshield-YYYY-MM-DD.jsonl`
+  is resolved once; a proxy left running across midnight keeps writing to the
+  start day's file. Use an external rotator (logrotate with `copytruncate`) or
+  restart daily if calendar-based files matter.
+- **`reapply_guards` reads upstream out-of-band.** Re-applying guards after
+  `DISCARD ALL` issues the guard SQL and consumes its responses directly rather
+  than through the `Expect` queue. This is correct for clients that serialize
+  simple queries (wait for ReadyForQuery before the next), which all standard
+  drivers do; a client that pipelines a query immediately after `DISCARD ALL`
+  without waiting could have that query's response consumed by the guard reader.
 
 ## Dependencies
 

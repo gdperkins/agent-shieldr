@@ -334,6 +334,56 @@ async fn m2_policy_end_to_end() {
     assert_eq!(val, "on");
 }
 
+// Regression: DISCARD ALL run through the *extended* protocol must re-apply
+// the session guards, just as the simple-protocol path does. DISCARD ALL runs
+// RESET ALL, which reverts default_transaction_read_only to the server default
+// (off) — if guards are not re-applied, layer 2 is silently disabled for the
+// rest of the session, so a side-effectful function the classifier can't see
+// would no longer be caught.
+#[tokio::test]
+async fn discard_all_extended_reapplies_guards() {
+    let env = start_env(|_s| {}).await;
+    let admin = direct(&env).await;
+    admin
+        .batch_execute(
+            "CREATE TABLE dd (x int); INSERT INTO dd VALUES (1);
+             CREATE FUNCTION del_dd() RETURNS void LANGUAGE sql AS 'DELETE FROM dd';",
+        )
+        .await
+        .unwrap();
+
+    let client = through_proxy(&env).await;
+
+    // DISCARD ALL via the extended protocol (Parse/Bind/Execute).
+    client.execute("DISCARD ALL", &[]).await.unwrap();
+
+    // Layer 2 must still be in force.
+    let val: String = client
+        .query_one("SHOW default_transaction_read_only", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(val, "on", "guard lost after extended DISCARD ALL");
+
+    // And a side-effectful function unknown to the blocklist is still stopped
+    // by layer 2 (would silently DELETE if the guard had been lost).
+    let err = client.query("SELECT del_dd()", &[]).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+        "expected layer-2 error after DISCARD ALL, got: {err}"
+    );
+    assert_eq!(
+        admin
+            .query_one("SELECT count(*) FROM dd", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1,
+        "row was deleted — layer 2 was disabled by DISCARD ALL"
+    );
+}
+
 // ===========================================================================
 // M3: audit log — every statement exactly once
 // ===========================================================================
