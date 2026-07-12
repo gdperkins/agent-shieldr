@@ -1,0 +1,182 @@
+# dbshield
+
+A single-binary read-only PostgreSQL proxy for AI coding agents. Point it at
+your real database and hand the agent a `localhost` connection string. The
+agent never sees your credentials and **physically cannot write** to the
+database — writes are blocked by three independent layers, sensitive columns
+are masked in-flight, result sizes are capped, and every statement the agent
+attempts is written to a structured audit log.
+
+```
+agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM──▶ your real PostgreSQL
+```
+
+Zero infrastructure changes: no database extensions, no gateway to deploy, no
+accounts, **no telemetry, ever**.
+
+## Quickstart
+
+```sh
+cargo build --release
+
+# Point dbshield at your real database:
+dbshield "postgres://user:pass@db.internal:5432/app?sslmode=require" \
+  --mask "users.email:email,*.ssn:partial" \
+  --deny-table payments \
+  --max-rows 1000
+```
+
+dbshield prints the connection string to give your agent:
+
+```
+  postgres://agent@127.0.0.1:6432/app
+```
+
+That's it. The agent connects to `127.0.0.1:6432` with no password (trust auth,
+loopback only) and gets a read-only, masked, audited view of your database.
+
+Try the whole thing end to end (needs Docker + `psql`):
+
+```sh
+./scripts/demo.sh
+```
+
+## What it enforces
+
+**Read-only, three independent layers** — a write gets stopped even if one
+layer has a gap:
+
+1. **SQL classification** (`pg_query`, the real PostgreSQL parser): an
+   *allowlist* — `SELECT`/`TABLE`/`VALUES`/`SHOW`/`EXPLAIN`, cursor and
+   transaction control, and a short list of safe `SET` GUCs are allowed;
+   everything else is rejected. `BEGIN` is rewritten to `READ ONLY`.
+2. **Session guard**: `SET default_transaction_read_only = on` on the upstream
+   connection. Catches anything the classifier forwards — e.g. a
+   side-effectful user function the blocklist doesn't know about.
+3. **Optional restricted upstream role**: point `dbshield` at a role that only
+   has `SELECT` for defense in depth (your call, not required).
+
+**Column masking**, applied to result rows on the wire. Origin columns are
+resolved through aliases *and views* via table OID + attnum, so
+`SELECT u.email AS x FROM users u` is still masked. Strategies
+(`null`, `redact`, `partial`, `email`, `hash`) are deterministic per value, so
+`GROUP BY`/joins on a masked column stay consistent.
+
+**Row caps** in two layers: a `LIMIT` is injected into unbounded top-level
+`SELECT`s (AST rewrite + deparse), and a runtime counter cancels the upstream
+query if the cap is exceeded anyway (cursor `FETCH` loops, parameterized
+`LIMIT`, etc.).
+
+**Complete audit log** — append-only JSONL, one row per statement (allowed,
+rewritten, or rejected), written off the data path. View it with
+`dbshield log --tail`.
+
+Both the **simple** and **extended** (Parse/Bind/Execute) protocols are
+enforced — there is no prepared-statement bypass, and pipelined batches keep
+correct error semantics.
+
+## CLI
+
+```
+dbshield <UPSTREAM_URL> [flags]     # start the proxy (default subcommand)
+dbshield run --profile prod         # start from a named profile in the config
+dbshield log [--tail] [--file P]    # pretty-print / follow the audit log
+dbshield check <UPSTREAM_URL>       # connectivity + catalog snapshot test
+dbshield init                       # write a commented dbshield.toml template
+```
+
+Key `run` flags:
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--listen <addr>` | `127.0.0.1:6432` | Agent-facing bind. Non-loopback refused unless `--allow-remote`. |
+| `--mask <rule>[,…]` | — | `table.column`, `schema.table.column`, or `*.column`, each optionally `:null\|redact\|partial\|email\|hash` (default `redact`). Repeatable. |
+| `--deny-table <name>[,…]` | — | Reject any statement referencing the relation (any alias/join/subquery/CTE). Repeatable. |
+| `--max-rows <n>` | `1000` | Row cap per statement. |
+| `--timeout <dur>` | `15s` | Upstream `statement_timeout`. |
+| `--audit <path>` | `./dbshield-YYYY-MM-DD.jsonl` | Audit log location. |
+| `--allow-copy-to` | off | Permit `COPY … TO STDOUT` (inner query still classified, rows capped). Blocked while masking is configured. |
+| `--config <path>` | `./dbshield.toml`, then `~/.config/dbshield/config.toml` | Config file. |
+
+### Config file
+
+`dbshield init` writes a template. CLI flags override profile values, and
+`${ENV_VAR}` interpolation works in `upstream` so credentials stay in the
+environment:
+
+```toml
+[profiles.prod]
+upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
+listen = "127.0.0.1:6432"
+max_rows = 1000
+timeout = "15s"
+deny_tables = ["payments", "audit_log"]
+
+[[profiles.prod.mask]]
+match = "users.email"
+strategy = "email"
+
+[[profiles.prod.mask]]
+match = "*.ssn"
+strategy = "partial"
+```
+
+```sh
+DB_PASSWORD=… dbshield run --profile prod
+```
+
+## Masking strategies
+
+| Strategy | Result | Notes |
+|----------|--------|-------|
+| `null` | SQL `NULL` | |
+| `redact` | `[MASKED]` | default |
+| `partial` | last 4 chars kept, rest `*` (≥4 stars) | short values become all-stars |
+| `email` | `sha256(v)[..8] + "@masked.local"` | deterministic, join-safe |
+| `hash` | full `sha256(v)` hex | deterministic |
+
+`NULL` inputs stay `NULL` regardless of strategy. When a statement touches a
+masked column requested in **binary** format, dbshield rewrites the `Bind`
+result-format section to text so the value can be substituted — and audits the
+rewrite.
+
+## Development
+
+```sh
+just test            # full suite (integration tests need Docker)
+just test-unit       # unit + classifier only, no Docker
+just lint            # cargo fmt --check && cargo clippy -- -D warnings
+just build-musl      # static x86_64-unknown-linux-musl binary
+```
+
+Integration tests use `testcontainers` with the pinned image
+`postgres:16-alpine`; Docker must be running.
+
+## Security invariants
+
+Every item below has a test (`tests/classifier.rs` for the static ones,
+`tests/integration.rs` for the live ones):
+
+`SET default_transaction_read_only = off` · `BEGIN READ WRITE; INSERT …` ·
+`WITH d AS (DELETE … RETURNING *) SELECT …` · prepared-statement `INSERT` ·
+SQL-level `PREPARE`/`EXECUTE` · `EXPLAIN ANALYZE DELETE` · a side-effectful
+function unknown to the blocklist (caught by layer 2) · `COPY … TO STDOUT` ·
+`SET search_path` · deny-listed table via alias/join/subquery/CTE/view ·
+multi-statement `SELECT 1; DROP TABLE …` · `NOTIFY` · masked column in binary
+format · masking through aliases/joins/views · runtime row cap with upstream
+cancel.
+
+## Limitations (v1)
+
+- PostgreSQL only.
+- Read-only only — no write approval workflow.
+- Deny-tables match statement-visible relations; a view whose *base* table is
+  deny-listed is **not** blocked unless the view itself is listed (masking, by
+  contrast, does resolve through views). See `DECISIONS.md`.
+- Masking is not applied inside binary `COPY` streams — `COPY` is blocked while
+  masking is configured.
+- One upstream connection per client connection (no pooling).
+
+## License
+
+MIT

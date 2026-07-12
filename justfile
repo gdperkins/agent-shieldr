@@ -1,0 +1,39 @@
+# dbshield task runner. Install `just`: https://github.com/casey/just
+
+# Run the full test suite (unit + integration; integration needs Docker).
+test:
+    cargo test
+
+# Unit + classifier tests only — no Docker required.
+test-unit:
+    cargo test --lib
+    cargo test --test classifier
+
+# Integration tests (testcontainers, postgres:16-alpine). Docker must run.
+test-integration:
+    cargo test --test integration -- --test-threads=1
+
+# Formatting + linting gate (matches CI).
+lint:
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+
+# Auto-format.
+fmt:
+    cargo fmt
+
+# Release build for the host.
+build:
+    cargo build --release
+
+# Static musl binary (Linux / CI). Needs the target + musl toolchain.
+build-musl:
+    rustup target add x86_64-unknown-linux-musl
+    cargo build --release --target x86_64-unknown-linux-musl
+
+# Everything CI runs, in order.
+ci: lint test
+
+# Run the interactive demo (needs Docker + psql).
+demo:
+    ./scripts/demo.sh

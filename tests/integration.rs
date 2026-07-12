@@ -189,7 +189,7 @@ async fn m1_transparent_proxy_and_layer2_alone() {
 
     // CancelRequest mapping: cancel a long sleep through the proxy.
     let cancel = client.cancel_token();
-    let sleeper = tokio::spawn({ async move { client.simple_query("SELECT pg_sleep(30)").await } });
+    let sleeper = tokio::spawn(async move { client.simple_query("SELECT pg_sleep(30)").await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     cancel.cancel_query(NoTls).await.unwrap();
     let res = tokio::time::timeout(std::time::Duration::from_secs(5), sleeper)

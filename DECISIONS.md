@@ -1,9 +1,92 @@
 # DECISIONS
 
-Ambiguities resolved during implementation, per the PRD's deny-by-default rule.
+Ambiguities resolved during implementation, following the PRD's deny-by-default
+rule (§17): when genuinely ambiguous, choose the more restrictive option.
 
-- **`src/lib.rs` added** (not in the PRD layout): integration tests drive the proxy
-  in-process (spawn listener on an ephemeral port, get the bound address back).
-  `main.rs` stays a thin CLI dispatcher over the library.
-- **Policy engine is an allowlist**: any statement kind not explicitly allowed is
-  rejected, so future/unknown parse-tree node types fail closed rather than open.
+## Architecture
+
+- **`src/lib.rs` added** (not in the PRD layout): integration tests drive the
+  proxy in-process (bind on an ephemeral port, read back the bound address).
+  `main.rs` is a thin CLI dispatcher over the library.
+- **`Settings.layer1_enforce`** (internal, not a CLI flag): lets the
+  integration suite disable the SQL classifier to prove **layer 2**
+  (`default_transaction_read_only`) alone blocks writes (PRD §13.7 / §16 M1
+  gate). Always `true` on every production path.
+- **Backend-message routing via an `Expect` queue**: rather than a mode flag,
+  the session keeps an in-order queue of expected upstream responses. This is
+  the one structure that makes simple protocol, extended protocol, and
+  pipelined batches share the same masking / row-cap / audit logic, and keeps
+  mid-pipeline rejections server-identical (error → discard-until-Sync →
+  ReadyForQuery). Policy rejections are queued as synthetic errors so ordering
+  matches a real server exactly.
+
+## Policy (deny-by-default choices)
+
+- **The classifier is an allowlist.** Any statement kind not explicitly allowed
+  is rejected, so unknown/future parse-tree node types fail closed.
+- **AST fact-gathering walks the serde-JSON form of the parse tree**, not
+  pg_query's built-in `nodes()` iterator. That iterator intentionally skips
+  node types it doesn't care about (e.g. it doesn't descend into `values_lists`
+  or `limit_count`), which would be a blocklist bypass —
+  `VALUES (pg_read_file('…'))` and `LIMIT nextval('s')` are caught only by the
+  exhaustive JSON walk. Tests cover both positions.
+- **Function blocklist additions** beyond the PRD list, same families:
+  `pg_try_advisory_lock*`, `pg_try_advisory_xact_lock*`, `pg_advisory_unlock*`
+  (same lock space as the listed advisory functions). `txid_current` stays
+  allowed per the PRD (read-only).
+- **Fastpath function-call messages (`F`) are rejected** — they invoke a
+  function by OID with no SQL for the classifier to inspect.
+- **Plain `EXPLAIN` still enforces deny-tables and the function blocklist.**
+  Although plain EXPLAIN doesn't execute, surfacing a deny-listed table's plan
+  (row estimates, column names) leaks information, so it's blocked too. Only
+  `EXPLAIN ANALYZE` executes, so its inner statement is fully classified.
+- **`COPY … TO STDOUT` is blocked whenever mask rules are configured**, even
+  with `--allow-copy-to`. `CopyData` streams can't be masked (PRD §3), so
+  allowing COPY would be a masking bypass / exfiltration path.
+- **SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE` are blocked** including
+  read-only ones (e.g. `PREPARE s AS SELECT 1`) — some drivers use SQL-level
+  PREPARE to smuggle statements past Parse inspection, so the whole family is
+  denied. Protocol-level prepared statements (Parse/Bind/Execute) are the
+  supported path and are inspected normally.
+- **Two-phase commit** (`PREPARE TRANSACTION` / `COMMIT PREPARED` /
+  `ROLLBACK PREPARED`) is blocked — it persists transaction state on the
+  server.
+
+## Masking
+
+- **View columns are resolved to base columns by parsing `pg_get_viewdef`.**
+  PostgreSQL reports the *view's* own OID + column number in RowDescription for
+  a view column, not the base table's — so `(view_oid, attnum)` would resolve
+  to the view's column name and a base-table rule (`users.email`) wouldn't
+  match. On catalog snapshot dbshield parses each view/matview definition and,
+  for output columns that are plain base-column references, overrides the
+  `(view_oid, attnum)` entry with the resolved base column. Complex view
+  outputs (expressions, functions) fall back to name-matching or aren't masked
+  — the documented v1 limit.
+- **`possibly_masked` is conservative.** With non-wildcard mask rules, any
+  statement referencing *any* relation flags as possibly-masked (forcing Bind
+  result formats to text), because a referenced relation could be a view over a
+  masked base table whose name doesn't match the rule. The real decision is
+  made later by OID resolution against the actual RowDescription; the extra
+  Bind rewrites are cheap and only happen while masking is enabled.
+- **Unknown-OID fields fall through to name-matching (fail closed).** A field
+  whose table OID isn't in the catalog triggers a one-time catalog refresh; if
+  still unresolved, it's matched by field name and audited as `masked_by_name`,
+  never left unexamined.
+- **`partial` on values ≤4 chars returns all stars** (`****`) rather than
+  revealing the short value.
+
+## Config / TLS
+
+- **`sslmode=require`/`prefer` encrypt but don't verify the certificate**
+  (matches libpq semantics); `verify-ca`/`verify-full` load native roots and
+  verify. Client→proxy is always plaintext trust auth on loopback only;
+  non-loopback binds are refused without `--allow-remote`.
+
+## Dependencies
+
+No dependencies beyond the PRD list plus the utility crates it permits
+(`sha2`, `rand`, `time`, `colored`) and obvious ones (`bytes`, `hex`,
+`serde_json`, `tokio-rustls`, `rustls-native-certs`, `tracing-subscriber`;
+`tempfile` as a dev-dependency). `time` is used instead of `chrono` (the PRD
+allows either).
