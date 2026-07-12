@@ -69,6 +69,15 @@ pub async fn serve_connection(
         }
     };
     upstream.apply_guards(shared.settings.timeout).await?;
+    if let Err(e) = upstream.verify_guards().await {
+        let mut ev = AuditEvent::base(&session_id, "guard_verification_failed");
+        ev.client_addr = Some(peer.to_string());
+        ev.reason = Some(format!("{e:#}"));
+        shared.audit.emit(ev);
+        let err = super::build_error_response("08004", &format!("dbshield: {e:#}"), None);
+        let _ = write_all(&mut socket, &err).await;
+        bail!(e);
+    }
 
     // Snapshot the catalog on first connect so masking can resolve OIDs.
     if !shared.settings.masks.is_empty() && !shared.catalog.is_populated() {

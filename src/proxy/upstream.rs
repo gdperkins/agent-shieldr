@@ -252,6 +252,30 @@ impl Upstream {
         Ok(())
     }
 
+    /// Confirms the read-only guard actually persisted — the per-session
+    /// safety net against transaction-mode pooling that appeared after the
+    /// startup preflight (or evaded it). Runs as its own statement so a
+    /// pooler reassignment between apply_guards and here is observable.
+    pub async fn verify_guards(&mut self) -> Result<()> {
+        let rows = self
+            .simple_query("SELECT current_setting('default_transaction_read_only')")
+            .await
+            .context("guard read-back query")?;
+        let got = rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_deref());
+        if got != Some("on") {
+            bail!(DbShieldError::TransactionPooling(format!(
+                "read-only guard did not persist (default_transaction_read_only = {:?}); \
+                 transaction-mode pooling suspected. Use a direct connection or \
+                 session-mode pooling — for Supabase, port 5432 instead of 6543.",
+                got.unwrap_or("<missing>")
+            )));
+        }
+        Ok(())
+    }
+
     /// Forwards a raw frame upstream.
     pub async fn send_frame(&mut self, frame: &Frame) -> Result<()> {
         let bytes = frame.to_bytes();
