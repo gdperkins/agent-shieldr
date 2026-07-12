@@ -135,10 +135,14 @@ DB_PASSWORD=… dbshield run --profile prod
 | `email` | `sha256(v)[..8] + "@masked.local"` | deterministic, join-safe |
 | `hash` | full `sha256(v)` hex | deterministic |
 
-`NULL` inputs stay `NULL` regardless of strategy. When a statement touches a
-masked column requested in **binary** format, dbshield rewrites the `Bind`
-result-format section to text so the value can be substituted — and audits the
-rewrite.
+`NULL` inputs stay `NULL` regardless of strategy. Masking replaces the field
+bytes in-place and never rewrites the wire format: `text`/`varchar`/etc. have
+identical binary and text encodings, so a masked value is valid under either —
+correct for every driver, including those (like `tokio-postgres`) that decode
+by the format they requested rather than the one in `RowDescription`. Masking a
+**non-text** column requested in binary format can't carry a text placeholder,
+so it degrades to `NULL` (the value is still hidden) and the audit records the
+degradation. See `DECISIONS.md`.
 
 ## Development
 

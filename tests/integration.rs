@@ -454,19 +454,41 @@ async fn m4_masking_oid_resolution_binary_and_views() {
     let client = through_proxy(&env).await;
 
     // §13.13 + §13.14: extended protocol (tokio-postgres requests BINARY
-    // results), aliased column — Bind is rewritten to text, value masked via
-    // OID resolution.
+    // results), aliased column — value masked via OID resolution while the
+    // wire format is left untouched (text and binary encodings of `text` are
+    // identical). The row mixes an int column so a regression to the old
+    // "force all columns to text" behavior would corrupt `id` here.
     let rows = client
-        .query("SELECT email AS harmless FROM users ORDER BY id", &[])
+        .query("SELECT id, email AS harmless FROM users ORDER BY id", &[])
         .await
         .unwrap();
-    let a: String = rows[0].get(0);
-    let b: String = rows[1].get(0);
+    assert_eq!(
+        rows[0].get::<_, i32>(0),
+        1,
+        "int column must decode as binary"
+    );
+    assert_eq!(rows[1].get::<_, i32>(0), 2);
+    let a: String = rows[0].get(1);
+    let b: String = rows[1].get(1);
     assert!(a.ends_with("@masked.local"), "not masked: {a}");
     assert!(b.ends_with("@masked.local"), "not masked: {b}");
     assert_ne!(a, b, "email strategy must be per-value deterministic");
     // NULL stays NULL
-    assert_eq!(rows[2].get::<_, Option<String>>(0), None);
+    assert_eq!(rows[2].get::<_, Option<String>>(1), None);
+
+    // A full mixed-type row through the proxy: every non-text column must
+    // still decode from its binary wire form.
+    let mixed = client
+        .query(
+            "SELECT id, email, ssn, id * 10 AS computed FROM users WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed[0].get::<_, i32>(0), 1);
+    assert!(mixed[0].get::<_, String>(1).ends_with("@masked.local"));
+    assert_eq!(mixed[0].get::<_, String>(2), "*****6789");
+    assert_eq!(mixed[0].get::<_, i32>(3), 10);
 
     // determinism: same value → same mask
     let again = client

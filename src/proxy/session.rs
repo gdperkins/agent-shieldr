@@ -13,7 +13,7 @@
 use super::upstream::{self, Upstream};
 use super::{build_error_response, build_ready_for_query, BoxedStream, Frame, FrameReader, Shared};
 use crate::audit::{AuditEvent, MaskedColumn};
-use crate::masking::datarow::{force_text_results, parse_row_description, rewrite_data_row};
+use crate::masking::datarow::{parse_row_description, rewrite_data_row};
 use crate::masking::{resolve_masks, MaskSet};
 use crate::policy::{Outcome, StmtInfo};
 use anyhow::{bail, Result};
@@ -39,7 +39,6 @@ struct PortalState {
     #[allow(dead_code)]
     stmt_name: String,
     info: StmtInfo,
-    forced_text: bool,
     masks: Option<Arc<MaskSet>>,
     /// Rows produced across this portal's lifetime (Execute may be chunked).
     rows_total: u64,
@@ -49,7 +48,6 @@ struct PortalState {
 struct ExecCtx {
     portal: String,
     info: StmtInfo,
-    forced_text: bool,
     started: Instant,
     rows: u64,
     /// Lazily cached portal mask plan (Some(None) = cached "no masks").
@@ -420,18 +418,15 @@ impl Session {
             ),
         };
 
-        let force_text = info.possibly_masked;
-        let out_frame = if force_text {
-            let (payload, _changed) = force_text_results(&frame.payload)?;
-            Frame::new(b'B', payload)
-        } else {
-            frame
-        };
+        // Masking never rewrites the Bind message or its result formats:
+        // masked columns are text-typed, whose binary and text wire encodings
+        // are identical, so bytes are replaced in-place downstream. We only
+        // need the portal's RowDescription to resolve OIDs.
+        let probe = info.possibly_masked && stmt_masks.is_none();
 
         let state = PortalState {
             stmt_name: stmt_name.clone(),
             info,
-            forced_text: force_text,
             masks: stmt_masks,
             rows_total: 0,
         };
@@ -439,12 +434,13 @@ impl Session {
             portal: portal.clone(),
             state,
         });
-        self.forward_upstream(&out_frame).await?;
+        self.forward_upstream(&frame).await?;
 
-        if force_text {
-            // Inject our own Describe(portal) so the mask plan exists even if
-            // the client never Describes. Its RowDescription is consumed by
-            // the proxy, never relayed.
+        if probe {
+            // The client never Described the statement, so we haven't seen a
+            // RowDescription for it. Inject our own Describe(portal) to learn
+            // the column→OID mapping; its RowDescription is consumed here,
+            // never relayed to the client.
             let mut payload = BytesMut::new();
             payload.put_u8(b'P');
             payload.put_slice(portal.as_bytes());
@@ -485,20 +481,16 @@ impl Session {
         }
         let mut p = frame.payload.clone();
         let portal = super::read_cstr(&mut p)?;
-        let (info, forced_text) = match self.lookup_portal(&portal) {
-            Some(state) => (state.info.clone(), state.forced_text),
-            None => (
-                StmtInfo {
-                    kind: "unknown".into(),
-                    ..StmtInfo::default()
-                },
-                false,
-            ),
+        let info = match self.lookup_portal(&portal) {
+            Some(state) => state.info.clone(),
+            None => StmtInfo {
+                kind: "unknown".into(),
+                ..StmtInfo::default()
+            },
         };
         self.expect.push_back(Expect::Execute(ExecCtx {
             portal,
             info,
-            forced_text,
             started: Instant::now(),
             rows: 0,
             masks: None,
@@ -999,16 +991,13 @@ impl Session {
         } else {
             ctx.info.kind.clone()
         });
-        ev.decision = Some(if ctx.info.rewritten || ctx.forced_text {
+        ev.decision = Some(if ctx.info.rewritten {
             "rewritten".into()
         } else {
             "allowed".into()
         });
         if ctx.info.rewritten {
             ev.sql_forwarded = ctx.info.forwarded_sql.clone();
-        }
-        if ctx.forced_text {
-            ev.reason = Some("bind result formats forced to text for masking".into());
         }
         if let Some(f) = failure {
             ev.reason = Some(f.to_string());
@@ -1123,11 +1112,13 @@ impl Session {
         let mut out = Vec::with_capacity(set.slots.len());
         for (i, slot) in set.slots.iter().enumerate() {
             let fields = counts.get(i).copied().unwrap_or(0);
-            let strategy = if slot.by_name {
-                format!("{} (masked_by_name)", slot.strategy.name())
-            } else {
-                slot.strategy.name().to_string()
-            };
+            let mut strategy = slot.strategy.name().to_string();
+            if slot.by_name {
+                strategy.push_str(" (masked_by_name)");
+            }
+            if slot.degraded_to_null {
+                strategy.push_str(" (degraded_to_null: non-text binary column)");
+            }
             *self
                 .mask_totals
                 .entry((slot.column.clone(), strategy.clone()))

@@ -54,6 +54,22 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 
 ## Masking
 
+- **Masking replaces DataRow bytes in-place and does NOT rewrite the `Bind`
+  result format** — a deliberate deviation from PRD §9/§13.13, which prescribe
+  forcing all result columns to text. That prescription is unsafe: in the
+  extended protocol a client chooses result formats in `Bind` and decodes rows
+  by the format *it* requested, not by what `RowDescription` reports. Drivers
+  like `tokio-postgres` therefore decode a force-rewritten binary column as
+  garbage (`error deserializing column`), corrupting every non-masked binary
+  column in a masked row. Instead: `text`/`varchar`/`bpchar`/`name`/`json`/
+  `xml`/`unknown`/`cstring` have byte-identical binary and text encodings, so a
+  text mask is substituted directly with no format change — correct for every
+  client. A masked **non-text** column requested in binary format can't carry a
+  text placeholder, so its strategy degrades to `NULL` (value still hidden;
+  audit notes `degraded_to_null`). The observable §13.13 goal — "masked column
+  requested in binary format → value masked" — holds for the intended text
+  columns; the mechanism is just correct. Regression-covered by a mixed
+  int+text+float+bool row in `tests/integration.rs`.
 - **View columns are resolved to base columns by parsing `pg_get_viewdef`.**
   PostgreSQL reports the *view's* own OID + column number in RowDescription for
   a view column, not the base table's — so `(view_oid, attnum)` would resolve

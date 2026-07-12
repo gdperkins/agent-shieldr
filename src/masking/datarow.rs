@@ -1,6 +1,14 @@
-//! Wire-level rewriting for masking: RowDescription parsing, DataRow field
-//! replacement (with correct length recomputation), and Bind result-format
-//! forcing to text.
+//! Wire-level rewriting for masking: RowDescription parsing and DataRow field
+//! replacement (with correct length recomputation).
+//!
+//! Masking works by replacing a field's bytes in-place, never by changing the
+//! wire format. That is correct for text-typed columns because PostgreSQL's
+//! binary and text representations of `text`/`varchar`/etc. are byte-identical
+//! (raw UTF-8). A masked value can therefore be substituted regardless of the
+//! format the client requested. See [`is_text_binary_safe`] and DECISIONS.md
+//! for why the PRD's "rewrite Bind to all-text" mechanism is NOT used (it
+//! corrupts non-masked binary columns for drivers that decode by their own
+//! requested format, e.g. tokio-postgres).
 
 use super::{apply_strategy, Strategy};
 use anyhow::{bail, Result};
@@ -11,7 +19,26 @@ pub struct FieldDesc {
     pub name: String,
     pub table_oid: u32,
     pub attnum: i16,
+    pub type_oid: u32,
     pub format: i16,
+}
+
+/// True when a type's binary wire encoding is byte-identical to its text
+/// encoding, so a text mask can be substituted even under binary format.
+/// Conservative allowlist of string-like built-in types.
+pub fn is_text_binary_safe(type_oid: u32) -> bool {
+    matches!(
+        type_oid,
+        18      // char
+        | 19    // name
+        | 25    // text
+        | 114   // json (no distinct binary encoding)
+        | 142   // xml
+        | 705   // unknown
+        | 1042  // bpchar
+        | 1043  // varchar
+        | 2275 // cstring
+    )
 }
 
 /// Parses a RowDescription ('T') payload into per-field descriptors.
@@ -39,7 +66,7 @@ pub fn parse_row_description(payload: &[u8]) -> Result<Vec<FieldDesc>> {
         }
         let table_oid = p.get_u32();
         let attnum = p.get_i16();
-        let _type_oid = p.get_u32();
+        let type_oid = p.get_u32();
         let _typlen = p.get_i16();
         let _typmod = p.get_i32();
         let format = p.get_i16();
@@ -47,6 +74,7 @@ pub fn parse_row_description(payload: &[u8]) -> Result<Vec<FieldDesc>> {
             name: String::from_utf8_lossy(&name).into_owned(),
             table_oid,
             attnum,
+            type_oid,
             format,
         });
     }
@@ -109,79 +137,12 @@ pub fn rewrite_data_row(payload: &[u8], masks: &[Option<Strategy>]) -> Result<Op
     }
 }
 
-/// Rewrites a Bind ('B') payload so that ALL result columns use the text
-/// format (a single format code 0), guaranteeing masked values can be
-/// substituted as text. Returns the new payload, plus whether it differed.
-pub fn force_text_results(payload: &[u8]) -> Result<(Bytes, bool)> {
-    let mut p = payload;
-
-    // portal name + statement name (NUL-terminated)
-    let mut consumed = 0usize;
-    for _ in 0..2 {
-        loop {
-            if !p.has_remaining() {
-                bail!("short Bind message");
-            }
-            let b = p.get_u8();
-            consumed += 1;
-            if b == 0 {
-                break;
-            }
-        }
-    }
-
-    // parameter format codes
-    if p.remaining() < 2 {
-        bail!("short Bind message (param formats)");
-    }
-    let n_param_formats = p.get_i16();
-    consumed += 2;
-    let fmt_bytes = n_param_formats.max(0) as usize * 2;
-    if p.remaining() < fmt_bytes {
-        bail!("Bind param formats overrun");
-    }
-    p.advance(fmt_bytes);
-    consumed += fmt_bytes;
-
-    // parameters
-    if p.remaining() < 2 {
-        bail!("short Bind message (params)");
-    }
-    let n_params = p.get_i16();
-    consumed += 2;
-    for _ in 0..n_params.max(0) {
-        if p.remaining() < 4 {
-            bail!("Bind param overrun");
-        }
-        let len = p.get_i32();
-        consumed += 4;
-        if len > 0 {
-            if p.remaining() < len as usize {
-                bail!("Bind param value overrun");
-            }
-            p.advance(len as usize);
-            consumed += len as usize;
-        }
-    }
-
-    // Existing result-format section (everything after `consumed`).
-    let existing = &payload[consumed..];
-    let already_all_text = existing == [0u8, 0] // zero codes → all text
-        || existing == [0u8, 1, 0, 0]; // one code, text
-
-    let mut out = BytesMut::with_capacity(consumed + 4);
-    out.put_slice(&payload[..consumed]);
-    out.put_i16(1);
-    out.put_i16(0);
-    Ok((out.freeze(), !already_all_text))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_row_description() -> Vec<u8> {
-        // two fields: "id" (oid 100, att 1, binary), "email" (oid 100, att 2, text)
+        // two fields: "id" (oid 100, att 1, int4, binary), "email" (text, text)
         let mut b = BytesMut::new();
         b.put_i16(2);
         b.put_slice(b"id\0");
@@ -208,9 +169,19 @@ mod tests {
         assert_eq!(fields[0].name, "id");
         assert_eq!(fields[0].table_oid, 100);
         assert_eq!(fields[0].attnum, 1);
+        assert_eq!(fields[0].type_oid, 23);
         assert_eq!(fields[0].format, 1);
         assert_eq!(fields[1].name, "email");
+        assert_eq!(fields[1].type_oid, 25);
         assert_eq!(fields[1].format, 0);
+    }
+
+    #[test]
+    fn text_types_are_binary_safe() {
+        assert!(is_text_binary_safe(25)); // text
+        assert!(is_text_binary_safe(1043)); // varchar
+        assert!(!is_text_binary_safe(23)); // int4
+        assert!(!is_text_binary_safe(3802)); // jsonb
     }
 
     fn sample_data_row(values: &[Option<&[u8]>]) -> Vec<u8> {
@@ -254,50 +225,15 @@ mod tests {
         assert_eq!(&out[..], &expected[..]);
     }
 
-    fn sample_bind(result_formats: &[i16]) -> Vec<u8> {
-        let mut b = BytesMut::new();
-        b.put_slice(b"portal1\0");
-        b.put_slice(b"stmt1\0");
-        b.put_i16(1); // one param format code
-        b.put_i16(1); // binary
-        b.put_i16(2); // two params
-        b.put_i32(4);
-        b.put_slice(&42i32.to_be_bytes());
-        b.put_i32(-1); // NULL param
-        b.put_i16(result_formats.len() as i16);
-        for f in result_formats {
-            b.put_i16(*f);
-        }
-        b.to_vec()
-    }
-
     #[test]
-    fn forces_binary_results_to_text() {
-        let bind = sample_bind(&[1]);
-        let (out, changed) = force_text_results(&bind).unwrap();
-        assert!(changed);
-        let expected = sample_bind(&[0]);
+    fn masks_text_value_under_binary_format() {
+        // A binary-requested text column: its bytes are still the raw string,
+        // so byte replacement is correct with no format change.
+        let row = sample_data_row(&[Some(&7i32.to_be_bytes()), Some(b"a@b.c")]);
+        let out = rewrite_data_row(&row, &[None, Some(Strategy::Redact)])
+            .unwrap()
+            .unwrap();
+        let expected = sample_data_row(&[Some(&7i32.to_be_bytes()), Some(b"[MASKED]")]);
         assert_eq!(&out[..], &expected[..]);
-    }
-
-    #[test]
-    fn detects_already_text() {
-        let bind = sample_bind(&[0]);
-        let (out, changed) = force_text_results(&bind).unwrap();
-        assert!(!changed);
-        assert_eq!(&out[..], &sample_bind(&[0])[..]);
-
-        // zero format codes also means all-text
-        let bind = sample_bind(&[]);
-        let (_, changed) = force_text_results(&bind).unwrap();
-        assert!(!changed);
-    }
-
-    #[test]
-    fn per_column_formats_get_collapsed() {
-        let bind = sample_bind(&[0, 1, 0]);
-        let (out, changed) = force_text_results(&bind).unwrap();
-        assert!(changed);
-        assert_eq!(&out[..], &sample_bind(&[0])[..]);
     }
 }

@@ -199,6 +199,24 @@ pub struct SlotMeta {
     /// True when resolution fell back to matching the field NAME (origin
     /// OID was 0 or unknown) — audited as heuristic (`masked_by_name`).
     pub by_name: bool,
+    /// True when a non-`null` strategy was downgraded to NULL because the
+    /// column is a non-text type requested in binary format, where a text
+    /// mask can't be represented on the wire (see datarow docs).
+    pub degraded_to_null: bool,
+}
+
+/// The strategy actually applied to a field, downgraded to `Null` when a text
+/// mask can't be safely substituted (non-text type under binary format).
+fn effective_strategy(rule: Strategy, field: &datarow::FieldDesc) -> (Strategy, bool) {
+    if rule == Strategy::Null {
+        return (Strategy::Null, false);
+    }
+    let safe = field.format == 0 || datarow::is_text_binary_safe(field.type_oid);
+    if safe {
+        (rule, false)
+    } else {
+        (Strategy::Null, true)
+    }
 }
 
 #[derive(Debug)]
@@ -236,12 +254,14 @@ pub fn resolve_masks(
                         .iter()
                         .find(|r| r.matches_column(&col.schema, &col.table, &col.column))
                     {
-                        vec[idx] = Some(rule.strategy);
+                        let (strategy, degraded) = effective_strategy(rule.strategy, field);
+                        vec[idx] = Some(strategy);
                         slots.push(SlotMeta {
                             field_idx: idx,
                             column: format!("{}.{}.{}", col.schema, col.table, col.column),
-                            strategy: rule.strategy,
+                            strategy,
                             by_name: false,
+                            degraded_to_null: degraded,
                         });
                     }
                     continue;
@@ -254,12 +274,14 @@ pub fn resolve_masks(
             }
         }
         if let Some(rule) = rules.iter().find(|r| r.matches_field_name(&field.name)) {
-            vec[idx] = Some(rule.strategy);
+            let (strategy, degraded) = effective_strategy(rule.strategy, field);
+            vec[idx] = Some(strategy);
             slots.push(SlotMeta {
                 field_idx: idx,
                 column: field.name.clone(),
-                strategy: rule.strategy,
+                strategy,
                 by_name: true,
+                degraded_to_null: degraded,
             });
         }
     }
@@ -378,11 +400,23 @@ mod tests {
     }
 
     fn field(name: &str, oid: u32, attnum: i16) -> datarow::FieldDesc {
+        // text type, text format — the common masking case.
         datarow::FieldDesc {
             name: name.to_string(),
             table_oid: oid,
             attnum,
+            type_oid: 25,
             format: 0,
+        }
+    }
+
+    fn binary_field(name: &str, oid: u32, attnum: i16, type_oid: u32) -> datarow::FieldDesc {
+        datarow::FieldDesc {
+            name: name.to_string(),
+            table_oid: oid,
+            attnum,
+            type_oid,
+            format: 1,
         }
     }
 
@@ -452,5 +486,29 @@ mod tests {
         let fields = [field("id", 500, 1)];
         let resolved = resolve_masks(&fields, &cat, &rules);
         assert!(resolved.set.is_none());
+    }
+
+    #[test]
+    fn text_column_binary_format_is_not_degraded() {
+        // A text column requested in binary format masks normally — binary and
+        // text wire encodings are identical for text.
+        let cat = catalog_with_users();
+        let rules = MaskRule::parse_list("users.email:email").unwrap();
+        let fields = [binary_field("email", 500, 2, 25)];
+        let set = resolve_masks(&fields, &cat, &rules).set.unwrap();
+        assert_eq!(set.vec[0], Some(Strategy::Email));
+        assert!(!set.slots[0].degraded_to_null);
+    }
+
+    #[test]
+    fn non_text_column_binary_format_degrades_to_null() {
+        // A rule targeting an int column in binary format can't carry a text
+        // mask on the wire, so it downgrades to NULL (value still hidden).
+        let cat = catalog_with_users();
+        let rules = MaskRule::parse_list("users.id:redact").unwrap();
+        let fields = [binary_field("id", 500, 1, 23)]; // int4, binary
+        let set = resolve_masks(&fields, &cat, &rules).set.unwrap();
+        assert_eq!(set.vec[0], Some(Strategy::Null));
+        assert!(set.slots[0].degraded_to_null);
     }
 }
