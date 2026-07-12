@@ -153,6 +153,34 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   drivers do; a client that pipelines a query immediately after `DISCARD ALL`
   without waiting could have that query's response consumed by the guard reader.
 
+## Pooler preflight (Supabase)
+
+- **Transaction-mode pooling is detected and refused — no opt-out flag.**
+  Layer 2 (`default_transaction_read_only`) is a session-level SET; behind a
+  transaction-mode pooler (Supabase port 6543, PgBouncer) it silently stops
+  persisting. Deny-by-default: refuse to start rather than serve with a
+  silently degraded layer. Three fail-closed layers: a deterministic
+  heuristic for Supabase's documented endpoint (`*.pooler.supabase.com:6543`),
+  a behavioral startup probe, and a per-session guard read-back (audit event
+  `guard_verification_failed`, client sees SQLSTATE 08004).
+- **The probe cannot false-positive.** It sets the read-only guard plus a
+  sentinel `statement_timeout` on a throwaway connection while a second
+  "churn" connection competes for pooled backends, then reads both back (and
+  `pg_backend_pid()`) across separate statements. On a pinned backend (direct
+  or session pooling) session SETs persist by definition, so any mismatch
+  proves transaction pooling. False negatives are possible — an idle pool can
+  keep reusing one backend — which is why the heuristic and the per-session
+  read-back exist.
+- **Churn-connection failure degrades the probe instead of refusing**:
+  `max_connections` pressure is a common legitimate condition. Errors on the
+  probe connection itself still fail closed.
+- **Proxy startup now requires a reachable upstream** (preflight runs in
+  `Proxy::bind`). Previously the proxy could start with a down upstream and
+  fail per-connection; failing fast surfaces misconfiguration immediately.
+- **Test-only images**: `bitnamilegacy/pgbouncer:1.23.1` (`bitnamilegacy` is Bitnami's free legacy mirror; the primary `bitnami` repository became paid-only) (pooler stand-in, both
+  modes) and `supabase/postgres:15.8.1.085` (engine-delta suite). Runtime
+  dependencies unchanged.
+
 ## Dependencies
 
 No dependencies beyond the PRD list plus the utility crates it permits

@@ -148,6 +148,31 @@ by the format they requested rather than the one in `RowDescription`. Masking a
 so it degrades to `NULL` (the value is still hidden) and the audit records the
 degradation. See `DECISIONS.md`.
 
+## Supabase
+
+dbshield works against Supabase over its **session-mode pooler** (or a direct
+connection). Use the session pooler URL — port **5432**, not 6543:
+
+```
+dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+```
+
+- Username is `postgres.<project-ref>` (Supabase's pooled format); TLS is
+  required (`sslmode=require`, or `verify-full` for certificate pinning).
+- **Port 6543 (transaction-mode pooling) is refused at startup.** dbshield's
+  second read-only layer is a session-level `SET`; behind a transaction-mode
+  pooler each transaction can run on a different backend and that layer
+  silently stops applying. dbshield detects this (a Supabase endpoint
+  heuristic plus a behavioral probe that also catches self-hosted PgBouncer
+  in transaction mode) and exits rather than serve with degraded enforcement.
+- Direct connections (`db.<project-ref>.supabase.co:5432`) also work but are
+  IPv6-only on most Supabase plans; the session pooler works everywhere.
+- Preflight a URL without starting the proxy:
+
+```
+dbshield check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+```
+
 ## Development
 
 ```sh
