@@ -241,6 +241,13 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn bind(settings: Settings, audit: AuditHandle) -> Result<Proxy> {
+        // Refuse transaction-mode pooling before serving a single client:
+        // layer 2 (default_transaction_read_only) cannot be enforced there.
+        // Side effect: the upstream must be reachable at startup, which
+        // surfaces misconfiguration immediately (see DECISIONS.md).
+        preflight::ensure_session_safe(&settings.upstream, settings.probe_iterations)
+            .await
+            .context("upstream preflight")?;
         let listener = TcpListener::bind(settings.listen)
             .await
             .with_context(|| format!("binding {}", settings.listen))?;

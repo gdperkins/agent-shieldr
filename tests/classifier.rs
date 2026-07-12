@@ -24,6 +24,7 @@ fn settings() -> Settings {
         audit_path: "/dev/null".into(),
         allow_copy_to: false,
         layer1_enforce: true,
+        probe_iterations: 10,
     }
 }
 

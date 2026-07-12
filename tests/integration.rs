@@ -53,6 +53,7 @@ async fn start_env(mutate: impl FnOnce(&mut Settings)) -> TestEnv {
         audit_path: audit_path.clone(),
         allow_copy_to: false,
         layer1_enforce: true,
+        probe_iterations: 40,
     };
     mutate(&mut settings);
 
@@ -682,4 +683,18 @@ async fn m5_row_cap_ast_and_runtime() {
                 .as_deref()
                 .is_some_and(|s| s.contains("LIMIT 50"))
     }));
+}
+
+// ===========================================================================
+// M7: Supabase / pooler preflight
+// ===========================================================================
+
+/// Direct (unpooled) postgres must pass the startup preflight — this guards
+/// the probe's no-false-positive property against a real server.
+#[tokio::test]
+async fn preflight_passes_direct_postgres() {
+    let env = start_env(|_| {}).await;
+    let client = through_proxy(&env).await;
+    let rows = client.simple_query("SELECT 1").await.unwrap();
+    assert!(!rows.is_empty());
 }

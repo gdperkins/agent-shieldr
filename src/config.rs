@@ -217,6 +217,10 @@ pub struct Settings {
     /// (default_transaction_read_only) alone stops writes. Not exposed on
     /// the CLI.
     pub layer1_enforce: bool,
+    /// Startup pooler-probe read-back count. `DEFAULT_PROBE_ITERATIONS` in
+    /// production paths; integration tests raise it for near-certain
+    /// detection against a live transaction pooler. Not exposed on the CLI.
+    pub probe_iterations: usize,
 }
 
 pub fn default_audit_path() -> PathBuf {
@@ -334,6 +338,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         audit_path,
         allow_copy_to: args.allow_copy_to || profile.allow_copy_to.unwrap_or(false),
         layer1_enforce: true,
+        probe_iterations: crate::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
     })
 }
 
