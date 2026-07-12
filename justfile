@@ -9,9 +9,11 @@ test-unit:
     cargo test --lib
     cargo test --test classifier
 
-# Integration tests (testcontainers, postgres:16-alpine). Docker must run.
+# Integration tests (testcontainers; postgres:16-alpine, bitnamilegacy/pgbouncer,
+# supabase/postgres). Docker must run.
 test-integration:
     cargo test --test integration -- --test-threads=1
+    cargo test --test pooler -- --test-threads=1
 
 # Formatting + linting gate (matches CI).
 lint:
