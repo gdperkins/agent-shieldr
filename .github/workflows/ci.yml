@@ -63,3 +63,19 @@ jobs:
         with:
           name: dbshield-x86_64-musl
           path: target/x86_64-unknown-linux-musl/release/dbshield
+
+  supabase-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Live Supabase smoke test
+        env:
+          DBSHIELD_SUPABASE_URL: ${{ secrets.DBSHIELD_SUPABASE_URL }}
+        run: |
+          if [ -z "$DBSHIELD_SUPABASE_URL" ]; then
+            echo "DBSHIELD_SUPABASE_URL secret not set; skipping live smoke test"
+            exit 0
+          fi
+          cargo test --test supabase_live -- --ignored --nocapture

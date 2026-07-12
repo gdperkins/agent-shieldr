@@ -40,3 +40,8 @@ ci: lint test
 # Run the interactive demo (needs Docker + psql).
 demo:
     ./scripts/demo.sh
+
+# Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
+# postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
+test-supabase:
+    cargo test --test supabase_live -- --ignored --nocapture
