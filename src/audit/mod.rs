@@ -155,8 +155,17 @@ pub async fn spawn_writer(path: &Path) -> Result<AuditHandle> {
                     Err(_) => break,
                 }
             }
-            if let Err(e) = file.flush().await {
-                tracing::error!(error = %e, "audit flush failed");
+            match file.flush().await {
+                Err(e) => tracing::error!(error = %e, "audit flush failed"),
+                // flush() only moves buffered bytes into the OS; sync_data()
+                // is the durability barrier. Data + size suffices for an
+                // append-only log (sync_all's extra metadata buys nothing),
+                // and it stays one sync per drained burst.
+                Ok(()) => {
+                    if let Err(e) = file.sync_data().await {
+                        tracing::error!(error = %e, "audit fsync failed");
+                    }
+                }
             }
             for ack in acks {
                 let _ = ack.send(());
