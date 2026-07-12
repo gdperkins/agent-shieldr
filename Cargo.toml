@@ -1,0 +1,46 @@
+[package]
+name = "dbshield"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only PostgreSQL wire-protocol proxy for AI coding agents: policy enforcement, column masking, row caps, audit logging"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+postgres-protocol = "0.6"
+pg_query = "6"
+rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-native-certs = "0.8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "2"
+sha2 = "0.10"
+rand = "0.8"
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+colored = "2"
+bytes = "1"
+hex = "0.4"
+
+[dev-dependencies]
+tokio-postgres = "0.7"
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres"] }
+tempfile = "3"
+
+[lib]
+name = "dbshield"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dbshield"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+strip = true

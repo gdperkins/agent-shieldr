@@ -1,0 +1,14 @@
+//! dbshield: a read-only PostgreSQL wire-protocol proxy for AI coding agents.
+//!
+//! Exposed as a library so integration tests can drive the proxy in-process;
+//! `main.rs` is a thin CLI dispatcher over these modules.
+
+pub mod audit;
+pub mod config;
+pub mod errors;
+pub mod masking;
+pub mod policy;
+pub mod proxy;
+
+pub use config::Settings;
+pub use proxy::Proxy;

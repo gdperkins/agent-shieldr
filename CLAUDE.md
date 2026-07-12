@@ -1,0 +1,57 @@
+# dbshield — agent guide
+
+Read-only PostgreSQL wire-protocol proxy for AI agents. Rust, tokio, single binary.
+The authoritative spec is the PRD (see README + DECISIONS.md for deltas). Build
+strictly milestone by milestone (M1→M6); do not start M(n+1) until M(n)'s gate passes.
+
+## Commands
+
+```sh
+just test          # full suite (unit + integration; integration needs Docker)
+just test-unit     # unit tests only (no Docker required)
+just lint          # cargo fmt --check && cargo clippy --all-targets -- -D warnings
+just build-musl    # x86_64-unknown-linux-musl release build (Linux/CI)
+cargo test --test classifier            # classifier unit tests only
+cargo test --test integration -- --test-threads=1   # integration (testcontainers, postgres:16-alpine)
+```
+
+- Integration tests use `testcontainers` with the pinned image `postgres:16-alpine`.
+  Docker must be running. The image is expected to be pre-pulled locally.
+- Keep the full test suite green at every commit. Commit at least once per milestone,
+  conventional-commit style (`feat:`, `fix:`, `test:`, `docs:`, `chore:`).
+- Never add any AI/Claude attribution lines to commit messages.
+
+## Hard rules (from the PRD — do not violate)
+
+- `pg_query` (libpg_query) for SQL classification/rewriting. NEVER `sqlparser-rs`.
+- `postgres-protocol` for framing/SCRAM. NEVER `tokio-postgres` on the data path
+  (it is fine as a dev-dependency test client).
+- Data path streams raw frames; only statements with masked columns may be
+  frame-rewritten. No buffering of full result sets.
+- No network calls other than to the upstream database. No telemetry.
+- Must pass `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
+- New dependencies beyond the PRD list + obvious utility crates must be justified
+  in DECISIONS.md.
+
+## Decision rule
+
+When a design decision is genuinely ambiguous, choose the more restrictive
+(deny-by-default) option, record it in DECISIONS.md, and continue. Do not stop to ask.
+The policy engine is an allowlist: statement kinds not explicitly allowed are rejected.
+
+## Protocol references
+
+When wire-protocol details are unclear, consult the official PostgreSQL
+Frontend/Backend Protocol v3 docs rather than guessing:
+https://www.postgresql.org/docs/current/protocol.html
+Message framing mistakes are the highest-risk failure mode in this project.
+Highest-risk areas: extended-protocol pipeline error semantics (discard-until-Sync)
+and Bind result-format rewriting for masking. Verify those against a real
+tokio-postgres client (it uses the extended protocol natively).
+
+## Layout
+
+`src/proxy/` connection lifecycle + session state machine; `src/policy/` classify +
+rewrite; `src/masking/` rules, catalog OID map, DataRow rewrite; `src/audit/` JSONL
+writer + `dbshield log` viewer; `src/config.rs` TOML + flags + profiles.
+`src/lib.rs` exposes the crate so integration tests can drive the proxy in-process.

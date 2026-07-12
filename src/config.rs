@@ -1,0 +1,612 @@
+//! CLI flags, TOML config file, profiles, and precedence resolution.
+//!
+//! Precedence: CLI flags > profile values > built-in defaults.
+//! `${ENV_VAR}` interpolation is supported in `upstream` so credentials can
+//! live in the environment.
+
+use crate::errors::DbShieldError;
+use crate::masking::MaskRule;
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "dbshield",
+    version,
+    about = "Read-only PostgreSQL proxy for AI coding agents",
+    args_conflicts_with_subcommands = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
+    /// Default subcommand: `dbshield <UPSTREAM_URL> [flags]` == `dbshield run …`
+    #[command(flatten)]
+    pub run: RunArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Start the proxy (default subcommand)
+    Run(RunArgs),
+    /// Pretty-print / follow the audit log
+    Log(LogArgs),
+    /// Connectivity + catalog snapshot test against the upstream
+    Check(CheckArgs),
+    /// Write a commented dbshield.toml template
+    Init(InitArgs),
+}
+
+#[derive(Args, Debug, Default, Clone)]
+pub struct RunArgs {
+    /// Upstream connection string, e.g. postgres://user:pass@host:5432/db?sslmode=require
+    pub upstream: Option<String>,
+
+    /// Named profile from the config file
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Listen address for the agent-facing side
+    #[arg(long)]
+    pub listen: Option<String>,
+
+    /// Allow binding to a non-loopback address (DANGEROUS: client side is plaintext + trust auth)
+    #[arg(long)]
+    pub allow_remote: bool,
+
+    /// Enforce read-only (default true; v1 always enforces regardless)
+    #[arg(long, overrides_with = "no_readonly")]
+    pub readonly: bool,
+
+    /// Reserved: only downgrades layer-1 warnings; v1 still enforces read-only
+    #[arg(long = "no-readonly")]
+    pub no_readonly: bool,
+
+    /// Mask rules: `table.column`, `schema.table.column`, `*.column`,
+    /// each optionally `:null|redact|partial|email|hash` (default redact)
+    #[arg(long = "mask", value_name = "rule[,rule...]")]
+    pub mask: Vec<String>,
+
+    /// Reject any statement referencing these relations
+    #[arg(long = "deny-table", value_name = "name[,name...]")]
+    pub deny_table: Vec<String>,
+
+    /// Max rows per statement (LIMIT injection + runtime cap)
+    #[arg(long)]
+    pub max_rows: Option<i64>,
+
+    /// Upstream statement_timeout, e.g. 15s, 500ms, 2m
+    #[arg(long)]
+    pub timeout: Option<String>,
+
+    /// Audit log path (default ./dbshield-YYYY-MM-DD.jsonl)
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+
+    /// Config file path (default ./dbshield.toml, then ~/.config/dbshield/config.toml)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Allow `COPY ... TO STDOUT` (inner query still classified, rows capped)
+    #[arg(long)]
+    pub allow_copy_to: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct LogArgs {
+    /// Follow the file, printing new events as they arrive
+    #[arg(long)]
+    pub tail: bool,
+
+    /// Audit file to read (default: today's ./dbshield-YYYY-MM-DD.jsonl)
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// Upstream connection string
+    pub upstream: String,
+}
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// Where to write the template (default ./dbshield.toml)
+    #[arg(long, default_value = "dbshield.toml")]
+    pub path: PathBuf,
+}
+
+// ---------------------------------------------------------------------------
+// TOML config file
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Debug, Default)]
+pub struct ConfigFile {
+    #[serde(default)]
+    pub profiles: HashMap<String, Profile>,
+}
+
+#[derive(Deserialize, Debug, Default, Clone)]
+pub struct Profile {
+    pub upstream: Option<String>,
+    pub listen: Option<String>,
+    pub max_rows: Option<i64>,
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub deny_tables: Vec<String>,
+    #[serde(default)]
+    pub mask: Vec<ProfileMask>,
+    pub audit: Option<PathBuf>,
+    pub allow_copy_to: Option<bool>,
+    pub allow_remote: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ProfileMask {
+    #[serde(rename = "match")]
+    pub match_: String,
+    pub strategy: Option<String>,
+}
+
+pub fn load_config_file(explicit: Option<&Path>) -> Result<Option<ConfigFile>> {
+    let candidates: Vec<PathBuf> = match explicit {
+        Some(p) => vec![p.to_path_buf()],
+        None => {
+            let mut v = vec![PathBuf::from("dbshield.toml")];
+            if let Some(home) = std::env::var_os("HOME") {
+                v.push(Path::new(&home).join(".config/dbshield/config.toml"));
+            }
+            v
+        }
+    };
+    for path in candidates {
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading config file {}", path.display()))?;
+            let parsed: ConfigFile = toml::from_str(&raw)
+                .with_context(|| format!("parsing config file {}", path.display()))?;
+            return Ok(Some(parsed));
+        } else if explicit.is_some() {
+            bail!("config file {} does not exist", path.display());
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Resolved settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpstreamConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub sslmode: SslMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub upstream: UpstreamConfig,
+    pub listen: SocketAddr,
+    pub allow_remote: bool,
+    pub max_rows: i64,
+    pub timeout: Duration,
+    pub deny_tables: Vec<String>,
+    pub masks: Vec<MaskRule>,
+    pub audit_path: PathBuf,
+    pub allow_copy_to: bool,
+    /// Layer-1 (classifier) enforcement. Always true in production; the
+    /// integration suite disables it to prove layer 2
+    /// (default_transaction_read_only) alone stops writes. Not exposed on
+    /// the CLI.
+    pub layer1_enforce: bool,
+}
+
+pub fn default_audit_path() -> PathBuf {
+    let now = time::OffsetDateTime::now_utc();
+    PathBuf::from(format!(
+        "dbshield-{:04}-{:02}-{:02}.jsonl",
+        now.year(),
+        now.month() as u8,
+        now.day()
+    ))
+}
+
+/// Resolve CLI flags + optional profile into runtime settings.
+pub fn resolve(args: &RunArgs) -> Result<Settings> {
+    let file = load_config_file(args.config.as_deref())?;
+
+    let profile: Profile = match (&args.profile, &file) {
+        (Some(name), Some(f)) => f.profiles.get(name).cloned().ok_or_else(|| {
+            DbShieldError::Config(format!("profile {name:?} not found in config"))
+        })?,
+        (Some(name), None) => {
+            bail!("--profile {name} given but no config file found");
+        }
+        (None, _) => Profile::default(),
+    };
+
+    let upstream_url = args
+        .upstream
+        .clone()
+        .or(profile.upstream.clone())
+        .ok_or_else(|| {
+            DbShieldError::Config(
+                "no upstream: pass <UPSTREAM_URL> or --profile with an `upstream` entry".into(),
+            )
+        })?;
+    let upstream_url = interpolate_env(&upstream_url)?;
+    let upstream = parse_pg_url(&upstream_url)?;
+
+    let listen_raw = args
+        .listen
+        .clone()
+        .or(profile.listen.clone())
+        .unwrap_or_else(|| "127.0.0.1:6432".to_string());
+    let listen: SocketAddr = listen_raw
+        .parse()
+        .with_context(|| format!("invalid --listen address {listen_raw:?}"))?;
+    let allow_remote = args.allow_remote || profile.allow_remote.unwrap_or(false);
+    if !listen.ip().is_loopback() && !allow_remote {
+        bail!(
+            "refusing to bind non-loopback address {listen} without --allow-remote \
+             (client side is plaintext with trust auth)"
+        );
+    }
+
+    let max_rows = args.max_rows.or(profile.max_rows).unwrap_or(1000);
+    if max_rows <= 0 {
+        bail!("--max-rows must be positive");
+    }
+
+    let timeout_raw = args
+        .timeout
+        .clone()
+        .or(profile.timeout.clone())
+        .unwrap_or_else(|| "15s".to_string());
+    let timeout = parse_duration(&timeout_raw)?;
+
+    let mut deny_tables: Vec<String> = Vec::new();
+    let deny_source: Vec<String> = if args.deny_table.is_empty() {
+        profile.deny_tables.clone()
+    } else {
+        args.deny_table.clone()
+    };
+    for entry in &deny_source {
+        for name in entry.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            deny_tables.push(name.to_string());
+        }
+    }
+
+    let masks: Vec<MaskRule> = if args.mask.is_empty() {
+        profile
+            .mask
+            .iter()
+            .map(|m| {
+                let rule = match &m.strategy {
+                    Some(s) => format!("{}:{}", m.match_, s),
+                    None => m.match_.clone(),
+                };
+                MaskRule::parse(&rule).map_err(anyhow::Error::from)
+            })
+            .collect::<Result<_>>()?
+    } else {
+        args.mask
+            .iter()
+            .map(|m| MaskRule::parse_list(m).map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let audit_path = args
+        .audit
+        .clone()
+        .or(profile.audit.clone())
+        .unwrap_or_else(default_audit_path);
+
+    Ok(Settings {
+        upstream,
+        listen,
+        allow_remote,
+        max_rows,
+        timeout,
+        deny_tables,
+        masks,
+        audit_path,
+        allow_copy_to: args.allow_copy_to || profile.allow_copy_to.unwrap_or(false),
+        layer1_enforce: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: env interpolation, URL parsing, duration parsing
+// ---------------------------------------------------------------------------
+
+/// Replaces `${VAR}` with the environment value; errors on unset variables.
+pub fn interpolate_env(input: &str) -> Result<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| DbShieldError::Config(format!("unclosed ${{ in {input:?}")))?;
+        let var = &after[..end];
+        let val = std::env::var(var)
+            .map_err(|_| DbShieldError::Config(format!("environment variable {var} is not set")))?;
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn percent_decode(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                bail!("truncated percent-escape in {s:?}");
+            };
+            let hex = [hi, lo];
+            let hex_str = std::str::from_utf8(&hex)?;
+            let byte = u8::from_str_radix(hex_str, 16)
+                .with_context(|| format!("bad percent-escape in {s:?}"))?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(String::from_utf8(out)?)
+}
+
+/// Parses `postgres://user[:pass]@host[:port]/db[?sslmode=...]`.
+pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
+    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+
+    let rest = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+        .ok_or_else(|| invalid("must start with postgres:// or postgresql://"))?;
+
+    let (main, query) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+
+    let (userinfo, hostpart) = match main.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, main),
+    };
+
+    let (hostport, database) = match hostpart.split_once('/') {
+        Some((hp, db)) if !db.is_empty() => (hp, db.to_string()),
+        _ => return Err(invalid("missing database name").into()),
+    };
+
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        // [ipv6]:port
+        let (h, rest) = stripped
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed [ in host"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            None => 5432,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            ),
+            None => (hostport.to_string(), 5432),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("missing host").into());
+    }
+
+    let (user, password) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (percent_decode(u)?, percent_decode(p)?),
+            None => (percent_decode(ui)?, String::new()),
+        },
+        None => (
+            std::env::var("USER").unwrap_or_else(|_| "postgres".to_string()),
+            String::new(),
+        ),
+    };
+    if user.is_empty() {
+        return Err(invalid("empty user").into());
+    }
+
+    let mut sslmode = SslMode::Prefer;
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            // Only sslmode is honored; other libpq params (application_name
+            // etc.) are ignored — dbshield sets its own.
+            if k == "sslmode" {
+                sslmode = match v {
+                    "disable" => SslMode::Disable,
+                    "prefer" | "allow" => SslMode::Prefer,
+                    "require" => SslMode::Require,
+                    "verify-ca" => SslMode::VerifyCa,
+                    "verify-full" => SslMode::VerifyFull,
+                    other => return Err(invalid(&format!("unsupported sslmode {other:?}")).into()),
+                };
+            }
+        }
+    }
+
+    Ok(UpstreamConfig {
+        host,
+        port,
+        user,
+        password,
+        database: percent_decode(&database)?,
+        sslmode,
+    })
+}
+
+/// Parses `15s`, `500ms`, `2m`, `1h`, or a bare integer (seconds).
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let err = || DbShieldError::InvalidDuration(s.to_string());
+    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
+        Some(idx) => s.split_at(idx),
+        None => (s, "s"),
+    };
+    let value: u64 = num.parse().map_err(|_| err())?;
+    let millis = match unit {
+        "ms" => value,
+        "s" => value * 1000,
+        "m" => value * 60_000,
+        "h" => value * 3_600_000,
+        _ => return Err(err().into()),
+    };
+    if millis == 0 {
+        return Err(err().into());
+    }
+    Ok(Duration::from_millis(millis))
+}
+
+pub const INIT_TEMPLATE: &str = r#"# dbshield configuration
+# Start with: dbshield run --profile prod
+
+[profiles.prod]
+# Real credentials; ${ENV_VAR} interpolation is supported.
+upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
+listen = "127.0.0.1:6432"
+max_rows = 1000
+timeout = "15s"
+# Any statement referencing these relations is rejected.
+deny_tables = ["payments", "audit_log"]
+# Allow COPY ... TO STDOUT (inner query still classified, rows capped).
+# allow_copy_to = false
+
+# Column masking rules. match: table.column | schema.table.column | *.column
+# strategy: null | redact | partial | email | hash   (default: redact)
+[[profiles.prod.mask]]
+match = "users.email"
+strategy = "email"
+
+[[profiles.prod.mask]]
+match = "*.ssn"
+strategy = "partial"
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_url() {
+        let u = parse_pg_url("postgres://alice:s%40crt@db.example.com:5433/appdb?sslmode=require")
+            .unwrap();
+        assert_eq!(u.user, "alice");
+        assert_eq!(u.password, "s@crt");
+        assert_eq!(u.host, "db.example.com");
+        assert_eq!(u.port, 5433);
+        assert_eq!(u.database, "appdb");
+        assert_eq!(u.sslmode, SslMode::Require);
+    }
+
+    #[test]
+    fn parses_minimal_url() {
+        let u = parse_pg_url("postgresql://bob@localhost/db").unwrap();
+        assert_eq!(u.port, 5432);
+        assert_eq!(u.password, "");
+        assert_eq!(u.sslmode, SslMode::Prefer);
+    }
+
+    #[test]
+    fn rejects_bad_urls() {
+        assert!(parse_pg_url("mysql://x@y/z").is_err());
+        assert!(parse_pg_url("postgres://user@host").is_err());
+        assert!(parse_pg_url("postgres://user@host/db?sslmode=bogus").is_err());
+    }
+
+    #[test]
+    fn duration_parsing() {
+        assert_eq!(parse_duration("15s").unwrap(), Duration::from_secs(15));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("30").unwrap(), Duration::from_secs(30));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn env_interpolation() {
+        std::env::set_var("DBSHIELD_TEST_PW", "hunter2");
+        assert_eq!(
+            interpolate_env("postgres://u:${DBSHIELD_TEST_PW}@h/db").unwrap(),
+            "postgres://u:hunter2@h/db"
+        );
+        assert!(interpolate_env("${DBSHIELD_TEST_UNSET_VAR_XYZ}").is_err());
+        assert!(interpolate_env("${unclosed").is_err());
+    }
+
+    #[test]
+    fn flags_override_profile() {
+        let toml_src = r#"
+            [profiles.prod]
+            upstream = "postgres://u:p@db:5432/app"
+            max_rows = 500
+            timeout = "30s"
+            deny_tables = ["payments"]
+            [[profiles.prod.mask]]
+            match = "users.email"
+            strategy = "email"
+        "#;
+        let file: ConfigFile = toml::from_str(toml_src).unwrap();
+        let profile = file.profiles.get("prod").unwrap();
+        assert_eq!(profile.max_rows, Some(500));
+        assert_eq!(profile.mask.len(), 1);
+
+        // Simulate resolution precedence manually (resolve() reads the fs).
+        let args = RunArgs {
+            max_rows: Some(42),
+            ..Default::default()
+        };
+        let max_rows = args.max_rows.or(profile.max_rows).unwrap_or(1000);
+        assert_eq!(max_rows, 42);
+        let timeout = args.timeout.clone().or(profile.timeout.clone()).unwrap();
+        assert_eq!(timeout, "30s");
+    }
+
+    #[test]
+    fn init_template_parses() {
+        std::env::set_var("DB_PASSWORD", "x");
+        let parsed: ConfigFile = toml::from_str(INIT_TEMPLATE).unwrap();
+        let prod = parsed.profiles.get("prod").unwrap();
+        assert_eq!(prod.deny_tables, vec!["payments", "audit_log"]);
+        assert_eq!(prod.mask.len(), 2);
+    }
+}

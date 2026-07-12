@@ -1,0 +1,162 @@
+//! CLI dispatch for dbshield.
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use dbshield::config::{
+    self, default_audit_path, CheckArgs, Cli, Command, InitArgs, LogArgs, RunArgs,
+};
+use dbshield::{audit, masking, proxy};
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("dbshield=info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Run(args)) => run(args),
+        Some(Command::Log(args)) => log(args),
+        Some(Command::Check(args)) => check(args),
+        Some(Command::Init(args)) => init(args),
+        None => run(cli.run),
+    }
+}
+
+#[tokio::main]
+async fn run(args: RunArgs) -> Result<()> {
+    let settings = config::resolve(&args)?;
+    let audit = audit::spawn_writer(&settings.audit_path).await?;
+    let listen = settings.listen;
+    let dbname = settings.upstream.database.clone();
+
+    print_banner(&settings);
+
+    let proxy = proxy::Proxy::bind(settings, audit).await?;
+    let addr = proxy.local_addr()?;
+    println!("listening on {addr}");
+    println!("\nhand your agent this connection string:\n");
+    println!(
+        "  postgres://agent@{}:{}/{}\n",
+        listen.ip(),
+        addr.port(),
+        dbname
+    );
+    proxy.run().await
+}
+
+fn print_banner(settings: &config::Settings) {
+    println!("dbshield v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  upstream     {}:{}/{} (user {}, sslmode {:?})",
+        settings.upstream.host,
+        settings.upstream.port,
+        settings.upstream.database,
+        settings.upstream.user,
+        settings.upstream.sslmode,
+    );
+    println!(
+        "  policy       read-only (3 layers), row cap {}, timeout {:?}",
+        settings.max_rows, settings.timeout
+    );
+    if settings.deny_tables.is_empty() {
+        println!("  deny-tables  (none)");
+    } else {
+        println!("  deny-tables  {}", settings.deny_tables.join(", "));
+    }
+    if settings.masks.is_empty() {
+        println!("  masking      (none)");
+    } else {
+        let rules: Vec<String> = settings.masks.iter().map(|m| m.display()).collect();
+        println!("  masking      {}", rules.join(", "));
+    }
+    println!(
+        "  copy-to      {}",
+        if settings.allow_copy_to {
+            "allowed (capped)"
+        } else {
+            "blocked"
+        }
+    );
+    println!("  audit        {}", settings.audit_path.display());
+}
+
+fn log(args: LogArgs) -> Result<()> {
+    let path = args.file.unwrap_or_else(default_audit_path);
+    audit::viewer::print_log(&path, args.tail)
+}
+
+#[tokio::main]
+async fn check(args: CheckArgs) -> Result<()> {
+    let url = config::interpolate_env(&args.upstream)?;
+    let cfg = config::parse_pg_url(&url)?;
+    println!(
+        "connecting to {}:{}/{} as {} ...",
+        cfg.host, cfg.port, cfg.database, cfg.user
+    );
+
+    let mut upstream = proxy::upstream::connect(&cfg)
+        .await
+        .context("upstream connection failed")?;
+    println!("✓ connected + authenticated");
+
+    let version = upstream
+        .simple_query("SELECT current_setting('server_version')")
+        .await?;
+    if let Some(v) = version
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_deref())
+    {
+        println!("✓ server version {v}");
+    }
+
+    upstream
+        .apply_guards(std::time::Duration::from_secs(15))
+        .await
+        .context("guard SETs failed")?;
+    println!("✓ session guards applied (default_transaction_read_only=on)");
+
+    let rows = upstream
+        .simple_query(masking::catalog::SNAPSHOT_SQL)
+        .await
+        .context("catalog snapshot failed")?;
+    let tables: std::collections::HashSet<(String, String)> = rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.get(1)?.clone().unwrap_or_default(),
+                r.get(2)?.clone().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    let user_tables = tables
+        .iter()
+        .filter(|(s, _)| s != "pg_catalog" && s != "information_schema")
+        .count();
+    println!(
+        "✓ catalog snapshot: {} columns across {} relations ({} user-schema)",
+        rows.len(),
+        tables.len(),
+        user_tables
+    );
+    println!("all checks passed");
+    Ok(())
+}
+
+fn init(args: InitArgs) -> Result<()> {
+    if args.path.exists() {
+        anyhow::bail!(
+            "{} already exists, refusing to overwrite",
+            args.path.display()
+        );
+    }
+    std::fs::write(&args.path, config::INIT_TEMPLATE)
+        .with_context(|| format!("writing {}", args.path.display()))?;
+    println!("wrote {}", args.path.display());
+    println!("edit the upstream URL, then: dbshield run --profile prod");
+    Ok(())
+}
