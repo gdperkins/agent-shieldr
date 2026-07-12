@@ -39,6 +39,11 @@ dbshield prints the connection string to give your agent:
 That's it. The agent connects to `127.0.0.1:6432` with no password (trust auth,
 loopback only) and gets a read-only, masked, audited view of your database.
 
+dbshield validates the upstream at startup (connectivity + a pooler preflight)
+and exits non-zero if it is unreachable or is a transaction-mode pooler. If the
+database may start after the proxy (docker-compose, Kubernetes), pair dbshield
+with a process-manager restart policy.
+
 Try the whole thing end to end (needs Docker + `psql`):
 
 ```sh
