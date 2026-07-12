@@ -25,4 +25,7 @@ pub enum DbShieldError {
 
     #[error("client protocol error: {0}")]
     ClientProtocol(String),
+
+    #[error("refusing upstream: {0}")]
+    TransactionPooling(String),
 }

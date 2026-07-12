@@ -2,6 +2,7 @@
 //! client-facing and upstream-facing sides.
 
 pub mod client_side;
+pub mod preflight;
 pub mod session;
 pub mod upstream;
 

@@ -609,4 +609,23 @@ mod tests {
         assert_eq!(prod.deny_tables, vec!["payments", "audit_log"]);
         assert_eq!(prod.mask.len(), 2);
     }
+
+    #[test]
+    fn parses_supabase_urls() {
+        // Session pooler: dotted username, percent-encoded password.
+        let u = parse_pg_url(
+            "postgres://postgres.abcdefghijklmnop:p%40ss@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(u.user, "postgres.abcdefghijklmnop");
+        assert_eq!(u.password, "p@ss");
+        assert_eq!(u.host, "aws-0-us-east-1.pooler.supabase.com");
+        assert_eq!(u.port, 5432);
+        assert_eq!(u.sslmode, SslMode::Require);
+
+        // Direct connection host.
+        let d = parse_pg_url("postgres://postgres:pw@db.abcdefghijklmnop.supabase.co:5432/postgres?sslmode=verify-full").unwrap();
+        assert_eq!(d.host, "db.abcdefghijklmnop.supabase.co");
+        assert_eq!(d.sslmode, SslMode::VerifyFull);
+    }
 }
