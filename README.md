@@ -14,6 +14,10 @@ agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCR
 Zero infrastructure changes: no database extensions, no gateway to deploy, no
 accounts, **no telemetry, ever**.
 
+> For a deep technical walkthrough with flowcharts — the wire framing, the
+> three read-only layers, the extended-protocol state machine, and the masking
+> engine — see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ## Quickstart
 
 ```sh
