@@ -220,15 +220,17 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   protocol constants** — the `postgres-protocol` analog. It is not a client;
   framing is hand-rolled in `src/mysql/packets.rs` (repo style) and the data
   path relays raw packets. Turning off default features drops the `derive`
-  feature (the `mysql-common-derive` proc-macro crate and its build-time
-  dependency chain — darling/manyhow/proc-macro-crate/winnow/toml_edit/etc.)
-  and the forced C-linked `zlib` backend for its mandatory `flate2`
-  dependency; an explicit `flate2 = { features = ["zlib-rs"] }` pins the
-  pure-Rust, memory-safe zlib-format backend instead, so no C toolchain or
-  system zlib (`libz-sys`) is ever linked. Net effect measured via `cargo
-  tree -e normal`: 15 crates removed, 1 added (`zlib-rs`) — **-14 net
-  crates**, and zero C-linked dependencies. `uuid`, `num-bigint`, and `sha1`
-  are *not* removed by this — they are unconditional (non-optional)
+  feature (the `mysql-common-derive` proc-macro crate) and the forced
+  C-linked `zlib` backend for its mandatory `flate2` dependency; an explicit
+  `flate2 = { features = ["zlib-rs"] }` pins the pure-Rust, memory-safe
+  zlib-format backend instead, eliminating the C toolchain / system zlib
+  (`libz-sys`/`vcpkg`) path. Net effect measured via `cargo tree -e normal`
+  against the committed `Cargo.lock`: 13 crates removed, 1 added (`zlib-rs`)
+  — **-12 net crates**, including `mysql-common-derive`, `libz-sys`,
+  `vcpkg`, and `winapi-util`. The `darling`/`darling_core`/`darling_macro`/
+  `ident_case` chain is *not* among them — those remain, pulled in
+  transitively by other dependencies. `uuid`, `num-bigint`, and `sha1` are
+  also *not* removed by this — they are unconditional (non-optional)
   `mysql_common` dependencies in every feature configuration, confirmed via
   `cargo metadata`.
 - **caching_sha2_password full authentication requires TLS.** Over plaintext

@@ -276,11 +276,10 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
     resp.put_slice(&[0u8; 23]);
     resp.put_slice(cfg.user.as_bytes());
     resp.put_u8(0);
-    if effective.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) {
-        resp.put_u8(scramble.len() as u8); // scrambles are < 251 bytes: 1-byte lenenc
-    } else {
-        resp.put_u8(scramble.len() as u8);
-    }
+    // Scrambles are always < 251 bytes (20 or 32), so a single length byte is
+    // valid both as a lenenc int (CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) and as
+    // the plain 1-byte length (CLIENT_SECURE_CONNECTION) — no branch needed.
+    resp.put_u8(scramble.len() as u8);
     resp.put_slice(&scramble);
     resp.put_slice(cfg.database.as_bytes());
     resp.put_u8(0);
