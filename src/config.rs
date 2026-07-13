@@ -835,4 +835,46 @@ mod tests {
     fn unknown_scheme_rejected() {
         assert!(parse_upstream_url("oracle://u:p@h/d").is_err());
     }
+
+    #[test]
+    fn mysql_upstream_refuses_masks() {
+        let args = RunArgs {
+            upstream: Some("mysql://u:p@h/d".into()),
+            mask: vec!["users.email".into()],
+            ..Default::default()
+        };
+        let err = resolve(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("M4"),
+            "expected error to mention M4, got: {err}"
+        );
+    }
+
+    #[test]
+    fn mysql_upstream_refuses_deny_tables() {
+        let args = RunArgs {
+            upstream: Some("mysql://u:p@h/d".into()),
+            deny_table: vec!["payments".into()],
+            ..Default::default()
+        };
+        let err = resolve(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("M2"),
+            "expected error to mention M2, got: {err}"
+        );
+    }
+
+    #[test]
+    fn mysql_upstream_refuses_copy_to() {
+        let args = RunArgs {
+            upstream: Some("mysql://u:p@h/d".into()),
+            allow_copy_to: true,
+            ..Default::default()
+        };
+        let err = resolve(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("PostgreSQL-only"),
+            "expected error to mention PostgreSQL-only, got: {err}"
+        );
+    }
 }

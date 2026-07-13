@@ -189,6 +189,12 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   modes) and `supabase/postgres:15.8.1.085` (engine-delta suite). Runtime
   dependencies unchanged.
 
+## MySQL engine (M1)
+
+- **`parse_mysql_url` rejects unknown URL query parameters** (deny-by-default),
+  unlike `parse_pg_url`, which ignores them (pre-existing behavior, unchanged).
+  A typo'd `ssl-mode` key must fail loudly rather than silently downgrade TLS.
+
 ## Dependencies
 
 No dependencies beyond the PRD list plus the utility crates it permits
