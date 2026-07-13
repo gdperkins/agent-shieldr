@@ -36,25 +36,41 @@ async fn run(args: RunArgs) -> Result<()> {
     let audit_drain = audit.clone();
     let listen = settings.listen;
     let dbname = settings.upstream.database.clone();
+    let scheme = match settings.engine {
+        config::Engine::Postgres => "postgres",
+        config::Engine::MySql => "mysql",
+    };
 
     print_banner(&settings);
 
-    let proxy = proxy::Proxy::bind(settings, audit).await?;
-    let addr = proxy.local_addr()?;
-    println!("listening on {addr}");
-    println!("\nhand your agent this connection string:\n");
-    println!(
-        "  postgres://agent@{}:{}/{}\n",
-        listen.ip(),
-        addr.port(),
-        dbname
-    );
+    match settings.engine {
+        config::Engine::Postgres => {
+            let proxy = proxy::Proxy::bind(settings, audit).await?;
+            let addr = proxy.local_addr()?;
+            print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
+            let result = proxy.run_until(shutdown_signal()).await;
+            // Drain buffered audit events to disk before exiting, so a graceful
+            // shutdown never loses the tail of the audit trail.
+            audit_drain.flush().await;
+            result
+        }
+        config::Engine::MySql => {
+            let proxy = dbshield::mysql::proxy::Proxy::bind(settings, audit).await?;
+            let addr = proxy.local_addr()?;
+            print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
+            let result = proxy.run_until(shutdown_signal()).await;
+            // Drain buffered audit events to disk before exiting, so a graceful
+            // shutdown never loses the tail of the audit trail.
+            audit_drain.flush().await;
+            result
+        }
+    }
+}
 
-    let result = proxy.run_until(shutdown_signal()).await;
-    // Drain buffered audit events to disk before exiting, so a graceful
-    // shutdown never loses the tail of the audit trail.
-    audit_drain.flush().await;
-    result
+fn print_agent_url(scheme: &str, ip: std::net::IpAddr, port: u16, db: &str) {
+    println!("listening on {ip}:{port}");
+    println!("\nhand your agent this connection string:\n");
+    println!("  {scheme}://agent@{ip}:{port}/{db}\n");
 }
 
 /// Resolves on Ctrl-C (SIGINT) or, on Unix, SIGTERM — the signals a process
@@ -93,9 +109,13 @@ fn print_banner(settings: &config::Settings) {
         settings.upstream.user,
         settings.upstream.sslmode,
     );
+    let row_cap_note = match settings.engine {
+        config::Engine::Postgres => "",
+        config::Engine::MySql => " (mysql: M5)",
+    };
     println!(
-        "  policy       read-only (3 layers), row cap {}, timeout {:?}",
-        settings.max_rows, settings.timeout
+        "  policy       read-only (3 layers), row cap {}{}, timeout {:?}",
+        settings.max_rows, row_cap_note, settings.timeout
     );
     if settings.deny_tables.is_empty() {
         println!("  deny-tables  (none)");
@@ -129,78 +149,94 @@ async fn check(args: CheckArgs) -> Result<()> {
     let url = config::interpolate_env(&args.upstream)?;
     let (engine, cfg) = config::parse_upstream_url(&url)?;
 
-    if engine == config::Engine::MySql {
-        println!("mysql upstream detected — engine checks land in Task 9");
-        return Ok(());
-    }
-
-    if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
-        println!("✗ transaction-mode pooling: {reason}");
-        println!("  dbshield's read-only guard cannot be enforced there.");
-        println!("  Use session mode — for Supabase, port 5432 instead of 6543.");
-        anyhow::bail!("transaction-mode pooling detected");
-    }
-
-    println!(
-        "connecting to {}:{}/{} as {} ...",
-        cfg.host, cfg.port, cfg.database, cfg.user
-    );
-
-    let mut upstream = proxy::upstream::connect(&cfg)
-        .await
-        .context("upstream connection failed")?;
-    println!("✓ connected + authenticated");
-
-    let version = upstream
-        .simple_query("SELECT current_setting('server_version')")
-        .await?;
-    if let Some(v) = version
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.as_deref())
-    {
-        println!("✓ server version {v}");
-    }
-
-    upstream
-        .apply_guards(std::time::Duration::from_secs(15))
-        .await
-        .context("guard SETs failed")?;
-    println!("✓ session guards applied (default_transaction_read_only=on)");
-
-    let rows = upstream
-        .simple_query(masking::catalog::SNAPSHOT_SQL)
-        .await
-        .context("catalog snapshot failed")?;
-    let tables: std::collections::HashSet<(String, String)> = rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r.get(1)?.clone().unwrap_or_default(),
-                r.get(2)?.clone().unwrap_or_default(),
-            ))
-        })
-        .collect();
-    let user_tables = tables
-        .iter()
-        .filter(|(s, _)| s != "pg_catalog" && s != "information_schema")
-        .count();
-    println!(
-        "✓ catalog snapshot: {} columns across {} relations ({} user-schema)",
-        rows.len(),
-        tables.len(),
-        user_tables
-    );
-    match proxy::preflight::probe(&cfg, proxy::preflight::DEFAULT_PROBE_ITERATIONS).await? {
-        Some(reason) => {
-            println!("✗ transaction-mode pooling: {reason}");
-            println!("  Use a direct connection or session-mode pooling.");
-            anyhow::bail!("transaction-mode pooling detected");
+    match engine {
+        config::Engine::MySql => {
+            println!(
+                "connecting to {}:{}/{} as {} ...",
+                cfg.host, cfg.port, cfg.database, cfg.user
+            );
+            let info = dbshield::mysql::proxy::preflight::snapshot(
+                &cfg,
+                std::time::Duration::from_secs(15),
+            )
+            .await
+            .context("MySQL preflight failed")?;
+            println!("✓ connected + authenticated");
+            println!("✓ server {} ({})", info.version, info.flavor.as_str());
+            println!("✓ session guards applied and verified (read-only + statement timeout)");
+            println!("all checks passed");
+            Ok(())
         }
-        None => println!("✓ no transaction pooling detected (best-effort probe)"),
+        config::Engine::Postgres => {
+            if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
+                println!("✗ transaction-mode pooling: {reason}");
+                println!("  dbshield's read-only guard cannot be enforced there.");
+                println!("  Use session mode — for Supabase, port 5432 instead of 6543.");
+                anyhow::bail!("transaction-mode pooling detected");
+            }
+
+            println!(
+                "connecting to {}:{}/{} as {} ...",
+                cfg.host, cfg.port, cfg.database, cfg.user
+            );
+
+            let mut upstream = proxy::upstream::connect(&cfg)
+                .await
+                .context("upstream connection failed")?;
+            println!("✓ connected + authenticated");
+
+            let version = upstream
+                .simple_query("SELECT current_setting('server_version')")
+                .await?;
+            if let Some(v) = version
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_deref())
+            {
+                println!("✓ server version {v}");
+            }
+
+            upstream
+                .apply_guards(std::time::Duration::from_secs(15))
+                .await
+                .context("guard SETs failed")?;
+            println!("✓ session guards applied (default_transaction_read_only=on)");
+
+            let rows = upstream
+                .simple_query(masking::catalog::SNAPSHOT_SQL)
+                .await
+                .context("catalog snapshot failed")?;
+            let tables: std::collections::HashSet<(String, String)> = rows
+                .iter()
+                .filter_map(|r| {
+                    Some((
+                        r.get(1)?.clone().unwrap_or_default(),
+                        r.get(2)?.clone().unwrap_or_default(),
+                    ))
+                })
+                .collect();
+            let user_tables = tables
+                .iter()
+                .filter(|(s, _)| s != "pg_catalog" && s != "information_schema")
+                .count();
+            println!(
+                "✓ catalog snapshot: {} columns across {} relations ({} user-schema)",
+                rows.len(),
+                tables.len(),
+                user_tables
+            );
+            match proxy::preflight::probe(&cfg, proxy::preflight::DEFAULT_PROBE_ITERATIONS).await? {
+                Some(reason) => {
+                    println!("✗ transaction-mode pooling: {reason}");
+                    println!("  Use a direct connection or session-mode pooling.");
+                    anyhow::bail!("transaction-mode pooling detected");
+                }
+                None => println!("✓ no transaction pooling detected (best-effort probe)"),
+            }
+            println!("all checks passed");
+            Ok(())
+        }
     }
-    println!("all checks passed");
-    Ok(())
 }
 
 fn init(args: InitArgs) -> Result<()> {
