@@ -11,8 +11,12 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerI
     let mut up = upstream::connect(cfg, super::proxy_caps())
         .await
         .context("upstream connection")?;
-    up.apply_guards(timeout).await.context("applying session guards")?;
-    up.verify_guards().await.context("verifying session guards")?;
+    up.apply_guards(timeout)
+        .await
+        .context("applying session guards")?;
+    up.verify_guards()
+        .await
+        .context("verifying session guards")?;
     let info = up.info.clone();
     up.quit().await;
     Ok(info)

@@ -78,7 +78,11 @@ pub async fn serve_connection(
     let mut up = match upstream::connect(&shared.settings.upstream, effective).await {
         Ok(u) => u,
         Err(e) => {
-            let err = build_err(2003, "08S01", &format!("dbshield: upstream connection failed: {e:#}"));
+            let err = build_err(
+                2003,
+                "08S01",
+                &format!("dbshield: upstream connection failed: {e:#}"),
+            );
             let _ = writer.write_payload(0, &err).await;
             bail!(e);
         }
@@ -134,7 +138,8 @@ mod tests {
 
     #[test]
     fn accepts_protocol41_client() {
-        let caps = (CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PLUGIN_AUTH).bits();
+        let caps =
+            (CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PLUGIN_AUTH).bits();
         let got = parse_client_response(&response(caps)).unwrap();
         assert!(got.contains(CapabilityFlags::CLIENT_PROTOCOL_41));
     }

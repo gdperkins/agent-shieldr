@@ -1,0 +1,447 @@
+//! Per-connection session: strictly request-response (the classic protocol
+//! has no pipelining), so the state machine is "one command, one response
+//! set". Commands are allowlisted; COM_QUERY goes through the classifier.
+//! Anything outside the M1 surface gets a synthetic ERR (or a teardown where
+//! answering would desync the client — see command table in the spec).
+
+use super::upstream::Upstream;
+use super::Shared;
+use crate::audit::AuditEvent;
+use crate::mysql::classify::{classify, Verdict};
+use crate::mysql::packets::{
+    build_err, eof_status, is_eof, ok_status, read_lenenc_int, Packet, PacketReader, PacketWriter,
+    MAX_PAYLOAD,
+};
+use crate::net::BoxedStream;
+use anyhow::{bail, Context, Result};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{ReadHalf, WriteHalf};
+
+const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
+
+pub struct Session {
+    client_r: PacketReader<ReadHalf<BoxedStream>>,
+    client_w: PacketWriter<WriteHalf<BoxedStream>>,
+    upstream: Upstream,
+    shared: Arc<Shared>,
+    session_id: String,
+}
+
+impl Session {
+    pub fn new(
+        client_r: PacketReader<ReadHalf<BoxedStream>>,
+        client_w: PacketWriter<WriteHalf<BoxedStream>>,
+        upstream: Upstream,
+        shared: Arc<Shared>,
+        session_id: &str,
+    ) -> Session {
+        Session {
+            client_r,
+            client_w,
+            upstream,
+            shared,
+            session_id: session_id.into(),
+        }
+    }
+
+    fn event(&self, kind: &str) -> AuditEvent {
+        let mut ev = AuditEvent::base(&self.session_id, kind);
+        ev.engine = Some(self.upstream.info.flavor.as_str().into());
+        ev
+    }
+
+    pub async fn run(mut self) -> Result<()> {
+        loop {
+            let Some((_, cmd)) = self.client_r.next_payload().await? else {
+                return Ok(());
+            };
+            let Some(&op) = cmd.first() else {
+                bail!("empty command packet");
+            };
+            match op {
+                0x01 => return Ok(()),                  // COM_QUIT
+                0x0E => self.relay_ping(&cmd).await?,   // COM_PING
+                0x03 => self.handle_query(&cmd).await?, // COM_QUERY
+                // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
+                // response; answering would desync the client. Tear down.
+                0x18 | 0x19 => {
+                    let mut ev = self.event("rejected_command");
+                    ev.reason = Some(format!(
+                        "no-response command {op:#04x} without a prepared statement"
+                    ));
+                    self.shared.audit.emit(ev);
+                    bail!("no-response command {op:#04x}; tearing down");
+                }
+                other => self.reject_command(other).await?,
+            }
+        }
+    }
+
+    async fn relay_ping(&mut self, cmd: &[u8]) -> Result<()> {
+        self.upstream.writer.write_payload(0, cmd).await?;
+        let p = self
+            .upstream
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on ping")?;
+        self.client_w.forward(&p).await
+    }
+
+    async fn reject_command(&mut self, op: u8) -> Result<()> {
+        let name = command_name(op);
+        let mut ev = self.event("rejected_command");
+        ev.reason = Some(format!("command {name} is not permitted"));
+        self.shared.audit.emit(ev);
+        let err = build_err(
+            1235,
+            "42000",
+            &format!("dbshield: command {name} is not permitted"),
+        );
+        self.client_w.write_payload(1, &err).await?;
+        Ok(())
+    }
+
+    async fn handle_query(&mut self, cmd: &[u8]) -> Result<()> {
+        // Charset note: both sides are pinned to utf8mb4 in the handshakes;
+        // non-UTF-8 bytes here mean a client we refuse to classify for
+        // (fail closed — ASCII-transparency is a classifier soundness
+        // precondition, see spec).
+        let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
+            let err = build_err(1064, "42000", "dbshield: query must be valid UTF-8");
+            self.client_w.write_payload(1, &err).await?;
+            let mut ev = self.event("rejected");
+            ev.reason = Some("non-UTF-8 query bytes".into());
+            self.shared.audit.emit(ev);
+            return Ok(());
+        };
+        let sql = sql.trim().to_string();
+
+        let verdict = if self.shared.settings.layer1_enforce {
+            classify(&sql)
+        } else {
+            Verdict::Allow {
+                kind: "unclassified",
+            }
+        };
+
+        match verdict {
+            Verdict::Reject { kind, reason } => {
+                let mut ev = self.event("rejected");
+                ev.sql = Some(sql);
+                ev.kind = Some(kind);
+                ev.reason = Some(reason.clone());
+                ev.decision = Some("reject".into());
+                self.shared.audit.emit(ev);
+                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                self.client_w.write_payload(1, &err).await?;
+                Ok(())
+            }
+            Verdict::Allow { kind } => {
+                let started = Instant::now();
+                self.upstream.writer.write_payload(0, cmd).await?;
+                match self.relay_response().await {
+                    Ok(rows) => {
+                        let mut ev = self.event("statement");
+                        ev.sql = Some(sql);
+                        ev.kind = Some(kind.into());
+                        ev.decision = Some("allow".into());
+                        ev.rows = Some(rows);
+                        ev.duration_ms = Some(started.elapsed().as_millis() as u64);
+                        self.shared.audit.emit(ev);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let mut ev = self.event("protocol_violation");
+                        ev.sql = Some(sql);
+                        ev.reason = Some(format!("{e:#}"));
+                        self.shared.audit.emit(ev);
+                        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                        let _ = self.client_w.write_payload(1, &err).await;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Relays one COM_QUERY response set packet-by-packet (classic EOF
+    /// framing — DEPRECATE_EOF is never negotiated). Returns relayed row
+    /// count. Errors are protocol violations → the caller tears down.
+    async fn relay_response(&mut self) -> Result<u64> {
+        enum St {
+            Head,
+            Cols,
+            Rows,
+        }
+        let mut st = St::Head;
+        let mut rows: u64 = 0;
+        let mut continued = false; // previous packet was a 0xFFFFFF split
+        loop {
+            let p: Packet = self
+                .upstream
+                .reader
+                .next_packet()
+                .await?
+                .context("upstream closed mid-response")?;
+            let was_continuation = continued;
+            continued = p.payload.len() == MAX_PAYLOAD;
+            if was_continuation {
+                self.client_w.forward(&p).await?; // middle of a split row
+                continue;
+            }
+            match st {
+                St::Head => match p.payload.first() {
+                    Some(0xFF) => {
+                        self.client_w.forward(&p).await?;
+                        return Ok(rows);
+                    }
+                    Some(0x00) => {
+                        if ok_status(&p.payload).unwrap_or(0) & SERVER_MORE_RESULTS_EXISTS != 0 {
+                            bail!("unexpected multi-result response (CALL/multi-statements are never negotiated)");
+                        }
+                        self.client_w.forward(&p).await?;
+                        return Ok(rows);
+                    }
+                    Some(0xFB) => bail!("upstream requested LOCAL INFILE (never negotiated)"),
+                    _ => {
+                        let mut b = &p.payload[..];
+                        read_lenenc_int(&mut b).context("malformed column count")?;
+                        st = St::Cols;
+                        self.client_w.forward(&p).await?;
+                    }
+                },
+                St::Cols => {
+                    if is_eof(&p.payload) {
+                        st = St::Rows;
+                    }
+                    self.client_w.forward(&p).await?;
+                }
+                St::Rows => {
+                    if is_eof(&p.payload) {
+                        if eof_status(&p.payload) & SERVER_MORE_RESULTS_EXISTS != 0 {
+                            bail!("unexpected multi-result response");
+                        }
+                        self.client_w.forward(&p).await?;
+                        return Ok(rows);
+                    }
+                    if p.payload.first() == Some(&0xFF) {
+                        self.client_w.forward(&p).await?; // mid-resultset server error
+                        return Ok(rows);
+                    }
+                    rows += 1;
+                    self.client_w.forward(&p).await?;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn shared_settings_layer1_off_for_test(&mut self) {
+        let mut settings = self.shared.settings.clone();
+        settings.layer1_enforce = false;
+        self.shared = Arc::new(Shared {
+            settings,
+            audit: crate::audit::AuditHandle::disabled(),
+            server: self.shared.server.clone(),
+        });
+    }
+}
+
+fn command_name(op: u8) -> &'static str {
+    match op {
+        0x02 => "COM_INIT_DB",
+        0x04 => "COM_FIELD_LIST",
+        0x05 => "COM_CREATE_DB",
+        0x06 => "COM_DROP_DB",
+        0x08 => "COM_SHUTDOWN",
+        0x09 => "COM_STATISTICS",
+        0x0C => "COM_PROCESS_KILL",
+        0x0D => "COM_DEBUG",
+        0x11 => "COM_CHANGE_USER",
+        0x16 => "COM_STMT_PREPARE",
+        0x17 => "COM_STMT_EXECUTE",
+        0x1A => "COM_STMT_RESET",
+        0x1B => "COM_SET_OPTION",
+        0x1C => "COM_STMT_FETCH",
+        0x1F => "COM_RESET_CONNECTION",
+        _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::AuditHandle;
+    use crate::config::{Engine, Settings, SslMode, UpstreamConfig};
+    use crate::mysql::packets::{PacketReader, PacketWriter};
+    use crate::mysql::proxy::upstream::{Flavor, ServerInfo, Upstream};
+    use crate::net::BoxedStream;
+    use mysql_common::constants::CapabilityFlags;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    fn test_settings() -> Settings {
+        Settings {
+            engine: Engine::MySql,
+            upstream: UpstreamConfig {
+                host: "127.0.0.1".into(),
+                port: 3306,
+                user: "u".into(),
+                password: "p".into(),
+                database: "d".into(),
+                sslmode: SslMode::Disable,
+            },
+            listen: "127.0.0.1:0".parse().unwrap(),
+            allow_remote: false,
+            max_rows: 1000,
+            timeout: std::time::Duration::from_secs(15),
+            deny_tables: vec![],
+            masks: vec![],
+            audit_path: "/dev/null".into(),
+            allow_copy_to: false,
+            layer1_enforce: true,
+            probe_iterations: 1,
+        }
+    }
+
+    fn info() -> ServerInfo {
+        ServerInfo {
+            version: "8.0-test".into(),
+            flavor: Flavor::MySql,
+            capabilities: CapabilityFlags::CLIENT_PROTOCOL_41,
+        }
+    }
+
+    /// (session under test, client test-side, upstream test-side)
+    fn harness() -> (Session, DuplexStream, DuplexStream) {
+        let (client_mine, client_theirs) = tokio::io::duplex(1 << 20);
+        let (up_mine, up_theirs) = tokio::io::duplex(1 << 20);
+        let (cr, cw) = tokio::io::split(Box::new(client_mine) as BoxedStream);
+        let (ur, uw) = tokio::io::split(Box::new(up_mine) as BoxedStream);
+        let upstream = Upstream {
+            reader: PacketReader::new(ur),
+            writer: PacketWriter::new(uw),
+            info: info(),
+            thread_id: 1,
+            effective_caps: CapabilityFlags::CLIENT_PROTOCOL_41,
+        };
+        let shared = std::sync::Arc::new(crate::mysql::proxy::Shared {
+            settings: test_settings(),
+            audit: AuditHandle::disabled(),
+            server: info(),
+        });
+        let session = Session::new(
+            PacketReader::new(cr),
+            PacketWriter::new(cw),
+            upstream,
+            shared,
+            "test",
+        );
+        (session, client_theirs, up_theirs)
+    }
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+        v.push(seq);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    async fn read_packet(s: &mut DuplexStream) -> Vec<u8> {
+        let mut header = [0u8; 4];
+        s.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    #[tokio::test]
+    async fn insert_is_rejected_and_never_reaches_upstream() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03INSERT INTO t VALUES (1)"))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+
+        // Upstream must have seen nothing.
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "rejected statement leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn allowed_select_relays_upstream_response() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        // Upstream answers OK.
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        let ok = read_packet(&mut client).await;
+        assert_eq!(ok[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_command_rejected_and_more_results_tears_down() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        // COM_STMT_PREPARE (0x16): rejected in M1.
+        client.write_all(&packet(0, b"\x16SELECT 1")).await.unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+
+        // SELECT answered with OK carrying SERVER_MORE_RESULTS_EXISTS → teardown.
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await;
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn layer1_disabled_forwards_unclassified() {
+        let (mut session, mut client, mut up) = {
+            let (s, c, u) = harness();
+            (s, c, u)
+        };
+        session.shared_settings_layer1_off_for_test();
+        let handle = tokio::spawn(session.run());
+        client
+            .write_all(&packet(0, b"\x03INSERT INTO t VALUES (1)"))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(fwd[0], 0x03); // reached upstream — layer 2's job now
+        up.write_all(&packet(
+            1,
+            &[0xFF, 0x00, 0x07, b'#', b'2', b'5', b'0', b'0', b'6'],
+        ))
+        .await
+        .unwrap();
+        let _ = read_packet(&mut client).await;
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+}

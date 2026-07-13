@@ -24,6 +24,11 @@ pub struct AuditEvent {
     pub session: String,
     /// statement | rejected | rewritten | connect | disconnect | mask_summary
     pub event: String,
+    /// Engine that produced the event ("mysql" | "mariadb"); absent for the
+    /// PostgreSQL engine (pre-existing log format unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub engine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +72,7 @@ impl AuditEvent {
             rows: None,
             masked: None,
             client_addr: None,
+            engine: None,
         }
     }
 
