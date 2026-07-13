@@ -11,11 +11,12 @@ test-unit:
     cargo test --test classifier_mysql
 
 # Integration tests (testcontainers; postgres:16-alpine, bitnamilegacy/pgbouncer,
-# supabase/postgres). Docker must run.
+# supabase/postgres, mysql:8.0, mariadb:10.6). Docker must run.
 test-integration:
     cargo test --test integration -- --test-threads=1
     cargo test --test pooler -- --test-threads=1
     cargo test --test supabase_engine -- --test-threads=1
+    cargo test --test integration_mysql -- --test-threads=1
 
 # Formatting + linting gate (matches CI).
 lint:

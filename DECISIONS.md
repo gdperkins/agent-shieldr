@@ -243,6 +243,26 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `CLIENT_DEPRECATE_EOF` (M1), `CLIENT_QUERY_ATTRIBUTES`,
   `CLIENT_SESSION_TRACK`, `CLIENT_CONNECT_ATTRS`. Rationale in
   `src/mysql/proxy/mod.rs`.
+- **Test-only additions**: `mysql_async` as the integration client (the
+  `tokio-postgres` analog — never on the data path), testcontainers images
+  `mysql:8.0` and `mariadb:10.6` (the oldest supported lines, so the matrix
+  exercises the floor). MySQL runs with ssl-mode=REQUIRED against the
+  container's auto-generated certs, exercising TLS + caching_sha2 full auth;
+  MariaDB runs plaintext + mysql_native_password. `testcontainers-modules`
+  0.11.6 (already pinned for the Postgres suite) already exposes both `mysql`
+  and `mariadb` feature-gated modules, so no version bump was needed — just
+  adding the features. `mysql_async` defaults (no `rustls-tls` feature) are
+  sufficient: it only ever dials loopback (the proxy, or the container
+  directly for seeding), never the encrypted upstream leg — that TLS is
+  entirely inside dbshield's own MySQL client. One test-harness-only wrinkle:
+  `testcontainers`'s Docker client (via `bollard`) links `rustls` with the
+  `ring` crypto backend, while dbshield's own `rustls` default is `aws-lc-rs`;
+  Cargo unifies both features onto the single `rustls` instance the test
+  binary links, so `rustls`'s automatic per-process `CryptoProvider`
+  auto-detection refuses to guess and panics. `tests/integration_mysql.rs`
+  installs the `aws-lc-rs` provider explicitly (once, via `std::sync::Once`)
+  before starting any container. This never affects the production binary —
+  `testcontainers` is a dev-dependency, absent from the `[[bin]]` build.
 
 ## Dependencies
 
