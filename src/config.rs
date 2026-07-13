@@ -191,6 +191,13 @@ pub enum SslMode {
     VerifyFull,
 }
 
+/// Which wire-protocol engine serves this upstream, selected by URL scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Postgres,
+    MySql,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpstreamConfig {
     pub host: String,
@@ -203,6 +210,8 @@ pub struct UpstreamConfig {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Selected by the upstream URL scheme (postgres:// vs mysql://).
+    pub engine: Engine,
     pub upstream: UpstreamConfig,
     pub listen: SocketAddr,
     pub allow_remote: bool,
@@ -257,7 +266,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
             )
         })?;
     let upstream_url = interpolate_env(&upstream_url)?;
-    let upstream = parse_pg_url(&upstream_url)?;
+    let (engine, upstream) = parse_upstream_url(&upstream_url)?;
 
     let listen_raw = args
         .listen
@@ -327,7 +336,23 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         .or(profile.audit.clone())
         .unwrap_or_else(default_audit_path);
 
+    let allow_copy_to = args.allow_copy_to || profile.allow_copy_to.unwrap_or(false);
+
+    if engine == Engine::MySql {
+        if !masks.is_empty() {
+            bail!("column masking for MySQL/MariaDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
+        }
+        if !deny_tables.is_empty() {
+            bail!("--deny-table for MySQL/MariaDB is not implemented yet (spec milestone M2)");
+        }
+        if allow_copy_to {
+            bail!("--allow-copy-to is a PostgreSQL-only flag");
+        }
+        tracing::warn!("MySQL engine: row caps are not enforced yet (spec milestone M5)");
+    }
+
     Ok(Settings {
+        engine,
         upstream,
         listen,
         allow_remote,
@@ -336,7 +361,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         deny_tables,
         masks,
         audit_path,
-        allow_copy_to: args.allow_copy_to || profile.allow_copy_to.unwrap_or(false),
+        allow_copy_to,
         layer1_enforce: true,
         probe_iterations: crate::pg::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
     })
@@ -477,6 +502,127 @@ pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
         database: percent_decode(&database)?,
         sslmode,
     })
+}
+
+/// Parses `mysql://user[:pass]@host[:port]/db[?ssl-mode=...]`.
+/// Also accepts the `mariadb://` scheme alias and pg-style `?sslmode=`.
+pub fn parse_mysql_url(url: &str) -> Result<UpstreamConfig> {
+    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+
+    let rest = url
+        .strip_prefix("mysql://")
+        .or_else(|| url.strip_prefix("mariadb://"))
+        .ok_or_else(|| invalid("must start with mysql:// or mariadb://"))?;
+
+    let (main, query) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+
+    let (userinfo, hostpart) = match main.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, main),
+    };
+
+    let (hostport, database) = match hostpart.split_once('/') {
+        Some((hp, db)) if !db.is_empty() => (hp, db.to_string()),
+        _ => return Err(invalid("missing database name").into()),
+    };
+
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        // [ipv6]:port
+        let (h, rest) = stripped
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed [ in host"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            None => 3306,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            ),
+            None => (hostport.to_string(), 3306),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("missing host").into());
+    }
+
+    let (user, password) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (percent_decode(u)?, percent_decode(p)?),
+            None => (percent_decode(ui)?, String::new()),
+        },
+        None => (
+            std::env::var("USER").unwrap_or_else(|_| "root".to_string()),
+            String::new(),
+        ),
+    };
+    if user.is_empty() {
+        return Err(invalid("empty user").into());
+    }
+
+    let mut sslmode = SslMode::Prefer;
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "ssl-mode" | "sslmode" => {
+                    sslmode = mysql_ssl_mode(v).map_err(|e| invalid(&e.to_string()))?;
+                }
+                other => {
+                    return Err(invalid(&format!("unsupported query parameter {other:?}")).into())
+                }
+            }
+        }
+    }
+
+    Ok(UpstreamConfig {
+        host,
+        port,
+        user,
+        password,
+        database: percent_decode(&database)?,
+        sslmode,
+    })
+}
+
+/// Dispatches on URL scheme: `postgres`/`postgresql` → PostgreSQL,
+/// `mysql`/`mariadb` → MySQL/MariaDB.
+pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
+    let scheme = url
+        .split("://")
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match scheme.as_str() {
+        "postgres" | "postgresql" => Ok((Engine::Postgres, parse_pg_url(url)?)),
+        "mysql" | "mariadb" => Ok((Engine::MySql, parse_mysql_url(url)?)),
+        other => bail!(DbShieldError::InvalidUrl(format!(
+            "unsupported scheme {other:?} (expected postgres:// or mysql://)"
+        ))),
+    }
+}
+
+/// Maps MySQL's `--ssl-mode` convention plus pg-style lowercase spellings
+/// (accepted for `?sslmode=`, hyphen or underscore) onto our shared `SslMode`.
+fn mysql_ssl_mode(value: &str) -> Result<SslMode> {
+    Ok(
+        match value.to_ascii_lowercase().replace('-', "_").as_str() {
+            "disabled" | "disable" => SslMode::Disable,
+            "preferred" | "prefer" => SslMode::Prefer,
+            "required" | "require" => SslMode::Require,
+            "verify_ca" => SslMode::VerifyCa,
+            "verify_identity" | "verify_full" => SslMode::VerifyFull,
+            other => bail!(DbShieldError::InvalidUrl(format!(
+                "unknown ssl-mode {other:?}"
+            ))),
+        },
+    )
 }
 
 /// Parses `15s`, `500ms`, `2m`, `1h`, or a bare integer (seconds).
@@ -632,5 +778,61 @@ mod tests {
         let d = parse_pg_url("postgres://postgres:pw@db.abcdefghijklmnop.supabase.co:5432/postgres?sslmode=verify-full").unwrap();
         assert_eq!(d.host, "db.abcdefghijklmnop.supabase.co");
         assert_eq!(d.sslmode, SslMode::VerifyFull);
+    }
+
+    #[test]
+    fn mysql_url_basic() {
+        let (engine, cfg) = parse_upstream_url("mysql://root:pw@db.internal:3307/app").unwrap();
+        assert_eq!(engine, Engine::MySql);
+        assert_eq!(cfg.host, "db.internal");
+        assert_eq!(cfg.port, 3307);
+        assert_eq!(cfg.user, "root");
+        assert_eq!(cfg.password, "pw");
+        assert_eq!(cfg.database, "app");
+        assert_eq!(cfg.sslmode, SslMode::Prefer);
+    }
+
+    #[test]
+    fn mysql_url_default_port_and_mariadb_alias() {
+        let (engine, cfg) = parse_upstream_url("mariadb://u@h/db").unwrap();
+        assert_eq!(engine, Engine::MySql);
+        assert_eq!(cfg.port, 3306);
+        assert_eq!(cfg.password, "");
+    }
+
+    #[test]
+    fn mysql_url_ssl_modes() {
+        for (q, want) in [
+            ("ssl-mode=DISABLED", SslMode::Disable),
+            ("ssl-mode=PREFERRED", SslMode::Prefer),
+            ("ssl-mode=REQUIRED", SslMode::Require),
+            ("ssl-mode=VERIFY_CA", SslMode::VerifyCa),
+            ("ssl-mode=VERIFY_IDENTITY", SslMode::VerifyFull),
+            ("ssl-mode=required", SslMode::Require), // case-insensitive
+            ("sslmode=require", SslMode::Require),   // pg-style spelling accepted
+        ] {
+            let (_, cfg) = parse_upstream_url(&format!("mysql://u:p@h/d?{q}")).unwrap();
+            assert_eq!(cfg.sslmode, want, "query {q:?}");
+        }
+        assert!(parse_upstream_url("mysql://u:p@h/d?ssl-mode=bogus").is_err());
+    }
+
+    #[test]
+    fn mysql_url_percent_encoded_password() {
+        let (_, cfg) = parse_upstream_url("mysql://u:p%40ss%2Fw@h/d").unwrap();
+        assert_eq!(cfg.password, "p@ss/w");
+    }
+
+    #[test]
+    fn pg_urls_still_map_to_postgres_engine() {
+        let (engine, _) = parse_upstream_url("postgres://u:p@h:5432/d").unwrap();
+        assert_eq!(engine, Engine::Postgres);
+        let (engine, _) = parse_upstream_url("postgresql://u:p@h/d").unwrap();
+        assert_eq!(engine, Engine::Postgres);
+    }
+
+    #[test]
+    fn unknown_scheme_rejected() {
+        assert!(parse_upstream_url("oracle://u:p@h/d").is_err());
     }
 }

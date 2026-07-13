@@ -127,7 +127,12 @@ fn log(args: LogArgs) -> Result<()> {
 #[tokio::main]
 async fn check(args: CheckArgs) -> Result<()> {
     let url = config::interpolate_env(&args.upstream)?;
-    let cfg = config::parse_pg_url(&url)?;
+    let (engine, cfg) = config::parse_upstream_url(&url)?;
+
+    if engine == config::Engine::MySql {
+        println!("mysql upstream detected — engine checks land in Task 9");
+        return Ok(());
+    }
 
     if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
         println!("✗ transaction-mode pooling: {reason}");

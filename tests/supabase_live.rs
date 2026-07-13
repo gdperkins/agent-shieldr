@@ -6,7 +6,7 @@
 //! Seeding uses dbshield's own upstream client (TLS-capable) rather than a
 //! new TLS-enabled tokio-postgres dev-dependency.
 
-use dbshield::config::{parse_pg_url, Settings};
+use dbshield::config::{parse_pg_url, Engine, Settings};
 use dbshield::pg::proxy::{preflight, upstream};
 use dbshield::{audit, Proxy};
 use tokio_postgres::NoTls;
@@ -54,6 +54,7 @@ async fn live_supabase_smoke() {
     // 4. Proxy in front of Supabase, with masking.
     let tmp = tempfile::tempdir().unwrap();
     let settings = Settings {
+        engine: Engine::Postgres,
         upstream: cfg.clone(),
         listen: "127.0.0.1:0".parse().unwrap(),
         allow_remote: false,

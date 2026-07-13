@@ -8,7 +8,7 @@
 //! same image content, including the identical `1.23.1` tag. See
 //! DECISIONS.md.)
 
-use dbshield::config::{Settings, SslMode, UpstreamConfig};
+use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
 use dbshield::pg::masking::MaskRule;
 use dbshield::{audit, Proxy};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -108,6 +108,7 @@ async fn wait_for_pgbouncer(env: &PoolerEnv) {
 
 fn pooler_settings(env: &PoolerEnv, audit_path: std::path::PathBuf) -> Settings {
     Settings {
+        engine: Engine::Postgres,
         upstream: UpstreamConfig {
             host: "127.0.0.1".into(),
             port: env.bouncer_port,

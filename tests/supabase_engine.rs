@@ -5,7 +5,7 @@
 //!
 //! Requires Docker. Image: supabase/postgres:15.8.1.085 (pinned).
 
-use dbshield::config::{Settings, SslMode, UpstreamConfig};
+use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
 use dbshield::pg::masking::MaskRule;
 use dbshield::{audit, Proxy};
 use testcontainers::core::{IntoContainerPort, WaitFor};
@@ -60,6 +60,7 @@ async fn engine_delta_supabase_postgres() {
 
     let tmp = tempfile::tempdir().unwrap();
     let settings = Settings {
+        engine: Engine::Postgres,
         upstream: UpstreamConfig {
             host: "127.0.0.1".into(),
             port: pg_port,

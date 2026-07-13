@@ -5,7 +5,7 @@
 //! every test exercises the SCRAM path.
 
 use dbshield::audit::AuditEvent;
-use dbshield::config::{Settings, SslMode, UpstreamConfig};
+use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
 use dbshield::pg::masking::MaskRule;
 use dbshield::{audit, Proxy};
 use std::net::SocketAddr;
@@ -36,6 +36,7 @@ async fn start_env(mutate: impl FnOnce(&mut Settings)) -> TestEnv {
     let audit_path = tmp.path().join("audit.jsonl");
 
     let mut settings = Settings {
+        engine: Engine::Postgres,
         upstream: UpstreamConfig {
             host: "127.0.0.1".into(),
             port: pg_port,
