@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod config;
 pub mod errors;
+pub mod mysql;
 pub mod net;
 pub mod pg;
 

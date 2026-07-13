@@ -26,6 +26,7 @@ time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 colored = "2"
 bytes = "1"
 hex = "0.4"
+mysql_common = { version = "0.37" }
 
 [dev-dependencies]
 tokio-postgres = "0.7"
