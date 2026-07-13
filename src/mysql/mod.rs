@@ -4,4 +4,5 @@
 //! read-only guard, audit. No masking/deny-tables/row caps/prepared
 //! statements yet — those are refused or rejected, never silently skipped.
 
+pub mod classify;
 pub mod packets;

@@ -194,6 +194,16 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **`parse_mysql_url` rejects unknown URL query parameters** (deny-by-default),
   unlike `parse_pg_url`, which ignores them (pre-existing behavior, unchanged).
   A typo'd `ssl-mode` key must fail loudly rather than silently downgrade TLS.
+- **`sqlparser-rs` (MySQL dialect) classifies MySQL/MariaDB SQL — a scoped
+  exception to the PRD's parser ban.** The ban exists because pg_query is the
+  real PostgreSQL parser and sqlparser-rs is not; for MySQL there is no
+  extractable real-parser library at all. The exception covers `src/mysql/`
+  only; the PostgreSQL path remains pg_query-exclusively. Dialect gaps fail
+  closed: any statement sqlparser cannot parse is rejected, so parser gaps are
+  false rejections, never bypasses. (Spec: 2026-07-13 design, Decisions §1.)
+- **M1 classifier is SELECT-only.** SET/USE/SHOW/transaction-control arrive
+  with the full allowlist in M2; until then they are rejected (false-restrictive
+  by design).
 
 ## Dependencies
 

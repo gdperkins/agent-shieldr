@@ -23,7 +23,10 @@ cargo test --test integration -- --test-threads=1   # integration (testcontainer
 
 ## Hard rules (from the PRD — do not violate)
 
-- `pg_query` (libpg_query) for SQL classification/rewriting. NEVER `sqlparser-rs`.
+- `pg_query` (libpg_query) for **PostgreSQL** SQL classification/rewriting —
+  NEVER `sqlparser-rs` on the PostgreSQL path. The MySQL engine (`src/mysql/`)
+  uses `sqlparser-rs` (MySQL dialect) under a scoped exception; see
+  DECISIONS.md "MySQL engine (M1)".
 - `postgres-protocol` for framing/SCRAM. NEVER `tokio-postgres` on the data path
   (it is fine as a dev-dependency test client).
 - Data path streams raw frames; only statements with masked columns may be

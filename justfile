@@ -8,6 +8,7 @@ test:
 test-unit:
     cargo test --lib
     cargo test --test classifier
+    cargo test --test classifier_mysql
 
 # Integration tests (testcontainers; postgres:16-alpine, bitnamilegacy/pgbouncer,
 # supabase/postgres). Docker must run.
