@@ -5,7 +5,9 @@
 //! over exactly: anything not explicitly allowed — including anything the
 //! parser cannot parse — is rejected. Parser gaps therefore fail closed.
 
-use sqlparser::ast::{Query, SetExpr, Statement};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 
@@ -56,43 +58,69 @@ fn classify_statement(stmt: &Statement) -> Verdict {
 }
 
 fn classify_query(q: &Query) -> Verdict {
-    if !q.locks.is_empty() {
-        return reject(
-            "locking_select",
-            "SELECT with a locking clause (FOR UPDATE/SHARE) is not permitted",
-        );
+    // Walk the ENTIRE query tree, not just the top level. `pre_visit_query`
+    // fires for every `Query` node the parser produced — the outer query, CTE
+    // definitions (`Query.with`), derived tables (`TableFactor::Derived`), and
+    // subqueries inside expressions (`Expr::Subquery`/`InSubquery`/`Exists`/
+    // `Any`/`All`). Enforcing the read-only invariant in that one hook makes it
+    // exhaustive by construction: a `FOR UPDATE`/`FOR SHARE`, a `SELECT ... INTO`,
+    // or a DML body buried at any depth cannot slip past.
+    match q.visit(&mut ReadOnlyGuard) {
+        ControlFlow::Break(reason) => reject("select_side_channel", reason),
+        ControlFlow::Continue(()) => Verdict::Allow { kind: "select" },
     }
-    if let Some(reason) = body_disallowed(&q.body) {
-        return reject("select_side_channel", reason);
-    }
-    Verdict::Allow { kind: "select" }
 }
 
-/// Walks the set-expression tree; returns a rejection reason for anything
-/// that is not a plain read (SELECT INTO, nested DML, unknown node kinds).
-fn body_disallowed(body: &SetExpr) -> Option<String> {
+/// Rejects any query in the tree that is not an exclusively read-only shape.
+///
+/// Invariant enforced on **every** `Query` node: its `locks` are empty and its
+/// `body` is composed only of read shapes (plain `SELECT` without `INTO`,
+/// `VALUES`, or a set operation / parenthesized subquery over such). Any lock
+/// clause, `SELECT ... INTO`, or data-modifying / unknown `SetExpr` variant
+/// (e.g. an `INSERT` in a CTE body) fails closed.
+struct ReadOnlyGuard;
+
+impl Visitor for ReadOnlyGuard {
+    type Break = &'static str;
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+        if !q.locks.is_empty() {
+            return ControlFlow::Break(
+                "SELECT with a locking clause (FOR UPDATE/SHARE) is not permitted",
+            );
+        }
+        if let Some(reason) = body_read_violation(&q.body) {
+            return ControlFlow::Break(reason);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Checks that a single query's `body` is a pure-read shape. Walks only the
+/// `SetOperation` branches (sibling positions at the same query level); it does
+/// NOT descend into nested `SetExpr::Query` — each nested `Query` is visited on
+/// its own by the visitor and gets this same check via `pre_visit_query`, so
+/// descending here would be redundant. Every `Select` in the whole tree is
+/// either some query's `body` or a `SetOperation` branch within one, so this
+/// reaches every `Select` exactly once across the full traversal.
+fn body_read_violation(body: &SetExpr) -> Option<&'static str> {
     match body {
         SetExpr::Select(s) => {
             if s.into.is_some() {
-                return Some("SELECT ... INTO is not permitted".into());
+                Some("SELECT ... INTO is not permitted")
+            } else {
+                None
             }
-            None
-        }
-        SetExpr::Query(q) => {
-            if !q.locks.is_empty() {
-                return Some("nested SELECT with a locking clause is not permitted".into());
-            }
-            body_disallowed(&q.body)
         }
         SetExpr::SetOperation { left, right, .. } => {
-            body_disallowed(left).or_else(|| body_disallowed(right))
+            body_read_violation(left).or_else(|| body_read_violation(right))
         }
+        // Parenthesized subquery: a `Query`, visited on its own — skip here.
+        SetExpr::Query(_) => None,
         SetExpr::Values(_) => None,
-        // Insert/Update/Delete/Table and any future variants: fail closed.
-        other => Some(format!(
-            "query body not permitted: {}",
-            set_expr_name(other)
-        )),
+        // Insert/Update/Delete/Merge/Table (e.g. a DML statement used as a CTE
+        // body) and any future variant: not a read shape — fail closed.
+        _ => Some("query body is not a read-only statement (DML/DDL not permitted)"),
     }
 }
 
@@ -114,15 +142,6 @@ fn kind_name(stmt: &Statement) -> &'static str {
         Statement::Prepare { .. } => "PREPARE",
         Statement::Execute { .. } => "EXECUTE",
         Statement::Kill { .. } => "KILL",
-        _ => "other",
-    }
-}
-
-fn set_expr_name(e: &SetExpr) -> &'static str {
-    match e {
-        SetExpr::Insert(_) => "INSERT",
-        SetExpr::Update(_) => "UPDATE",
-        SetExpr::Table(_) => "TABLE",
         _ => "other",
     }
 }

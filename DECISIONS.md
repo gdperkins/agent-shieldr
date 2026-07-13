@@ -204,6 +204,18 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **M1 classifier is SELECT-only.** SET/USE/SHOW/transaction-control arrive
   with the full allowlist in M2; until then they are rejected (false-restrictive
   by design).
+- **The classifier walks the full query tree to enforce read-only-ness of
+  every nested query body — locking clauses, `SELECT ... INTO`, and DML in
+  CTE/subquery positions**, not just the top-level query, via a sqlparser
+  `Visitor`. A `FOR UPDATE`/`FOR SHARE` in a subquery, derived table, or CTE
+  acquires locks the server honors, and an `INSERT`/`UPDATE`/`DELETE` used as a
+  CTE body is a write — so a shallow top-level check would let a write
+  side-effect reach the upstream (fail-open). The visitor's `pre_visit_query`
+  fires on every nested `Query` (CTE definitions, derived tables, and
+  expression subqueries), enforcing on each that `locks` is empty and the body
+  is an exclusively read shape (plain `SELECT` without `INTO`, `VALUES`, or a
+  set operation over such; any other `SetExpr` variant fails closed). This
+  makes lock/INTO/DML detection exhaustive by construction.
 
 ## Dependencies
 

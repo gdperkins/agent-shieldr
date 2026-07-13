@@ -77,6 +77,56 @@ fn side_channels_rejected() {
 }
 
 #[test]
+fn nested_side_channels_rejected() {
+    // Locking clauses and SELECT ... INTO must be rejected ANYWHERE in the
+    // query tree, not just at the top level. MySQL honors a nested FOR UPDATE
+    // (it acquires row locks), so a shallow top-level check is fail-open.
+
+    // Derived tables.
+    rejected("SELECT * FROM (SELECT * FROM t FOR UPDATE) x");
+    rejected("SELECT * FROM (SELECT 1 INTO @v) x");
+    // Subquery in a WHERE IN predicate.
+    rejected("SELECT * FROM t WHERE id IN (SELECT id FROM u FOR UPDATE)");
+    // Scalar subquery in the projection.
+    rejected("SELECT (SELECT id FROM u FOR UPDATE) AS c");
+    // CTE definitions (Query.with).
+    rejected("WITH c AS (SELECT * FROM t FOR UPDATE) SELECT * FROM c");
+    rejected("WITH c AS (SELECT * FROM t FOR SHARE) SELECT * FROM c");
+    rejected("WITH c AS (SELECT 1 INTO @v) SELECT * FROM c");
+    // Derived table inside a UNION branch.
+    rejected("SELECT a FROM t UNION SELECT b FROM (SELECT * FROM u FOR UPDATE) z");
+    // EXISTS subquery.
+    rejected("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u FOR UPDATE)");
+    // LATERAL derived table.
+    rejected("SELECT * FROM t, LATERAL (SELECT * FROM u FOR UPDATE) l");
+
+    // Additional nesting positions (exhaustiveness beyond the reviewer list).
+    rejected("SELECT * FROM t JOIN (SELECT * FROM u FOR UPDATE) x ON x.id = t.id");
+    rejected("SELECT * FROM t WHERE x = ANY (SELECT id FROM u FOR UPDATE)");
+    rejected("SELECT * FROM t GROUP BY id HAVING MAX(id) < (SELECT id FROM u FOR UPDATE)");
+    rejected("SELECT CASE WHEN EXISTS (SELECT 1 FROM u FOR UPDATE) THEN 1 END");
+    rejected("SELECT * FROM t WHERE id IN (SELECT id FROM (SELECT id FROM v FOR UPDATE) w)");
+    // LOCK IN SHARE MODE nested in a scalar subquery. (If sqlparser 0.62 does
+    // not parse this, it is a parse error -> still a reject.)
+    rejected("SELECT * FROM t WHERE id = (SELECT id FROM u LOCK IN SHARE MODE)");
+}
+
+#[test]
+fn cte_and_nested_dml_rejected() {
+    // A data-modifying statement hidden in a CTE body (or any nested query
+    // position) parses as SetExpr::Insert/Update/Delete inside the CTE's
+    // inner query body. It must be rejected: every nested Query body must be
+    // an exclusively read shape.
+    rejected("WITH x AS (INSERT INTO t VALUES (1)) SELECT 1");
+    rejected("WITH x AS (UPDATE t SET a = 1) SELECT 1");
+    rejected("WITH x AS (DELETE FROM t) SELECT 1");
+    // DML in the second of multiple CTEs.
+    rejected("WITH a AS (SELECT 1), b AS (INSERT INTO t VALUES (1)) SELECT * FROM a");
+    // Lock double-nested inside a CTE.
+    rejected("WITH x AS (SELECT * FROM (SELECT 1 FROM u FOR UPDATE) y) SELECT * FROM x");
+}
+
+#[test]
 fn multi_statement_and_garbage_rejected() {
     rejected("SELECT 1; SELECT 2");
     rejected("SELECT 1; DROP TABLE users");
