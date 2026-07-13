@@ -836,13 +836,28 @@ mod tests {
         assert!(parse_upstream_url("oracle://u:p@h/d").is_err());
     }
 
-    #[test]
-    fn mysql_upstream_refuses_masks() {
-        let args = RunArgs {
+    /// Builds `RunArgs` for the MySQL-fence tests below, pointing `config` at
+    /// an explicit, empty-but-valid TOML file in a fresh tempdir so
+    /// `load_config_file` never falls back to probing `./dbshield.toml` or
+    /// `~/.config/dbshield/config.toml` (an ambient file there would make
+    /// these tests cwd-dependent and non-hermetic). The `TempDir` must be
+    /// kept alive for the duration of the test (its `Drop` removes the dir).
+    fn mysql_fence_args(mutate: impl FnOnce(&mut RunArgs)) -> (tempfile::TempDir, RunArgs) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let config_path = dir.path().join("empty.toml");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let mut args = RunArgs {
             upstream: Some("mysql://u:p@h/d".into()),
-            mask: vec!["users.email".into()],
+            config: Some(config_path),
             ..Default::default()
         };
+        mutate(&mut args);
+        (dir, args)
+    }
+
+    #[test]
+    fn mysql_upstream_refuses_masks() {
+        let (_dir, args) = mysql_fence_args(|a| a.mask = vec!["users.email".into()]);
         let err = resolve(&args).unwrap_err();
         assert!(
             err.to_string().contains("M4"),
@@ -852,11 +867,7 @@ mod tests {
 
     #[test]
     fn mysql_upstream_refuses_deny_tables() {
-        let args = RunArgs {
-            upstream: Some("mysql://u:p@h/d".into()),
-            deny_table: vec!["payments".into()],
-            ..Default::default()
-        };
+        let (_dir, args) = mysql_fence_args(|a| a.deny_table = vec!["payments".into()]);
         let err = resolve(&args).unwrap_err();
         assert!(
             err.to_string().contains("M2"),
@@ -866,11 +877,7 @@ mod tests {
 
     #[test]
     fn mysql_upstream_refuses_copy_to() {
-        let args = RunArgs {
-            upstream: Some("mysql://u:p@h/d".into()),
-            allow_copy_to: true,
-            ..Default::default()
-        };
+        let (_dir, args) = mysql_fence_args(|a| a.allow_copy_to = true);
         let err = resolve(&args).unwrap_err();
         assert!(
             err.to_string().contains("PostgreSQL-only"),
