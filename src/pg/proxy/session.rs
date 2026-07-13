@@ -13,9 +13,9 @@
 use super::upstream::{self, Upstream};
 use super::{build_error_response, build_ready_for_query, BoxedStream, Frame, FrameReader, Shared};
 use crate::audit::{AuditEvent, MaskedColumn};
-use crate::masking::datarow::{parse_row_description, rewrite_data_row};
-use crate::masking::{resolve_masks, MaskSet};
-use crate::policy::{Outcome, StmtInfo};
+use crate::pg::masking::datarow::{parse_row_description, rewrite_data_row};
+use crate::pg::masking::{resolve_masks, MaskSet};
+use crate::pg::policy::{Outcome, StmtInfo};
 use anyhow::{bail, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{HashMap, VecDeque};
@@ -747,7 +747,7 @@ impl Session {
 
     async fn resolve_with_refresh(
         &mut self,
-        fields: &[crate::masking::datarow::FieldDesc],
+        fields: &[crate::pg::masking::datarow::FieldDesc],
     ) -> Result<Option<Arc<MaskSet>>> {
         let rules = &self.shared.settings.masks;
         let mut resolved = resolve_masks(fields, &self.shared.catalog, rules);
@@ -757,12 +757,12 @@ impl Session {
             match upstream::connect(&self.shared.settings.upstream).await {
                 Ok(mut conn) => {
                     if let Ok(rows) = conn
-                        .simple_query(crate::masking::catalog::SNAPSHOT_SQL)
+                        .simple_query(crate::pg::masking::catalog::SNAPSHOT_SQL)
                         .await
                     {
                         self.shared.catalog.install(&rows);
                         if let Ok(views) = conn
-                            .simple_query(crate::masking::catalog::VIEWDEF_SQL)
+                            .simple_query(crate::pg::masking::catalog::VIEWDEF_SQL)
                             .await
                         {
                             self.shared.catalog.install_views(&views);

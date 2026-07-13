@@ -5,7 +5,7 @@
 //! live in the environment.
 
 use crate::errors::DbShieldError;
-use crate::masking::MaskRule;
+use crate::pg::masking::MaskRule;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
@@ -338,7 +338,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         audit_path,
         allow_copy_to: args.allow_copy_to || profile.allow_copy_to.unwrap_or(false),
         layer1_enforce: true,
-        probe_iterations: crate::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+        probe_iterations: crate::pg::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
     })
 }
 

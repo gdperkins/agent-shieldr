@@ -8,8 +8,8 @@ pub mod upstream;
 
 use crate::audit::AuditHandle;
 use crate::config::Settings;
-use crate::masking::catalog::SharedCatalog;
-use crate::policy::PolicyEngine;
+use crate::pg::masking::catalog::SharedCatalog;
+use crate::pg::policy::PolicyEngine;
 use anyhow::{bail, Context, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::HashMap;

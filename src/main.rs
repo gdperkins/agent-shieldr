@@ -2,10 +2,11 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use dbshield::audit;
 use dbshield::config::{
     self, default_audit_path, CheckArgs, Cli, Command, InitArgs, LogArgs, RunArgs,
 };
-use dbshield::{audit, masking, proxy};
+use dbshield::pg::{masking, proxy};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()

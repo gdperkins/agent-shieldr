@@ -7,7 +7,7 @@
 //! new TLS-enabled tokio-postgres dev-dependency.
 
 use dbshield::config::{parse_pg_url, Settings};
-use dbshield::proxy::{preflight, upstream};
+use dbshield::pg::proxy::{preflight, upstream};
 use dbshield::{audit, Proxy};
 use tokio_postgres::NoTls;
 
@@ -61,7 +61,7 @@ async fn live_supabase_smoke() {
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
         masks: vec![
-            dbshield::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap(),
+            dbshield::pg::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap(),
         ],
         audit_path: tmp.path().join("audit.jsonl"),
         allow_copy_to: false,

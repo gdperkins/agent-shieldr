@@ -82,12 +82,12 @@ pub async fn serve_connection(
     // Snapshot the catalog on first connect so masking can resolve OIDs.
     if !shared.settings.masks.is_empty() && !shared.catalog.is_populated() {
         let rows = upstream
-            .simple_query(crate::masking::catalog::SNAPSHOT_SQL)
+            .simple_query(crate::pg::masking::catalog::SNAPSHOT_SQL)
             .await?;
         shared.catalog.install(&rows);
         // Expand views so base-table rules mask through them.
         if let Ok(views) = upstream
-            .simple_query(crate::masking::catalog::VIEWDEF_SQL)
+            .simple_query(crate::pg::masking::catalog::VIEWDEF_SQL)
             .await
         {
             shared.catalog.install_views(&views);

@@ -6,9 +6,7 @@
 pub mod audit;
 pub mod config;
 pub mod errors;
-pub mod masking;
-pub mod policy;
-pub mod proxy;
+pub mod pg;
 
 pub use config::Settings;
-pub use proxy::Proxy;
+pub use pg::proxy::Proxy;

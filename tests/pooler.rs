@@ -9,7 +9,7 @@
 //! DECISIONS.md.)
 
 use dbshield::config::{Settings, SslMode, UpstreamConfig};
-use dbshield::masking::MaskRule;
+use dbshield::pg::masking::MaskRule;
 use dbshield::{audit, Proxy};
 use std::sync::atomic::{AtomicU32, Ordering};
 use testcontainers::core::{IntoContainerPort, WaitFor};

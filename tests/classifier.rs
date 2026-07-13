@@ -2,8 +2,8 @@
 //! security-invariant matrix items that don't need a live database.
 
 use dbshield::config::{Settings, SslMode, UpstreamConfig};
-use dbshield::masking::MaskRule;
-use dbshield::policy::{Outcome, PolicyEngine};
+use dbshield::pg::masking::MaskRule;
+use dbshield::pg::policy::{Outcome, PolicyEngine};
 
 fn settings() -> Settings {
     Settings {

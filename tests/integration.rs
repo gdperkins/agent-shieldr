@@ -6,7 +6,7 @@
 
 use dbshield::audit::AuditEvent;
 use dbshield::config::{Settings, SslMode, UpstreamConfig};
-use dbshield::masking::MaskRule;
+use dbshield::pg::masking::MaskRule;
 use dbshield::{audit, Proxy};
 use std::net::SocketAddr;
 use std::path::PathBuf;
