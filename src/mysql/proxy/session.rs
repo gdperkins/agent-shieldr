@@ -273,7 +273,7 @@ fn command_name(op: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::AuditHandle;
+    use crate::audit::{AuditEvent, AuditHandle};
     use crate::config::{Engine, Settings, SslMode, UpstreamConfig};
     use crate::mysql::packets::{PacketReader, PacketWriter};
     use crate::mysql::proxy::upstream::{Flavor, ServerInfo, Upstream};
@@ -329,6 +329,36 @@ mod tests {
         let shared = std::sync::Arc::new(crate::mysql::proxy::Shared {
             settings: test_settings(),
             audit: AuditHandle::disabled(),
+            server: info(),
+        });
+        let session = Session::new(
+            PacketReader::new(cr),
+            PacketWriter::new(cw),
+            upstream,
+            shared,
+            "test",
+        );
+        (session, client_theirs, up_theirs)
+    }
+
+    /// Like `harness()`, but with a caller-supplied audit handle so tests
+    /// can inspect emitted events (`harness()` always wires a disabled
+    /// handle).
+    fn harness_with_audit(audit: AuditHandle) -> (Session, DuplexStream, DuplexStream) {
+        let (client_mine, client_theirs) = tokio::io::duplex(1 << 20);
+        let (up_mine, up_theirs) = tokio::io::duplex(1 << 20);
+        let (cr, cw) = tokio::io::split(Box::new(client_mine) as BoxedStream);
+        let (ur, uw) = tokio::io::split(Box::new(up_mine) as BoxedStream);
+        let upstream = Upstream {
+            reader: PacketReader::new(ur),
+            writer: PacketWriter::new(uw),
+            info: info(),
+            thread_id: 1,
+            effective_caps: CapabilityFlags::CLIENT_PROTOCOL_41,
+        };
+        let shared = std::sync::Arc::new(crate::mysql::proxy::Shared {
+            settings: test_settings(),
+            audit,
             server: info(),
         });
         let session = Session::new(
@@ -442,6 +472,168 @@ mod tests {
         .unwrap();
         let _ = read_packet(&mut client).await;
         client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_resultset_relays_all_rows_and_audits_row_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) = harness_with_audit(audit.clone());
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await; // forwarded query
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f']; // content is irrelevant to the relay
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        let row1 = vec![0x01u8, b'a'];
+        let row2 = vec![0x01u8, b'b'];
+
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &row1)).await.unwrap();
+        up.write_all(&packet(5, &row2)).await.unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, row1);
+        assert_eq!(read_packet(&mut client).await, row2);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let stmt = contents
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+            .find(|e| e.event == "statement")
+            .expect("a statement audit event was recorded");
+        assert_eq!(stmt.rows, Some(2));
+    }
+
+    #[tokio::test]
+    async fn split_packet_continuation_forwarded_verbatim() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await; // forwarded query
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        // A row whose payload is exactly MAX_PAYLOAD bytes must be split on
+        // the wire and continue in the next packet.
+        let big_row = vec![0x01u8; MAX_PAYLOAD];
+        let continuation = vec![b'z'];
+
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &big_row)).await.unwrap();
+        up.write_all(&packet(5, &continuation)).await.unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, big_row);
+        assert_eq!(read_packet(&mut client).await, continuation);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mid_resultset_server_err_is_forwarded_and_session_continues() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await; // forwarded query
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        // A runtime error mid-resultset (e.g. a division-by-zero raised
+        // while streaming rows) — a legitimate server error, not a protocol
+        // violation.
+        let err = vec![
+            0xFFu8, 0x51, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0', b'e', b'r', b'r',
+        ];
+
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &err)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, err);
+
+        // The session must not tear down: it keeps accepting commands.
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rows_eof_more_results_tears_down() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await; // forwarded query
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        let row1 = vec![0x01u8, b'a'];
+        // Terminating EOF carrying SERVER_MORE_RESULTS_EXISTS: a
+        // multi-resultset we never negotiated.
+        let more_results_eof = vec![0xFEu8, 0, 0, 0x08, 0];
+
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &row1)).await.unwrap();
+        up.write_all(&packet(5, &more_results_eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, row1);
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn com_ping_relays_and_session_continues() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x0E")).await.unwrap(); // COM_PING
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(fwd, vec![0x0Eu8]);
+
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        let ok = read_packet(&mut client).await;
+        assert_eq!(ok[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
         handle.await.unwrap().unwrap();
     }
 }
