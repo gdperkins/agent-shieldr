@@ -1,0 +1,149 @@
+//! Client-facing side: synthesized HandshakeV10, trust auth (loopback only),
+//! capability pinning, upstream connect + guards, hand-off to the session.
+
+use super::upstream::{self, build_server_handshake};
+use super::Shared;
+use crate::audit::AuditEvent;
+use crate::mysql::packets::{build_err, build_handshake_ok, PacketReader, PacketWriter};
+use crate::net::BoxedStream;
+use anyhow::{bail, Result};
+use mysql_common::constants::CapabilityFlags;
+use rand::Rng;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use tokio::net::TcpStream;
+
+static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(1000);
+
+/// Minimal HandshakeResponse41 parse: we only need the capability flags —
+/// username/database are ignored (trust auth; we always proxy to the
+/// configured upstream, PRD §7.1 semantics carried over).
+pub(crate) fn parse_client_response(payload: &[u8]) -> Result<CapabilityFlags> {
+    if payload.len() < 32 {
+        bail!("handshake response truncated");
+    }
+    let raw = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    let caps = CapabilityFlags::from_bits_truncate(raw);
+    if !caps.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
+        bail!("client does not speak protocol 4.1");
+    }
+    if caps.contains(CapabilityFlags::CLIENT_SSL) {
+        // Never advertised; a client demanding TLS to the proxy is misconfigured.
+        bail!("TLS between agent and dbshield is not supported (loopback plaintext trust)");
+    }
+    Ok(caps)
+}
+
+pub async fn serve_connection(
+    socket: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+) -> Result<()> {
+    socket.set_nodelay(true)?;
+    let stream: BoxedStream = Box::new(socket);
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut reader = PacketReader::new(read_half);
+    let mut writer = PacketWriter::new(write_half);
+
+    // Server speaks first.
+    let mut salt = [0u8; 20];
+    for b in salt.iter_mut() {
+        *b = rand::thread_rng().gen_range(1..=125); // printable-ish, never NUL
+    }
+    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+    let advertised = super::proxy_caps() & shared.server.capabilities;
+    let hello = build_server_handshake(&shared.server.version, thread_id, &salt, advertised);
+    writer.write_payload(0, &hello).await?;
+
+    let (resp_seq, resp) = match reader.next_payload().await? {
+        Some(p) => p,
+        None => return Ok(()), // client probed and left
+    };
+    let client_caps = match parse_client_response(&resp) {
+        Ok(c) => c,
+        Err(e) => {
+            let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
+            let _ = writer.write_payload(resp_seq.wrapping_add(1), &err).await;
+            bail!(e);
+        }
+    };
+    let effective = client_caps & advertised;
+    writer
+        .write_payload(resp_seq.wrapping_add(1), &build_handshake_ok())
+        .await?;
+
+    // Per-connection upstream, pinned to the same effective capability set.
+    let session_id = new_session_id();
+    let mut up = match upstream::connect(&shared.settings.upstream, effective).await {
+        Ok(u) => u,
+        Err(e) => {
+            let err = build_err(2003, "08S01", &format!("dbshield: upstream connection failed: {e:#}"));
+            let _ = writer.write_payload(0, &err).await;
+            bail!(e);
+        }
+    };
+    up.apply_guards(shared.settings.timeout).await?;
+    if let Err(e) = up.verify_guards().await {
+        let mut ev = AuditEvent::base(&session_id, "guard_verification_failed");
+        ev.client_addr = Some(peer.to_string());
+        ev.reason = Some(format!("{e:#}"));
+        ev.engine = Some(shared.server.flavor.as_str().into());
+        shared.audit.emit(ev);
+        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+        let _ = writer.write_payload(0, &err).await;
+        bail!(e);
+    }
+
+    let mut connect_ev = AuditEvent::connect(&session_id, peer);
+    connect_ev.engine = Some(shared.server.flavor.as_str().into());
+    shared.audit.emit(connect_ev);
+
+    let result = super::session::Session::new(reader, writer, up, shared.clone(), &session_id)
+        .run()
+        .await;
+
+    let mut disc_ev = AuditEvent::disconnect(&session_id, peer);
+    disc_ev.engine = Some(shared.server.flavor.as_str().into());
+    shared.audit.emit(disc_ev);
+    result
+}
+
+fn new_session_id() -> String {
+    let mut bytes = [0u8; 8];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::{BufMut, BytesMut};
+    use mysql_common::constants::CapabilityFlags;
+
+    fn response(caps: u32) -> Vec<u8> {
+        let mut b = BytesMut::new();
+        b.put_u32_le(caps);
+        b.put_u32_le(1 << 24);
+        b.put_u8(45);
+        b.put_slice(&[0u8; 23]);
+        b.put_slice(b"agent\0");
+        b.put_u8(0); // empty auth response
+        b.to_vec()
+    }
+
+    #[test]
+    fn accepts_protocol41_client() {
+        let caps = (CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PLUGIN_AUTH).bits();
+        let got = parse_client_response(&response(caps)).unwrap();
+        assert!(got.contains(CapabilityFlags::CLIENT_PROTOCOL_41));
+    }
+
+    #[test]
+    fn rejects_pre41_and_ssl_clients() {
+        assert!(parse_client_response(&response(0)).is_err()); // no PROTOCOL_41
+        let ssl = (CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_SSL).bits();
+        assert!(parse_client_response(&response(ssl)).is_err());
+        assert!(parse_client_response(&[0x01, 0x02]).is_err()); // truncated
+    }
+}
