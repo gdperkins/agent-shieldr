@@ -173,11 +173,19 @@ async fn scenario_select_passthrough(server: Server) {
     assert_eq!(rows, vec![(1, "a@x.io".into()), (2, "b@x.io".into())]);
 
     let events = read_audit(&env).await;
-    assert!(
-        events.iter().any(|e| e.event == "statement"
-            && e.decision.as_deref() == Some("allow")
-            && e.rows == Some(2)),
-        "expected an allowed 2-row statement event, got {events:?}"
+    let expected_engine = match server {
+        Server::MySql => "mysql",
+        Server::MariaDb => "mariadb",
+    };
+    let matched = events.iter().find(|e| {
+        e.event == "statement" && e.decision.as_deref() == Some("allow") && e.rows == Some(2)
+    });
+    let matched = matched
+        .unwrap_or_else(|| panic!("expected an allowed 2-row statement event, got {events:?}"));
+    assert_eq!(
+        matched.engine.as_deref(),
+        Some(expected_engine),
+        "allowed statement event must carry the engine field, got {matched:?}"
     );
 }
 
@@ -234,6 +242,9 @@ async fn scenario_multi_statement_rejected(server: Server) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("dbshield"), "got: {err}");
+    // Session survives a multi-statement rejection.
+    let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
+    assert_eq!(one, vec![1]);
 }
 
 // --- entry points ------------------------------------------------------------
