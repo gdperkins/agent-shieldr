@@ -23,9 +23,7 @@ use tokio::sync::Mutex;
 /// 1GB; anything bigger is a framing error, not a legitimate message.
 const MAX_FRAME_LEN: usize = 1 << 30;
 
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
-pub type BoxedStream = Box<dyn AsyncStream>;
+pub use crate::net::{AsyncStream, BoxedStream};
 
 /// One tagged protocol message: `tag` byte + payload (length word stripped).
 #[derive(Debug, Clone)]
