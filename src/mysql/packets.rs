@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_PAYLOAD: usize = 0xFF_FFFF;
 /// Cap on an assembled logical payload dbshield will parse. No legitimate
 /// agent statement needs more; bigger is rejected (fail closed).
-pub const MAX_COMMAND_LEN: usize = 17 * 1024 * 1024;
+pub const MAX_COMMAND_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Packet {
@@ -251,20 +251,23 @@ mod tests {
 
     #[tokio::test]
     async fn assembles_split_payload() {
-        // A 0xFFFFFF-byte chunk followed by a 3-byte remainder.
+        // A 0xFFFFFF-byte chunk followed by a 1-byte remainder: the
+        // assembled size lands exactly at MAX_COMMAND_LEN (16MiB), which
+        // must still be accepted (the cap rejects only what exceeds it).
         let big = vec![0xAAu8; MAX_PAYLOAD];
-        let data = wire(&[(&big, 0), (b"end", 1)]);
+        let data = wire(&[(&big, 0), (b"x", 1)]);
         let mut r = PacketReader::new(&data[..]);
         let (seq, payload) = r.next_payload().await.unwrap().unwrap();
         assert_eq!(seq, 0);
-        assert_eq!(payload.len(), MAX_PAYLOAD + 3);
-        assert_eq!(&payload[MAX_PAYLOAD..], b"end");
+        assert_eq!(payload.len(), MAX_PAYLOAD + 1);
+        assert_eq!(payload.len(), MAX_COMMAND_LEN);
+        assert_eq!(payload[MAX_PAYLOAD], b'x');
     }
 
     #[tokio::test]
     async fn oversized_assembly_rejected() {
-        // MAX_COMMAND_LEN is 16MiB = MAX_PAYLOAD + 1 + a bit; two full chunks
-        // exceed it.
+        // Two full 0xFFFFFF chunks (33,554,430 bytes) exceed the 16MiB
+        // MAX_COMMAND_LEN cap.
         let big = vec![0u8; MAX_PAYLOAD];
         let data = wire(&[(&big, 0), (&big, 1), (b"x", 2)]);
         let mut r = PacketReader::new(&data[..]);

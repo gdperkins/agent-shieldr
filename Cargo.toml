@@ -26,7 +26,13 @@ time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 colored = "2"
 bytes = "1"
 hex = "0.4"
-mysql_common = { version = "0.37" }
+mysql_common = { version = "0.37", default-features = false }
+# mysql_common has a mandatory (non-optional) dependency on flate2 for its
+# compressed-protocol codec, but selects no backend when its own default
+# features are off. Pin flate2 to the pure-Rust `zlib-rs` backend here so no
+# C toolchain / system zlib is ever linked; Cargo unifies this feature into
+# the flate2 instance mysql_common pulls in.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 tokio-postgres = "0.7"
