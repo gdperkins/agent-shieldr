@@ -216,6 +216,31 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   is an exclusively read shape (plain `SELECT` without `INTO`, `VALUES`, or a
   set operation over such; any other `SetExpr` variant fails closed). This
   makes lock/INTO/DML detection exhaustive by construction.
+- **`mysql_common` (`default-features = false`) provides auth scrambles and
+  protocol constants** — the `postgres-protocol` analog. It is not a client;
+  framing is hand-rolled in `src/mysql/packets.rs` (repo style) and the data
+  path relays raw packets. Turning off default features drops the `derive`
+  feature (the `mysql-common-derive` proc-macro crate and its build-time
+  dependency chain — darling/manyhow/proc-macro-crate/winnow/toml_edit/etc.)
+  and the forced C-linked `zlib` backend for its mandatory `flate2`
+  dependency; an explicit `flate2 = { features = ["zlib-rs"] }` pins the
+  pure-Rust, memory-safe zlib-format backend instead, so no C toolchain or
+  system zlib (`libz-sys`) is ever linked. Net effect measured via `cargo
+  tree -e normal`: 15 crates removed, 1 added (`zlib-rs`) — **-14 net
+  crates**, and zero C-linked dependencies. `uuid`, `num-bigint`, and `sha1`
+  are *not* removed by this — they are unconditional (non-optional)
+  `mysql_common` dependencies in every feature configuration, confirmed via
+  `cargo metadata`.
+- **caching_sha2_password full authentication requires TLS.** Over plaintext
+  it needs an RSA key exchange dbshield deliberately does not implement (v1);
+  startup fails with an actionable message. Fast-path auth (server-side cached
+  credentials) works on any channel.
+- **Capability pinning**: both connections speak one effective set
+  (client ∩ upstream ∩ proxy). Never advertised: `CLIENT_MULTI_STATEMENTS`,
+  `CLIENT_LOCAL_FILES`, `CLIENT_COMPRESS`, client-side `CLIENT_SSL`,
+  `CLIENT_DEPRECATE_EOF` (M1), `CLIENT_QUERY_ATTRIBUTES`,
+  `CLIENT_SESSION_TRACK`, `CLIENT_CONNECT_ATTRS`. Rationale in
+  `src/mysql/proxy/mod.rs`.
 
 ## Dependencies
 
