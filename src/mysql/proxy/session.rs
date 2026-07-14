@@ -735,6 +735,7 @@ impl Session {
             ev.reason = Some(format!(
                 "{name} for unknown prepared statement id {stmt_id}"
             ));
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             bail!("{name} for unknown stmt id {stmt_id}; tearing down");
         }
