@@ -18,9 +18,14 @@ use tokio::net::TcpStream;
 /// nonzero so a client cannot cancel another client's query by enumerating
 /// ids (the sequential predecessor was trivially guessable). A u32 collision
 /// between two live sessions is ~N/2^32 (astronomically unlikely on a
-/// loopback proxy with a handful of agents); a same-instant collision would
-/// at worst let two sessions share a cancel-map slot — bounded to same-trust
-/// query cancel, no worse than the guessable-id behavior this replaces.
+/// loopback proxy with a handful of agents), and the map does not detect it:
+/// the second registration overwrites the first's entry, so until one of the
+/// two disconnects a self-cancel could target the other session's upstream
+/// thread, and the first teardown removes the shared key from under the
+/// survivor. Both effects stay within the same same-trust query-cancel blast
+/// radius as the guessable scheme this replaces (KILL QUERY only, never KILL
+/// CONNECTION; session always survives), so we accept the collision rather
+/// than reserve ids under the map lock.
 fn alloc_synthetic_id() -> u32 {
     rand::thread_rng().gen_range(1..=u32::MAX)
 }
