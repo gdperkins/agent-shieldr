@@ -414,6 +414,46 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   suffixed `(masked_by_name)` / `(degraded_to_null: non-text binary
   column)`), plus a session-end `mask_summary` aggregate.
 
+## MySQL engine (M5)
+
+- **LIMIT injection covers exactly the unbounded top-level SELECT.** Any
+  existing LIMIT — however large, including `LIMIT <offset>, <count>` and
+  parameterized `LIMIT ?` — is left untouched and enforced by the runtime
+  cap instead (PG-engine split carried over). The rewrite deparses the whole
+  statement via sqlparser's Display; `?` placeholders survive unchanged.
+- **The prepare fence admits exactly the select rewrite.** M3 rejected every
+  rewritten verdict at COM_STMT_PREPARE; a LIMIT-injected SELECT is now
+  prepared with the REWRITTEN text (the statement the server compiles is the
+  one policy approved). BEGIN/USE remain non-preparable — their rewrite and
+  state-tracking semantics cannot be honored through PREPARE/EXECUTE.
+- **Cancel translation is a strict allowlist of one form.**
+  `KILL QUERY <integer>` where the integer is a proxy-issued HandshakeV10
+  connection id, looked up in a process-wide cancel map (synthetic id →
+  upstream thread id, registered per connection, RAII-removed on
+  disconnect). Unknown ids answer ER_NO_SUCH_THREAD (1094) and never reach
+  upstream. `KILL <id>`, `KILL CONNECTION <id>`, and non-literal arguments
+  are rejected. The translated kill executes on a fresh side connection that
+  runs exactly one proxy-built statement (no session guards needed — no
+  client bytes ever touch it).
+- **Runtime cap semantics: kill, drain, one ERR, session survives.** On
+  overflow the session kills its own upstream thread's query on a side
+  connection, drains the in-flight response to its terminating EOF/ERR
+  without forwarding (the query may equally have completed naturally — the
+  drain absorbs both outcomes, including the overflowing row's own split
+  continuations), then answers the client with one synthetic ERR 1317
+  (`70100`, the authentic ER_QUERY_INTERRUPTED). The audit statement carries
+  the PG-parity reason `row cap exceeded; upstream canceled` with rows = the
+  cap. Masked resultsets discard the overflowing row unrewritten — it never
+  reaches the wire in any form.
+- **Side-connection failure is asymmetric by design.** The row-cap kill
+  fails closed (session teardown — a runaway query dbshield started
+  streaming must never be left unattended); a client-initiated KILL QUERY
+  failure answers ERR and keeps the session (the target query is the
+  client's own, and nothing dbshield owes an interruption to is running).
+- **Catalog-refresh failure now audits** (`protocol_violation`, reason
+  `catalog refresh failed: …`) before the fail-closed teardown recorded in
+  the M4 section.
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

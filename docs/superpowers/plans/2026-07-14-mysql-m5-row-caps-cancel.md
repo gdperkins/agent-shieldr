@@ -49,7 +49,7 @@ Unbounded top-level SELECTs get `LIMIT max_rows` injected at classification (dep
 - Consumes: `Settings.max_rows: i64`; existing `Allowed.forward_sql` channel.
 - Produces: `ClassifyCtx { deny_tables, current_db, max_rows: i64 }` — every later task and test constructs it with this third field. Verdict for an unbounded SELECT: `Allow { kind: "select", forward_sql: Some("<sql> LIMIT <max_rows>"), use_db: None }`. Prepare fence rule consumed by Task 5's integration tests: select-with-forward_sql prepares the rewritten text; everything else with `forward_sql`/`use_db` still rejects "not preparable".
 
-- [ ] **Step 1: Write the failing classifier tests**
+- [x] **Step 1: Write the failing classifier tests**
 
 In `tests/classifier_mysql.rs`, extend `classify_with` (all existing call sites compile unchanged because the helpers wrap it):
 
@@ -110,12 +110,12 @@ fn bounded_selects_and_non_selects_are_not_rewritten() {
 }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --test classifier_mysql`
 Expected: compile FAILURE — `ClassifyCtx` has no field `max_rows`. (That compile error is the RED for the ctx change; the two new tests then fail on `forward_sql == None`.)
 
-- [ ] **Step 3: Implement the classifier change**
+- [x] **Step 3: Implement the classifier change**
 
 In `src/mysql/classify.rs`:
 
@@ -171,7 +171,7 @@ pub struct ClassifyCtx<'a> {
         }
 ```
 
-- [ ] **Step 4: Update the session's ClassifyCtx sites and the prepare fence**
+- [x] **Step 4: Update the session's ClassifyCtx sites and the prepare fence**
 
 In `src/mysql/proxy/session.rs`:
 
@@ -222,7 +222,7 @@ In `src/mysql/proxy/session.rs`:
 
 (add the same line to the `PrepareRelay::ServerErr` audit arm).
 
-- [ ] **Step 5: Update the session tests that pin forwarded SELECT bytes**
+- [x] **Step 5: Update the session tests that pin forwarded SELECT bytes**
 
 `test_settings()` uses `max_rows: 1000`, so every unbounded SELECT a session test forwards now carries ` LIMIT 1000`. Update the exact-byte assertions:
 
@@ -274,17 +274,17 @@ Add the two new fence tests:
     }
 ```
 
-- [ ] **Step 6: Run to verify pass**
+- [x] **Step 6: Run to verify pass**
 
 Run: `cargo test --test classifier_mysql && cargo test --lib && just lint`
 Expected: PASS, clean lint.
 
-- [ ] **Step 7: Run the MySQL integration suite (relay surface touched)**
+- [x] **Step 7: Run the MySQL integration suite (relay surface touched)**
 
 Run: `cargo test --test integration_mysql -- --test-threads=1`
 Expected: all pass. Note two behavior shifts the existing scenarios absorb: unbounded SELECTs now carry `LIMIT 1000` server-side (all seeded tables are far smaller), and the M3 prepared-statement scenario's unbounded `SELECT … WHERE id > ? ORDER BY id` is now prepared with ` LIMIT 1000` appended (mysql_async is indifferent). If a scenario pins `sql_forwarded == None` for a select, update it to expect the injected text.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add src/mysql/classify.rs src/mysql/proxy/session.rs tests/classifier_mysql.rs tests/integration_mysql.rs
@@ -309,7 +309,7 @@ The synthetic thread id each client already receives in HandshakeV10 becomes mea
 - Consumes: `upstream::connect(cfg, caps)`, `Upstream.thread_id`, `Upstream.effective_caps`, the synthetic id from `client_side.rs`.
 - Produces: `Allowed.kill_query: Option<u64>` (every construction site sets it; only the new KILL arm sets `Some`). `Shared.cancel_map: std::sync::Mutex<HashMap<u32, u32>>`. `CancelRegistration` RAII guard. `Upstream::exec_ok(&mut self, sql: &str) -> Result<Packet>` — one COM_QUERY, exactly one OK/ERR packet back (protocol violation otherwise). Audit event: `statement` with kind `kill_query`.
 
-- [ ] **Step 1: Write the failing classifier tests**
+- [x] **Step 1: Write the failing classifier tests**
 
 In `tests/classifier_mysql.rs`:
 
@@ -332,12 +332,12 @@ fn other_kill_forms_are_rejected() {
 }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --test classifier_mysql kill`
 Expected: compile FAILURE — no field `kill_query` on `Allowed`; after adding the field, `KILL QUERY 42` still rejects via the `other =>` arm.
 
-- [ ] **Step 3: Implement the classification**
+- [x] **Step 3: Implement the classification**
 
 In `src/mysql/classify.rs`:
 
@@ -397,7 +397,7 @@ fn allow(kind: &'static str) -> Verdict {
 
 5. In `src/mysql/proxy/session.rs`, the two `Allowed` literals in the layer1-off paths gain `kill_query: None`.
 
-- [ ] **Step 4: Implement the cancel map, RAII registration, and `exec_ok`**
+- [x] **Step 4: Implement the cancel map, RAII registration, and `exec_ok`**
 
 1. `src/mysql/proxy/mod.rs` — add to `Shared`:
 
@@ -472,7 +472,7 @@ impl Drop for CancelRegistration {
     }
 ```
 
-- [ ] **Step 5: Implement the session-side translation**
+- [x] **Step 5: Implement the session-side translation**
 
 In `src/mysql/proxy/session.rs`, at the top of `handle_query`'s `Verdict::Allow(allowed)` arm (before any forwarding):
 
@@ -555,7 +555,7 @@ Add `use super::upstream;` if not already imported in session.rs (check the exis
 
 Update the two `Shared` test literals in session.rs (`shared_settings_layer1_off_for_test` and `harness_with`) plus the `Shared` literal in `src/mysql/proxy/mod.rs` tests with `cancel_map: std::sync::Mutex::new(std::collections::HashMap::new()),`.
 
-- [ ] **Step 6: Write the failing session tests**
+- [x] **Step 6: Write the failing session tests**
 
 ```rust
     #[tokio::test]
@@ -633,14 +633,14 @@ Add an `exec_ok` unit test in `src/mysql/proxy/upstream.rs`'s tests module if on
     }
 ```
 
-- [ ] **Step 7: Run to verify pass**
+- [x] **Step 7: Run to verify pass**
 
 Run: `cargo test --lib && cargo test --test classifier_mysql && just lint`
 Expected: PASS, clean lint.
 Then (session surface touched): `cargo test --test integration_mysql -- --test-threads=1`
 Expected: all pass (KILL is a new path; existing scenarios never issue it).
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add src/mysql/classify.rs src/mysql/proxy/mod.rs src/mysql/proxy/client_side.rs src/mysql/proxy/upstream.rs src/mysql/proxy/session.rs tests/classifier_mysql.rs
@@ -661,7 +661,7 @@ A row counter in both relay loops: when a row would exceed `max_rows`, the sessi
 - Consumes: `upstream::connect`, `Upstream::query_rows` (OK-only aware), `Upstream.thread_id`, `Settings.max_rows`.
 - Produces: `Relayed { rows, server_err, masked, capped: bool }`; `relay_masked_rows(...) -> Result<(u64, bool, bool)>` (rows, server_err, capped). Audit: capped statements carry `reason: "row cap exceeded; upstream canceled"` (PG-parity string) with `rows` = the cap. Client ERR: code 1317, SQLSTATE `70100`, message `dbshield: row cap (<max>) exceeded; upstream query canceled`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add a settings/harness variant and the tests to session.rs's tests module:
 
@@ -826,12 +826,12 @@ Add a settings/harness variant and the tests to session.rs's tests module:
 
 NOTE for the implementer: `coldef_payload(...)` and `catalog_known_relation_for_test(...)` are the M4 test helpers already present in this tests module (they were added by the M4 masked-relay tests — reuse them exactly; if the names differ, adapt these tests to the existing helpers rather than inventing new ones).
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session cap`
 Expected: compile FAILURE first (`skip_side_kill_for_test` missing), then behavioral failures — rows 3+ are forwarded and no ERR arrives (tests hang/assert-fail).
 
-- [ ] **Step 3: Implement the cap**
+- [x] **Step 3: Implement the cap**
 
 In `src/mysql/proxy/session.rs`:
 
@@ -973,17 +973,17 @@ and the caller in `relay_response` unpacks the third element into `Relayed { cap
 7. Import `upstream` module if Task 2 didn't already (`use super::upstream;`).
 8. `src/config.rs`: delete the `tracing::warn!("MySQL engine: row caps are not enforced yet (spec milestone M5)");` line (keep the `allow_copy_to` bail and the `if engine == Engine::MySql` block if the bail remains its only content).
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib && just lint`
 Expected: PASS (all pre-existing session tests unaffected: default `test_settings` cap is 1000, far above any scripted resultset), clean lint.
 
-- [ ] **Step 5: Run the MySQL integration suite (relay surface touched)**
+- [x] **Step 5: Run the MySQL integration suite (relay surface touched)**
 
 Run: `cargo test --test integration_mysql -- --test-threads=1`
 Expected: all pass (seeded tables are far below 1000 rows; the M3/M4 scenarios never hit the cap).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs src/config.rs
@@ -1003,7 +1003,7 @@ The M4 final review deferred masked-path unit tests to this milestone (the cap w
 - Consumes: existing M4 helpers in the tests module (`coldef_payload`, `catalog_known_relation_for_test`, masked-scenario scaffolding — reuse, do not reinvent).
 - Produces: an `event: "protocol_violation"` audit with `reason` containing `"catalog refresh failed"` on refresh failure, before teardown.
 
-- [ ] **Step 1: Wire the refresh-failure audit**
+- [x] **Step 1: Wire the refresh-failure audit**
 
 In `Session::run`, the between-commands refresh currently propagates errors bare (`super::populate_catalog(...).await?`). Wrap it:
 
@@ -1019,7 +1019,7 @@ In `Session::run`, the between-commands refresh currently propagates errors bare
 
 (Adapt to the exact call shape at the refresh site — only the error path changes; success behavior is untouched.)
 
-- [ ] **Step 2: Write the tests**
+- [x] **Step 2: Write the tests**
 
 Four masked-relay tests + one refresh-failure test. Reuse the M4 masked-test scaffolding (mask rule `t.email:redact`, known relation `d.t`, `coldef_payload`). All are structured like the existing masked tests; the new assertions are the point:
 
@@ -1031,12 +1031,12 @@ Four masked-relay tests + one refresh-failure test. Reuse the M4 masked-test sca
 
 Write each test in full in the file (they follow the masked-cap test in Task 3 structurally; every scripted packet and assertion explicit — no helpers beyond the existing ones).
 
-- [ ] **Step 3: Run to verify (RED for the audit test, GREEN after Step 1; the four relay tests should pass against existing M4 code — if any fails, STOP: that is a real M4 bug, report it rather than adjusting the test)**
+- [x] **Step 3: Run to verify (RED for the audit test, GREEN after Step 1; the four relay tests should pass against existing M4 code — if any fails, STOP: that is a real M4 bug, report it rather than adjusting the test)**
 
 Run: `cargo test --lib mysql::proxy::session masked && cargo test --lib mysql::proxy::session catalog_refresh`
 Expected: PASS after Step 1. Then `just lint && just test-unit` — PASS.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs
@@ -1056,7 +1056,7 @@ The M5 milestone gate: runtime cap, injected LIMIT, and client cancel translatio
 - Consumes: existing harness (`start_env(server, mutate)`, `direct`, `through_proxy`, `read_audit`); `mysql_async::Conn::id()`.
 - Produces: the M5 gate evidence.
 
-- [ ] **Step 1: Write the scenarios**
+- [x] **Step 1: Write the scenarios**
 
 ```rust
 async fn seed_big_table(admin: &mut mysql_async::Conn, rows: usize) {
@@ -1234,17 +1234,17 @@ Wrappers (next to the existing pairs): `mysql_row_cap` / `mariadb_row_cap`, `mys
 
 Check the harness's `mutate` signature: `start_env(server, |s| ...)` mutates `Settings` — `s.masks` is `Vec<MaskRule>` (M4 established the construction; follow the M4 masking scenarios' exact style for the masks line and imports).
 
-- [ ] **Step 2: Run the new scenarios (Docker required)**
+- [x] **Step 2: Run the new scenarios (Docker required)**
 
 Run: `cargo test --test integration_mysql row_cap -- --test-threads=1 && cargo test --test integration_mysql kill_translation -- --test-threads=1 && cargo test --test integration_mysql masked_and_capped -- --test-threads=1`
 Expected: 8/8 PASS across both images. If `kill_translation` fails on the no-op-OK assumption for either server, capture the exact server error and STOP (report; do not weaken the assertion silently).
 
-- [ ] **Step 3: Full non-doc gate**
+- [x] **Step 3: Full non-doc gate**
 
 Run: `just lint && just test-unit && cargo test --test integration_mysql -- --test-threads=1`
 Expected: everything green, no regressions.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add tests/integration_mysql.rs
@@ -1260,7 +1260,7 @@ git commit -m "test: M5 gate — runtime cap, injected LIMIT, masked+capped, KIL
 - Modify: `src/mysql/mod.rs` (module-doc scope line)
 - Modify: `docs/superpowers/plans/2026-07-14-mysql-m5-row-caps-cancel.md` (check off tasks)
 
-- [ ] **Step 1: Add the DECISIONS.md section**
+- [x] **Step 1: Add the DECISIONS.md section**
 
 Insert after the "## MySQL engine (M4)" section:
 
@@ -1306,7 +1306,7 @@ Insert after the "## MySQL engine (M4)" section:
   the M4 section.
 ```
 
-- [ ] **Step 2: Update the module doc**
+- [x] **Step 2: Update the module doc**
 
 `src/mysql/mod.rs` scope line becomes:
 
@@ -1319,12 +1319,12 @@ Insert after the "## MySQL engine (M4)" section:
 
 (Adjust surrounding sentence flow to match the file.)
 
-- [ ] **Step 3: Full-suite gate (the M5 gate)**
+- [x] **Step 3: Full-suite gate (the M5 gate)**
 
 Run: `just lint && just test`
 Expected: all suites green (supabase_live ignored as always). This is the M5 milestone gate.
 
-- [ ] **Step 4: Check off this plan's tasks and commit**
+- [x] **Step 4: Check off this plan's tasks and commit**
 
 ```bash
 git add DECISIONS.md src/mysql/mod.rs docs/superpowers/plans/2026-07-14-mysql-m5-row-caps-cancel.md
