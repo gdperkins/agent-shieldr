@@ -36,6 +36,8 @@ jobs:
           docker pull postgres:16-alpine
           docker pull bitnamilegacy/pgbouncer:1.23.1
           docker pull supabase/postgres:15.8.1.085
+          docker pull mysql:8.0
+          docker pull mariadb:10.6
       - name: Unit + classifier tests
         run: |
           cargo test --lib
@@ -46,6 +48,10 @@ jobs:
         run: cargo test --test pooler -- --test-threads=1
       - name: Supabase engine-delta tests
         run: cargo test --test supabase_engine -- --test-threads=1
+      - name: MySQL classifier + integration tests
+        run: |
+          cargo test --test classifier_mysql
+          cargo test --test integration_mysql -- --test-threads=1
 
   build-musl:
     runs-on: ubuntu-latest

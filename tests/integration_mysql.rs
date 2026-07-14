@@ -177,15 +177,18 @@ async fn scenario_select_passthrough(server: Server) {
         Server::MySql => "mysql",
         Server::MariaDb => "mariadb",
     };
+    // No LIMIT in the client's SQL → LIMIT-injected → "rewritten" (same
+    // vocabulary the PG engine uses for the identical situation: an
+    // unbounded SELECT is a rewrite, not a plain allow).
     let matched = events.iter().find(|e| {
-        e.event == "statement" && e.decision.as_deref() == Some("allow") && e.rows == Some(2)
+        e.event == "statement" && e.decision.as_deref() == Some("rewritten") && e.rows == Some(2)
     });
     let matched = matched
-        .unwrap_or_else(|| panic!("expected an allowed 2-row statement event, got {events:?}"));
+        .unwrap_or_else(|| panic!("expected a rewritten 2-row statement event, got {events:?}"));
     assert_eq!(
         matched.engine.as_deref(),
         Some(expected_engine),
-        "allowed statement event must carry the engine field, got {matched:?}"
+        "rewritten statement event must carry the engine field, got {matched:?}"
     );
 }
 
@@ -807,6 +810,31 @@ async fn scenario_masked_and_capped(server: Server) {
         .any(|c| c.column.ends_with("big.email") && c.strategy == "redact" && c.fields == 50));
 }
 
+async fn scenario_check_preflight_succeeds(server: Server) {
+    let env = start_env(server, |_| {}).await;
+    // `dbshield check` runs the same preflight snapshot against the upstream;
+    // drive it directly (the CLI wrapper is a thin println shell over this).
+    let cfg = dbshield::config::UpstreamConfig {
+        host: "127.0.0.1".into(),
+        port: env.db_port,
+        user: "root".into(),
+        password: "shield".into(),
+        database: "app".into(),
+        sslmode: match server {
+            Server::MySql => dbshield::config::SslMode::Require,
+            Server::MariaDb => dbshield::config::SslMode::Prefer,
+        },
+    };
+    let info = dbshield::mysql::proxy::preflight::snapshot(
+        &cfg,
+        std::time::Duration::from_secs(15),
+        dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+    )
+    .await
+    .expect("check preflight should succeed against a direct upstream");
+    assert!(!info.version.is_empty());
+}
+
 async fn scenario_kill_translation(server: Server) {
     let env = start_env(server, |_| {}).await;
 
@@ -992,6 +1020,14 @@ async fn mysql_kill_translation() {
 #[tokio::test]
 async fn mariadb_kill_translation() {
     scenario_kill_translation(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_check_preflight_succeeds() {
+    scenario_check_preflight_succeeds(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_check_preflight_succeeds() {
+    scenario_check_preflight_succeeds(Server::MariaDb).await
 }
 
 /// Cold-cache caching_sha2 over plaintext must fail closed, actionably.

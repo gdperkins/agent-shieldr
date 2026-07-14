@@ -1,15 +1,20 @@
 # dbshield
 
-A single-binary read-only PostgreSQL proxy for AI coding agents. Point it at
-your real database and hand the agent a `localhost` connection string. The
-agent never sees your credentials and **physically cannot write** to the
-database — writes are blocked by three independent layers, sensitive columns
-are masked in-flight, result sizes are capped, and every statement the agent
-attempts is written to a structured audit log.
+A single-binary read-only **PostgreSQL and MySQL/MariaDB** proxy for AI coding
+agents. Point it at your real database and hand the agent a `localhost`
+connection string. The agent never sees your credentials and **physically
+cannot write** to the database — writes are blocked by three independent
+layers, sensitive columns are masked in-flight, result sizes are capped, and
+every statement the agent attempts is written to a structured audit log.
 
 ```
-agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM──▶ your real PostgreSQL
+agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real PostgreSQL
+agent ──mysql wire,    plaintext, 127.0.0.1──▶ dbshield ──TLS, caching_sha2──▶ your real MySQL/MariaDB
 ```
+
+The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
+`mysql://` (or `mariadb://`) for MySQL/MariaDB. Everything below applies to
+both unless noted; see [MySQL / MariaDB](#mysql--mariadb) for the specifics.
 
 Zero infrastructure changes: no database extensions, no gateway to deploy, no
 accounts, **no telemetry, ever**.
@@ -178,6 +183,51 @@ dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler
 dbshield check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
 ```
 
+## MySQL / MariaDB
+
+Point dbshield at a `mysql://` or `mariadb://` upstream and it serves the same
+read-only, masked, row-capped, audited view over the MySQL classic protocol:
+
+```
+dbshield "mysql://user:pass@db.internal:3306/app?ssl-mode=REQUIRED" \
+  --mask 'users.email:redact' --deny-table payments
+```
+
+Supported servers: **MySQL 8.0+** and **MariaDB 10.6+** (older versions may
+work but are untested). The same three independent layers apply:
+
+1. **SQL classification** — an allowlist over `sqlparser-rs` (MySQL dialect):
+   `SELECT`/`SHOW`/`EXPLAIN`/`USE`/`SET`/transaction control only; DML/DDL,
+   `LOAD DATA`, `INTO OUTFILE`, a function blocklist (`SLEEP`, `LOAD_FILE`,
+   advisory locks, …), and multi-statement batches are rejected. Anything the
+   parser cannot parse is rejected (fail closed). `pg_query` remains the only
+   parser on the PostgreSQL path; the sqlparser exception is scoped to the
+   MySQL engine (see `DECISIONS.md`).
+2. **Session read-only guard** — `SET SESSION transaction_read_only = ON`
+   (MySQL) / `tx_read_only = ON` (MariaDB) plus a statement-timeout guard,
+   re-applied on `COM_RESET_CONNECTION` and verified via read-back.
+3. **Optional restricted upstream role** (documentation) — grant the proxy
+   user `SELECT` only for defense in depth (your call, not required).
+
+Prepared statements (`COM_STMT_*`, the binary protocol every modern driver
+uses) are classified and relayed with no bypass. Column **masking** works over
+both text and binary resultsets, resolving base columns through
+`information_schema` view definitions; non-string columns degrade to `NULL`.
+**Row caps** inject `LIMIT` into unbounded `SELECT`s and enforce a runtime
+counter that cancels an over-limit query via a side-connection `KILL QUERY`.
+Client cancellation (`KILL QUERY <proxy-issued-id>`, e.g. Ctrl-C in the
+`mysql` CLI) is translated to the real upstream thread; `KILL CONNECTION` and
+arbitrary ids are rejected.
+
+TLS uses MySQL-convention `ssl-mode=` values (`DISABLED`, `PREFERRED`,
+`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`), mapped onto the same rustls
+plumbing as the PG engine. As on the PG path, `VERIFY_CA` also verifies the
+hostname and fails closed on a mismatch — stricter than libmysql, which checks
+it only for `VERIFY_IDENTITY` (see `DECISIONS.md`).
+
+`dbshield check "mysql://…"` runs the MySQL preflight (connectivity, auth,
+guard verification, multiplexing-pooler probe) standalone.
+
 ## Development
 
 ```sh
@@ -206,7 +256,10 @@ cancel.
 
 ## Limitations (v1)
 
-- PostgreSQL only.
+- PostgreSQL and MySQL/MariaDB are both supported. The MySQL X Protocol
+  (`mysqlx`, port 33060) is out of scope — dbshield speaks the classic protocol
+  only — and `caching_sha2_password` *full* authentication requires TLS
+  (fast-path cached auth works on any channel).
 - Read-only only — no write approval workflow.
 - Deny-tables match statement-visible relations; a view whose *base* table is
   deny-listed is **not** blocked unless the view itself is listed (masking, by

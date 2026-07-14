@@ -1128,7 +1128,7 @@ impl Session {
                 strategy.push_str(" (masked_by_name)");
             }
             if slot.degraded_to_null {
-                strategy.push_str(" (degraded_to_null: non-text binary column)");
+                strategy.push_str(" (degraded_to_null: non-string column)");
             }
             *self
                 .mask_totals

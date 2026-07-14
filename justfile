@@ -43,6 +43,10 @@ ci: lint test
 demo:
     ./scripts/demo.sh
 
+# Run the interactive MySQL demo (needs Docker + the mysql CLI).
+demo-mysql:
+    ./scripts/demo-mysql.sh
+
 # Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 test-supabase:

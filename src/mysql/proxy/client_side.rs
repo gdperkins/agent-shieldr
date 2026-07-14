@@ -10,11 +10,25 @@ use anyhow::{bail, Result};
 use mysql_common::constants::CapabilityFlags;
 use rand::Rng;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
-static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(1000);
+/// A per-session synthetic connection id handed to the client in HandshakeV10
+/// and mapped to the real upstream thread id in the cancel map. Random and
+/// nonzero so a client cannot cancel another client's query by enumerating
+/// ids (the sequential predecessor was trivially guessable). A u32 collision
+/// between two live sessions is ~N/2^32 (astronomically unlikely on a
+/// loopback proxy with a handful of agents), and the map does not detect it:
+/// the second registration overwrites the first's entry, so until one of the
+/// two disconnects a self-cancel could target the other session's upstream
+/// thread, and the first teardown removes the shared key from under the
+/// survivor. Both effects stay within the same same-trust query-cancel blast
+/// radius as the guessable scheme this replaces (KILL QUERY only, never KILL
+/// CONNECTION; session always survives), so we accept the collision rather
+/// than reserve ids under the map lock.
+fn alloc_synthetic_id() -> u32 {
+    rand::thread_rng().gen_range(1..=u32::MAX)
+}
 
 /// Minimal HandshakeResponse41 parse: we only need the capability flags —
 /// username/database are ignored (trust auth; we always proxy to the
@@ -51,7 +65,7 @@ pub async fn serve_connection(
     for b in salt.iter_mut() {
         *b = rand::thread_rng().gen_range(1..=125); // printable-ish, never NUL
     }
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+    let thread_id = alloc_synthetic_id();
     let advertised = super::proxy_caps() & shared.server.capabilities;
     let hello = build_server_handshake(&shared.server.version, thread_id, &salt, advertised);
     writer.write_payload(0, &hello).await?;
@@ -159,5 +173,16 @@ mod tests {
         let ssl = (CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_SSL).bits();
         assert!(parse_client_response(&response(ssl)).is_err());
         assert!(parse_client_response(&[0x01, 0x02]).is_err()); // truncated
+    }
+
+    #[test]
+    fn synthetic_ids_are_nonzero_and_not_sequential() {
+        // Random ids: nonzero, and (with overwhelming probability) not the
+        // old sequential 1000,1001,... pattern. Sample a batch.
+        let ids: Vec<u32> = (0..64).map(|_| super::alloc_synthetic_id()).collect();
+        assert!(ids.iter().all(|&id| id != 0), "ids must be nonzero");
+        // Not a contiguous run (the old counter produced id+1 each call).
+        let sequential = ids.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+        assert!(!sequential, "ids must not be sequential: {ids:?}");
     }
 }
