@@ -11,10 +11,14 @@ masking engine, row caps, and the audit pipeline.
 
 ## 1. System context
 
-dbshield is a man-in-the-middle for the PostgreSQL v3 wire protocol. The agent
-speaks plaintext to `127.0.0.1`; dbshield speaks TLS + SCRAM to the real
-database using credentials the agent never sees. Every frame passes through a
-policy/masking/cap pipeline before it is relayed.
+dbshield is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
+a parallel per-engine stack, the MySQL/MariaDB classic protocol — see §13; the
+upstream URL scheme selects the engine). The agent speaks plaintext to
+`127.0.0.1`; dbshield speaks TLS + SCRAM (PostgreSQL) or TLS + the native/
+caching_sha2 handshake (MySQL) to the real database using credentials the agent
+never sees. Every frame passes through a policy/masking/cap pipeline before it
+is relayed. The diagram below shows the PostgreSQL path; the MySQL path is
+structurally identical with MySQL framing and auth.
 
 ```mermaid
 flowchart LR
@@ -534,7 +538,8 @@ binary-decoding driver.
 
 **Boundaries (v1, see README + DECISIONS)**
 
-- PostgreSQL only; read-only only (no write-approval workflow).
+- Read-only only (no write-approval workflow); PostgreSQL and
+  MySQL/MariaDB engines (see §13), one upstream per proxy instance.
 - Deny-tables match *statement-visible* relations — a view over a deny-listed
   base table is not blocked unless the view itself is listed (masking, by
   contrast, does resolve through views).

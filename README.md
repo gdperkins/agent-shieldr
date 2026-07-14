@@ -206,8 +206,8 @@ work but are untested). The same three independent layers apply:
 2. **Session read-only guard** — `SET SESSION transaction_read_only = ON`
    (MySQL) / `tx_read_only = ON` (MariaDB) plus a statement-timeout guard,
    re-applied on `COM_RESET_CONNECTION` and verified via read-back.
-3. **Restricted upstream role** (documentation) — grant the proxy user
-   `SELECT` only.
+3. **Optional restricted upstream role** (documentation) — grant the proxy
+   user `SELECT` only for defense in depth (your call, not required).
 
 Prepared statements (`COM_STMT_*`, the binary protocol every modern driver
 uses) are classified and relayed with no bypass. Column **masking** works over
