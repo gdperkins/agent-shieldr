@@ -56,7 +56,7 @@ pub async fn serve_connection(
     let hello = build_server_handshake(&shared.server.version, thread_id, &salt, advertised);
     writer.write_payload(0, &hello).await?;
 
-    let (resp_seq, resp) = match reader.next_payload().await? {
+    let (reply_seq, resp) = match reader.next_payload().await? {
         Some(p) => p,
         None => return Ok(()), // client probed and left
     };
@@ -64,13 +64,13 @@ pub async fn serve_connection(
         Ok(c) => c,
         Err(e) => {
             let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
-            let _ = writer.write_payload(resp_seq.wrapping_add(1), &err).await;
+            let _ = writer.write_payload(reply_seq, &err).await;
             bail!(e);
         }
     };
     let effective = client_caps & advertised;
     writer
-        .write_payload(resp_seq.wrapping_add(1), &build_handshake_ok())
+        .write_payload(reply_seq, &build_handshake_ok())
         .await?;
 
     // Per-connection upstream, pinned to the same effective capability set.

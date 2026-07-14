@@ -207,7 +207,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
 
     // The server speaks first. Read the handshake straight off the TCP
     // stream; the server sends nothing further until our response.
-    let (hs_seq, hs_payload) = {
+    let (reply_seq, hs_payload) = {
         let mut r = PacketReader::new(&mut tcp);
         let (seq, payload) = r
             .next_payload()
@@ -242,7 +242,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         }
     };
 
-    let mut seq = hs_seq.wrapping_add(1);
+    let mut seq = reply_seq;
     let wire_caps = if use_tls {
         effective | CapabilityFlags::CLIENT_SSL
     } else {

@@ -60,16 +60,17 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
     }
 
     /// Next logical payload, reassembling `0xFFFFFF`-length continuations.
-    /// Returns the first packet's sequence id. Capped at `MAX_COMMAND_LEN`.
+    /// Returns the sequence id a **response** to this payload must carry
+    /// (the last received packet's seq + 1 — for split commands that is NOT
+    /// first-seq + 1). Capped at `MAX_COMMAND_LEN`.
     pub async fn next_payload(&mut self) -> Result<Option<(u8, Bytes)>> {
         let first = match self.next_packet().await? {
             Some(p) => p,
             None => return Ok(None),
         };
         if first.payload.len() < MAX_PAYLOAD {
-            return Ok(Some((first.seq, first.payload)));
+            return Ok(Some((first.seq.wrapping_add(1), first.payload)));
         }
-        let seq = first.seq;
         let mut out = BytesMut::from(&first.payload[..]);
         loop {
             let p = match self.next_packet().await? {
@@ -81,7 +82,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                 bail!("packet exceeds {MAX_COMMAND_LEN} bytes");
             }
             if p.payload.len() < MAX_PAYLOAD {
-                return Ok(Some((seq, out.freeze())));
+                return Ok(Some((p.seq.wrapping_add(1), out.freeze())));
             }
         }
     }
@@ -251,17 +252,27 @@ mod tests {
 
     #[tokio::test]
     async fn assembles_split_payload() {
-        // A 0xFFFFFF-byte chunk followed by a 1-byte remainder: the
-        // assembled size lands exactly at MAX_COMMAND_LEN (16MiB), which
-        // must still be accepted (the cap rejects only what exceeds it).
+        // A 0xFFFFFF-byte chunk followed by a 1-byte remainder. (A longer
+        // remainder would push the assembled total past MAX_COMMAND_LEN,
+        // which is exactly MAX_PAYLOAD + 1 — see `oversized_assembly_rejected`
+        // for that boundary.)
         let big = vec![0xAAu8; MAX_PAYLOAD];
-        let data = wire(&[(&big, 0), (b"x", 1)]);
+        let data = wire(&[(&big, 0), (b"e", 1)]);
         let mut r = PacketReader::new(&data[..]);
-        let (seq, payload) = r.next_payload().await.unwrap().unwrap();
-        assert_eq!(seq, 0);
+        let (reply_seq, payload) = r.next_payload().await.unwrap().unwrap();
+        // Last packet of the request had seq 1 → a response must carry 2.
+        assert_eq!(reply_seq, 2);
         assert_eq!(payload.len(), MAX_PAYLOAD + 1);
-        assert_eq!(payload.len(), MAX_COMMAND_LEN);
-        assert_eq!(payload[MAX_PAYLOAD], b'x');
+        assert_eq!(&payload[MAX_PAYLOAD..], b"e");
+    }
+
+    #[tokio::test]
+    async fn reply_seq_for_single_packet_payload() {
+        let data = wire(&[(b"hello", 0)]);
+        let mut r = PacketReader::new(&data[..]);
+        let (reply_seq, payload) = r.next_payload().await.unwrap().unwrap();
+        assert_eq!(reply_seq, 1);
+        assert_eq!(&payload[..], b"hello");
     }
 
     #[tokio::test]

@@ -53,16 +53,16 @@ impl Session {
 
     pub async fn run(mut self) -> Result<()> {
         loop {
-            let Some((_, cmd)) = self.client_r.next_payload().await? else {
+            let Some((reply_seq, cmd)) = self.client_r.next_payload().await? else {
                 return Ok(());
             };
             let Some(&op) = cmd.first() else {
                 bail!("empty command packet");
             };
             match op {
-                0x01 => return Ok(()),                  // COM_QUIT
-                0x0E => self.relay_ping(&cmd).await?,   // COM_PING
-                0x03 => self.handle_query(&cmd).await?, // COM_QUERY
+                0x01 => return Ok(()),                             // COM_QUIT
+                0x0E => self.relay_ping(&cmd).await?,              // COM_PING
+                0x03 => self.handle_query(reply_seq, &cmd).await?, // COM_QUERY
                 // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
                 // response; answering would desync the client. Tear down.
                 0x18 | 0x19 => {
@@ -73,7 +73,7 @@ impl Session {
                     self.shared.audit.emit(ev);
                     bail!("no-response command {op:#04x}; tearing down");
                 }
-                other => self.reject_command(other).await?,
+                other => self.reject_command(reply_seq, other).await?,
             }
         }
     }
@@ -89,7 +89,7 @@ impl Session {
         self.client_w.forward(&p).await
     }
 
-    async fn reject_command(&mut self, op: u8) -> Result<()> {
+    async fn reject_command(&mut self, reply_seq: u8, op: u8) -> Result<()> {
         let name = command_name(op);
         let mut ev = self.event("rejected_command");
         ev.reason = Some(format!("command {name} is not permitted"));
@@ -99,18 +99,18 @@ impl Session {
             "42000",
             &format!("dbshield: command {name} is not permitted"),
         );
-        self.client_w.write_payload(1, &err).await?;
+        self.client_w.write_payload(reply_seq, &err).await?;
         Ok(())
     }
 
-    async fn handle_query(&mut self, cmd: &[u8]) -> Result<()> {
+    async fn handle_query(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         // Charset note: both sides are pinned to utf8mb4 in the handshakes;
         // non-UTF-8 bytes here mean a client we refuse to classify for
         // (fail closed — ASCII-transparency is a classifier soundness
         // precondition, see spec).
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
             let err = build_err(1064, "42000", "dbshield: query must be valid UTF-8");
-            self.client_w.write_payload(1, &err).await?;
+            self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 query bytes".into());
             self.shared.audit.emit(ev);
@@ -135,7 +135,7 @@ impl Session {
                 ev.decision = Some("reject".into());
                 self.shared.audit.emit(ev);
                 let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
-                self.client_w.write_payload(1, &err).await?;
+                self.client_w.write_payload(reply_seq, &err).await?;
                 Ok(())
             }
             Verdict::Allow { kind } => {
@@ -158,7 +158,7 @@ impl Session {
                         ev.reason = Some(format!("{e:#}"));
                         self.shared.audit.emit(ev);
                         let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
-                        let _ = self.client_w.write_payload(1, &err).await;
+                        let _ = self.client_w.write_payload(reply_seq, &err).await;
                         Err(e)
                     }
                 }
@@ -616,6 +616,45 @@ mod tests {
         assert_eq!(err[0], 0xFF);
 
         assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    async fn read_packet_with_seq(s: &mut DuplexStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 4];
+        s.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await.unwrap();
+        (header[3], payload)
+    }
+
+    #[tokio::test]
+    async fn split_rejected_command_gets_correctly_sequenced_err() {
+        let (session, mut client, _up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        // One logical COM_QUERY of exactly MAX_PAYLOAD + 1 bytes (the cap):
+        // 0x03, then spaces, with "INSERT INTO t VALUES (1)" at the very end
+        // so the final ')' lands alone in the second wire packet (seq 1).
+        let sql_tail = b"INSERT INTO t VALUES (1)";
+        let mut logical = vec![b' '; MAX_PAYLOAD + 1];
+        logical[0] = 0x03;
+        let tail_start = logical.len() - sql_tail.len();
+        logical[tail_start..].copy_from_slice(sql_tail);
+
+        let first: Vec<u8> = packet(0, &logical[..MAX_PAYLOAD]);
+        let second: Vec<u8> = packet(1, &logical[MAX_PAYLOAD..]);
+        client.write_all(&first).await.unwrap();
+        client.write_all(&second).await.unwrap();
+
+        let (seq, err) = read_packet_with_seq(&mut client).await;
+        assert_eq!(err[0], 0xFF, "must be a synthetic ERR");
+        assert_eq!(
+            seq, 2,
+            "reply to a request ending at seq 1 must carry seq 2"
+        );
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
     }
 
     #[tokio::test]
