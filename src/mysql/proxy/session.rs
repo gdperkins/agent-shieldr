@@ -329,7 +329,7 @@ impl Session {
                 Verdict::Allow(a) if a.forward_sql.is_some() || a.use_db.is_some() => {
                     Verdict::Reject {
                         kind: a.kind.to_string(),
-                        reason: format!("{} is not preparable through dbshield", a.kind),
+                        reason: format!("{} is not preparable", a.kind),
                     }
                 }
                 v => v,
