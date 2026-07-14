@@ -9,12 +9,13 @@ use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
 use crate::mysql::packets::{
-    build_err, eof_status, is_eof, ok_status, read_lenenc_int, Packet, PacketReader, PacketWriter,
-    MAX_PAYLOAD,
+    build_err, eof_status, is_eof, ok_status, parse_stmt_prepare_ok, read_lenenc_int, Packet,
+    PacketReader, PacketWriter, StmtPrepareOk, MAX_PAYLOAD,
 };
 use crate::net::BoxedStream;
 use crate::rules::DenyTable;
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{ReadHalf, WriteHalf};
@@ -29,6 +30,29 @@ struct Relayed {
     server_err: bool,
 }
 
+/// One server-side prepared statement this session prepared through policy.
+/// M4 (masking) extends this with column metadata; M5 (row caps) consumes
+/// `kind`. Entries exist only for statements the classifier allowed and the
+/// server confirmed, so the table is bounded by the server's own
+/// max_prepared_stmt_count.
+struct PreparedStmt {
+    #[allow(dead_code)] // read back from `stmts` starting in Task 3
+    sql: String,
+    #[allow(dead_code)]
+    kind: &'static str,
+    #[allow(dead_code)] // consumed by M4/M5
+    num_params: u16,
+    #[allow(dead_code)]
+    num_columns: u16,
+}
+
+/// Outcome of relaying a COM_STMT_PREPARE response.
+enum PrepareRelay {
+    /// Server answered ERR; already forwarded to the client verbatim.
+    ServerErr(String),
+    Prepared(StmtPrepareOk),
+}
+
 pub struct Session {
     client_r: PacketReader<ReadHalf<BoxedStream>>,
     client_w: PacketWriter<WriteHalf<BoxedStream>>,
@@ -41,6 +65,8 @@ pub struct Session {
     current_db: String,
     /// Parsed once from `shared.settings.deny_tables` (Task 3's `DenyTable`).
     deny_tables: Vec<DenyTable>,
+    /// Prepared statements by server-assigned id (COM_STMT_PREPARE OK head).
+    stmts: HashMap<u32, PreparedStmt>,
 }
 
 impl Session {
@@ -66,6 +92,7 @@ impl Session {
             session_id: session_id.into(),
             current_db,
             deny_tables,
+            stmts: HashMap::new(),
         }
     }
 
@@ -84,11 +111,12 @@ impl Session {
                 bail!("empty command packet");
             };
             match op {
-                0x01 => return Ok(()),                               // COM_QUIT
-                0x0E => self.relay_ping(&cmd).await?,                // COM_PING
-                0x03 => self.handle_query(reply_seq, &cmd).await?,   // COM_QUERY
-                0x02 => self.handle_init_db(reply_seq, &cmd).await?, // COM_INIT_DB
-                0x1F => self.handle_reset_connection(&cmd).await?,   // COM_RESET_CONNECTION
+                0x01 => return Ok(()),                                    // COM_QUIT
+                0x0E => self.relay_ping(&cmd).await?,                     // COM_PING
+                0x03 => self.handle_query(reply_seq, &cmd).await?,        // COM_QUERY
+                0x02 => self.handle_init_db(reply_seq, &cmd).await?,      // COM_INIT_DB
+                0x1F => self.handle_reset_connection(&cmd).await?,        // COM_RESET_CONNECTION
+                0x16 => self.handle_stmt_prepare(reply_seq, &cmd).await?, // COM_STMT_PREPARE
                 // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
                 // response; answering would desync the client. Tear down.
                 0x18 | 0x19 => {
@@ -276,6 +304,157 @@ impl Session {
                     }
                 }
             }
+        }
+    }
+
+    /// COM_STMT_PREPARE: classified like COM_QUERY, with one extra fence —
+    /// only verdicts that forward the client's bytes verbatim are preparable.
+    /// A rewrite verdict (BEGIN) or state-tracking verdict (USE) cannot be
+    /// honored through PREPARE/EXECUTE, so those fail closed.
+    async fn handle_stmt_prepare(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
+        let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
+            let err = build_err(1064, "42000", "dbshield: statement must be valid UTF-8");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            let mut ev = self.event("rejected");
+            ev.reason = Some("non-UTF-8 prepare bytes".into());
+            self.shared.audit.emit(ev);
+            return Ok(());
+        };
+        let sql = sql.trim().to_string();
+
+        let verdict = if self.shared.settings.layer1_enforce {
+            match classify(
+                &sql,
+                &ClassifyCtx {
+                    deny_tables: &self.deny_tables,
+                    current_db: &self.current_db,
+                },
+            ) {
+                Verdict::Allow(a) if a.forward_sql.is_some() || a.use_db.is_some() => {
+                    Verdict::Reject {
+                        kind: a.kind.to_string(),
+                        reason: format!("{} is not preparable through dbshield", a.kind),
+                    }
+                }
+                v => v,
+            }
+        } else {
+            Verdict::Allow(Allowed {
+                kind: "unclassified",
+                forward_sql: None,
+                use_db: None,
+            })
+        };
+
+        let allowed = match verdict {
+            Verdict::Reject { kind, reason } => {
+                let mut ev = self.event("rejected");
+                ev.sql = Some(sql);
+                ev.kind = Some(kind);
+                ev.reason = Some(reason.clone());
+                ev.decision = Some("reject".into());
+                self.shared.audit.emit(ev);
+                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                self.client_w.write_payload(reply_seq, &err).await?;
+                return Ok(());
+            }
+            Verdict::Allow(a) => a,
+        };
+
+        self.upstream.writer.write_payload(0, cmd).await?;
+        match self.relay_prepare_response().await {
+            Ok(PrepareRelay::Prepared(head)) => {
+                self.stmts.insert(
+                    head.stmt_id,
+                    PreparedStmt {
+                        sql: sql.clone(),
+                        kind: allowed.kind,
+                        num_params: head.num_params,
+                        num_columns: head.num_columns,
+                    },
+                );
+                let mut ev = self.event("prepare");
+                ev.sql = Some(sql);
+                ev.kind = Some(allowed.kind.into());
+                ev.decision = Some("allow".into());
+                self.shared.audit.emit(ev);
+                Ok(())
+            }
+            Ok(PrepareRelay::ServerErr(server_err)) => {
+                let mut ev = self.event("prepare");
+                ev.sql = Some(sql);
+                ev.kind = Some(allowed.kind.into());
+                ev.decision = Some("allow".into());
+                ev.reason = Some(server_err);
+                self.shared.audit.emit(ev);
+                Ok(())
+            }
+            Err(e) => {
+                let mut ev = self.event("protocol_violation");
+                ev.sql = Some(sql);
+                ev.reason = Some(format!("{e:#}"));
+                self.shared.audit.emit(ev);
+                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let _ = self.client_w.write_payload(reply_seq, &err).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Relays one COM_STMT_PREPARE response: the ERR or OK head, then (on OK)
+    /// the parameter- and column-definition blocks. Classic framing — each
+    /// non-empty block is `count` ColumnDefinition41 packets plus an EOF.
+    async fn relay_prepare_response(&mut self) -> Result<PrepareRelay> {
+        let head = self
+            .upstream
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on COM_STMT_PREPARE")?;
+        if head.payload.first() == Some(&0xFF) {
+            let msg = crate::mysql::packets::format_err(&head.payload);
+            self.client_w.forward(&head).await?;
+            return Ok(PrepareRelay::ServerErr(msg));
+        }
+        let Some(ok) = parse_stmt_prepare_ok(&head.payload) else {
+            bail!("malformed COM_STMT_PREPARE response head");
+        };
+        self.client_w.forward(&head).await?;
+        if ok.num_params > 0 {
+            self.relay_metadata_block(ok.num_params).await?;
+        }
+        if ok.num_columns > 0 {
+            self.relay_metadata_block(ok.num_columns).await?;
+        }
+        Ok(PrepareRelay::Prepared(ok))
+    }
+
+    /// Relays `count` definition packets plus the terminating EOF, tolerating
+    /// 0xFFFFFF continuations. Anything else is a protocol violation.
+    async fn relay_metadata_block(&mut self, count: u16) -> Result<()> {
+        let mut remaining = u32::from(count);
+        let mut continued = false;
+        loop {
+            let p = self
+                .upstream
+                .reader
+                .next_packet()
+                .await?
+                .context("upstream closed in prepare metadata")?;
+            let was_continuation = continued;
+            continued = p.payload.len() == MAX_PAYLOAD;
+            if was_continuation {
+                self.client_w.forward(&p).await?;
+                continue;
+            }
+            if remaining == 0 {
+                if !is_eof(&p.payload) {
+                    bail!("expected EOF terminating prepare metadata");
+                }
+                return self.client_w.forward(&p).await;
+            }
+            remaining -= 1;
+            self.client_w.forward(&p).await?;
         }
     }
 
@@ -556,8 +735,8 @@ mod tests {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
 
-        // COM_STMT_PREPARE (0x16): rejected in M1.
-        client.write_all(&packet(0, b"\x16SELECT 1")).await.unwrap();
+        // COM_CHANGE_USER (0x11): rejected (re-auth as another user).
+        client.write_all(&packet(0, b"\x11")).await.unwrap();
         assert_eq!(read_packet(&mut client).await[0], 0xFF);
 
         // SELECT answered with OK carrying SERVER_MORE_RESULTS_EXISTS → teardown.
@@ -984,5 +1163,160 @@ mod tests {
         up.write_all(&packet(1, &err)).await.unwrap();
 
         assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn prepared_insert_rejected_never_reaches_upstream() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16INSERT INTO t VALUES (?)"))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "rejected prepare leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_begin_rejected_not_preparable() {
+        // BEGIN classifies as a rewrite (forward_sql) — not honorable through
+        // PREPARE/EXECUTE, so it fails closed at prepare time.
+        let (session, mut client, _up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x16BEGIN")).await.unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("not preparable"));
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_prepare_relays_ok_head_and_metadata_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) = harness_with_audit(audit.clone());
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16SELECT id FROM t WHERE id > ?"))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x16SELECT id FROM t WHERE id > ?");
+
+        // OK head: stmt_id=7, num_columns=1, num_params=1.
+        let head = [0x00u8, 7, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
+        let coldef = [0x03u8, b'd', b'e', b'f'];
+        let eof = [0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &head)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap(); // param definition
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &coldef)).await.unwrap(); // column definition
+        up.write_all(&packet(5, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, head.to_vec());
+        assert_eq!(read_packet(&mut client).await, coldef.to_vec());
+        assert_eq!(read_packet(&mut client).await, eof.to_vec());
+        assert_eq!(read_packet(&mut client).await, coldef.to_vec());
+        assert_eq!(read_packet(&mut client).await, eof.to_vec());
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let prep = contents
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+            .find(|e| e.event == "prepare")
+            .expect("a prepare audit event was recorded");
+        assert_eq!(prep.kind.as_deref(), Some("select"));
+        assert!(prep.sql.as_deref().unwrap().contains("SELECT id FROM t"));
+    }
+
+    #[tokio::test]
+    async fn stmt_prepare_zero_params_zero_columns_relays_head_only() {
+        // SET is preparable (forwarded verbatim) and prepares with no
+        // parameter or column metadata: the response is the bare OK head.
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16SET autocommit = 1"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        let head = [0x00u8, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        up.write_all(&packet(1, &head)).await.unwrap();
+        assert_eq!(read_packet(&mut client).await, head.to_vec());
+
+        // Session still serves the next command.
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await;
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_prepare_server_err_forwarded_session_continues() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16SELECT missing_col FROM t"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        let err = [
+            0xFFu8, 0x36, 0x04, b'#', b'4', b'2', b'S', b'2', b'2', b'b', b'a', b'd',
+        ];
+        up.write_all(&packet(1, &err)).await.unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_prepare_layer1_off_forwards_unclassified() {
+        let (mut session, mut client, mut up) = harness();
+        session.shared_settings_layer1_off_for_test();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16INSERT INTO t VALUES (?)"))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(fwd[0], 0x16); // reached upstream — layer 2's job at execute
+        let head = [0x00u8, 3, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let coldef = [0x03u8, b'd', b'e', b'f'];
+        let eof = [0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &head)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        assert_eq!(read_packet(&mut client).await, head.to_vec());
+        assert_eq!(read_packet(&mut client).await, coldef.to_vec());
+        assert_eq!(read_packet(&mut client).await, eof.to_vec());
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
     }
 }
