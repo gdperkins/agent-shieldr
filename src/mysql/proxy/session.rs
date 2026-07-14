@@ -182,7 +182,14 @@ impl Session {
                 self.refresh_catalog = false;
                 if !self.refreshed_catalog && !self.shared.settings.masks.is_empty() {
                     self.refreshed_catalog = true;
-                    super::populate_catalog(&mut self.upstream, &self.shared.catalog).await?;
+                    if let Err(e) =
+                        super::populate_catalog(&mut self.upstream, &self.shared.catalog).await
+                    {
+                        let mut ev = self.event("protocol_violation");
+                        ev.reason = Some(format!("catalog refresh failed: {e:#}"));
+                        self.shared.audit.emit(ev);
+                        return Err(e);
+                    }
                 }
             }
             match op {
@@ -2733,5 +2740,330 @@ mod tests {
         );
         assert_eq!(stmt.rows, Some(1));
         assert!(stmt.masked.is_some());
+    }
+
+    #[tokio::test]
+    async fn masked_split_row_is_reassembled_and_rewritten() {
+        // One masked text row whose logical payload exceeds MAX_PAYLOAD: the
+        // wire splits it into a full MAX_PAYLOAD packet + a short
+        // continuation. The masked-rows loop must reassemble before
+        // rewriting — the client sees ONE rewritten row, not raw fragments.
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("t.email:redact"), AuditHandle::disabled());
+        session
+            .shared
+            .catalog
+            .install(&[vec![Some("d".to_string()), Some("t".to_string())]], &[]);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM t"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "t", "t", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+
+        // A single lenenc-string field (0xFD + 3-byte length + content)
+        // whose logical size exceeds MAX_PAYLOAD (forcing a wire split) but
+        // lands exactly at MAX_COMMAND_LEN (MAX_PAYLOAD + 1) — under the cap.
+        let content_len = MAX_COMMAND_LEN - 4;
+        let mut field = Vec::with_capacity(content_len + 4);
+        field.push(0xFD);
+        field.extend_from_slice(&(content_len as u32).to_le_bytes()[..3]);
+        field.extend(std::iter::repeat_n(b'a', content_len));
+        assert_eq!(field.len(), MAX_COMMAND_LEN);
+        up.write_all(&packet(4, &field[..MAX_PAYLOAD]))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &field[MAX_PAYLOAD..]))
+            .await
+            .unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        let _ = read_packet(&mut client).await; // colcount
+        let _ = read_packet(&mut client).await; // coldef
+        let _ = read_packet(&mut client).await; // cols eof
+        let (row_seq, row) = read_packet_with_seq(&mut client).await;
+        let mut expected = vec![8u8];
+        expected.extend_from_slice(b"[MASKED]");
+        assert_eq!(row, expected);
+        let (eof_seq, got_eof) = read_packet_with_seq(&mut client).await;
+        assert_eq!(got_eof, eof);
+        assert_eq!(
+            eof_seq,
+            row_seq.wrapping_add(1),
+            "row and terminating EOF seqs must be consecutive"
+        );
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn masked_row_over_command_cap_tears_down() {
+        // A logical row split across two full MAX_PAYLOAD packets + a
+        // remainder: its reassembled length exceeds MAX_COMMAND_LEN before
+        // the row is ever complete — fail closed, never buffer past the cap.
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("t.email:redact"), AuditHandle::disabled());
+        session
+            .shared
+            .catalog
+            .install(&[vec![Some("d".to_string()), Some("t".to_string())]], &[]);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM t"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "t", "t", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+
+        let chunk = vec![0x61u8; MAX_PAYLOAD];
+        up.write_all(&packet(4, &chunk)).await.unwrap();
+        up.write_all(&packet(5, &chunk)).await.unwrap();
+        up.write_all(&packet(6, &[0x62, 0x62, 0x62])).await.unwrap();
+
+        let _ = read_packet(&mut client).await; // colcount
+        let _ = read_packet(&mut client).await; // coldef
+        let _ = read_packet(&mut client).await; // cols eof
+
+        // The teardown path's generic error handler (shared with every other
+        // relay-error teardown, e.g. `rows_eof_more_results_tears_down`)
+        // still answers with a synthetic dbshield ERR — that is not row
+        // data. What must never happen is the over-cap row (or any
+        // fragment/rewrite of it) reaching the client.
+        let (_, next) = read_packet_with_seq(&mut client).await;
+        assert_eq!(next[0], 0xFF, "must not be a masked/unmasked row");
+
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn masked_multi_row_seq_continuity() {
+        // Three maskable rows: every client-visible packet (colcount,
+        // coldef, EOF, three rewritten rows, EOF) must carry a gapless seq.
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("t.email:redact"), AuditHandle::disabled());
+        session
+            .shared
+            .catalog
+            .install(&[vec![Some("d".to_string()), Some("t".to_string())]], &[]);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM t"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "t", "t", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[0x05, b'a', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &[0x05, b'b', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(6, &[0x05, b'c', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(7, &eof)).await.unwrap();
+
+        let mut expected_row = vec![8u8];
+        expected_row.extend_from_slice(b"[MASKED]");
+
+        let (s1, p1) = read_packet_with_seq(&mut client).await; // colcount
+        assert_eq!(p1, vec![0x01]);
+        let (s2, _) = read_packet_with_seq(&mut client).await; // coldef
+        let (s3, p3) = read_packet_with_seq(&mut client).await; // cols eof
+        assert_eq!(p3, eof);
+        let (s4, p4) = read_packet_with_seq(&mut client).await; // row 1
+        assert_eq!(p4, expected_row);
+        let (s5, p5) = read_packet_with_seq(&mut client).await; // row 2
+        assert_eq!(p5, expected_row);
+        let (s6, p6) = read_packet_with_seq(&mut client).await; // row 3
+        assert_eq!(p6, expected_row);
+        let (s7, p7) = read_packet_with_seq(&mut client).await; // terminating eof
+        assert_eq!(p7, eof);
+
+        let seqs = [s1, s2, s3, s4, s5, s6, s7];
+        for w in seqs.windows(2) {
+            assert_eq!(w[1], w[0].wrapping_add(1), "seqs must be gapless: {seqs:?}");
+        }
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn masked_mid_resultset_err_forwarded_and_session_survives() {
+        // Two rewritten rows then a mid-resultset ERR from upstream: both
+        // rows arrive, then the ERR, seq continuing the sequence — and the
+        // session survives to serve a following statement.
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("t.email:redact"), AuditHandle::disabled());
+        session
+            .shared
+            .catalog
+            .install(&[vec![Some("d".to_string()), Some("t".to_string())]], &[]);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM t"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "t", "t", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[0x05, b'a', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &[0x05, b'b', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        let server_err = vec![
+            0xFFu8, 0x51, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0', b'e', b'r', b'r',
+        ];
+        up.write_all(&packet(6, &server_err)).await.unwrap();
+
+        let _ = read_packet(&mut client).await; // colcount
+        let _ = read_packet(&mut client).await; // coldef
+        let _ = read_packet(&mut client).await; // cols eof
+        let mut expected_row = vec![8u8];
+        expected_row.extend_from_slice(b"[MASKED]");
+        let (row1_seq, row1) = read_packet_with_seq(&mut client).await;
+        assert_eq!(row1, expected_row);
+        let (row2_seq, row2) = read_packet_with_seq(&mut client).await;
+        assert_eq!(row2, expected_row);
+        assert_eq!(row2_seq, row1_seq.wrapping_add(1));
+        let (err_seq, got_err) = read_packet_with_seq(&mut client).await;
+        assert_eq!(got_err[0], 0xFF);
+        assert_eq!(got_err, server_err);
+        assert_eq!(
+            err_seq,
+            row2_seq.wrapping_add(1),
+            "ERR seq must continue the row sequence"
+        );
+
+        // The session must not tear down: it keeps accepting commands.
+        client
+            .write_all(&packet(0, b"\x03SELECT 1 LIMIT 1"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_failure_audits_then_tears_down() {
+        // Catalog knows nothing about `users` → fail closed masking + the
+        // refresh flag is set (mirrors
+        // `unknown_relation_masks_by_name_and_flags_refresh`). This time the
+        // refresh's first snapshot query itself errors: the session must
+        // audit a protocol_violation with the refresh-failure reason before
+        // tearing down — not disappear silently.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("*.email:redact"), audit.clone());
+        session.shared.catalog.install(&[], &[]); // populated but empty
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM users"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "users", "users", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[3, b'x', b'@', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, vec![0x01]);
+        let _ = read_packet(&mut client).await;
+        assert_eq!(read_packet(&mut client).await, eof);
+        let row = read_packet(&mut client).await;
+        let mut expected = vec![8u8];
+        expected.extend_from_slice(b"[MASKED]");
+        assert_eq!(row, expected);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        // Next command triggers the between-commands re-snapshot; script the
+        // refresh's first query (TABLES) to fail.
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let q = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q[1..]).contains("information_schema.TABLES"));
+        let err = vec![
+            0xFFu8, 0x84, 0x03, b'#', b'0', b'8', b'S', b'0', b'1', b'g', b'o', b'n', b'e',
+        ];
+        up.write_all(&packet(1, &err)).await.unwrap();
+
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let ev = contents
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+            .find(|e| e.event == "protocol_violation")
+            .expect("protocol_violation audit event");
+        assert!(
+            ev.reason
+                .as_deref()
+                .unwrap()
+                .contains("catalog refresh failed"),
+            "reason was: {:?}",
+            ev.reason
+        );
+
+        let _ = client;
     }
 }
