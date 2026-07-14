@@ -95,6 +95,17 @@ pub async fn serve_connection(
         bail!(e);
     }
 
+    // Mask resolution needs the relation/view snapshot before the first
+    // statement can be relayed. Failure refuses the connection (fail closed:
+    // no snapshot → masking cannot be guaranteed).
+    if !shared.settings.masks.is_empty() && !shared.catalog.is_populated() {
+        if let Err(e) = super::populate_catalog(&mut up, &shared.catalog).await {
+            let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+            let _ = writer.write_payload(0, &err).await;
+            bail!(e);
+        }
+    }
+
     let mut connect_ev = AuditEvent::connect(&session_id, peer);
     connect_ev.engine = Some(shared.server.flavor.as_str().into());
     shared.audit.emit(connect_ev);

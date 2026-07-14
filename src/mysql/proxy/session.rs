@@ -65,6 +65,10 @@ pub struct Session {
     deny_tables: Vec<DenyTable>,
     /// Prepared statements by server-assigned id (COM_STMT_PREPARE OK head).
     stmts: HashMap<u32, PreparedStmt>,
+    /// A resultset referenced a relation the catalog snapshot doesn't know;
+    /// re-snapshot before relaying the next command (at most once/session).
+    refresh_catalog: bool,
+    refreshed_catalog: bool,
 }
 
 impl Session {
@@ -91,6 +95,8 @@ impl Session {
             current_db,
             deny_tables,
             stmts: HashMap::new(),
+            refresh_catalog: false,
+            refreshed_catalog: false,
         }
     }
 
@@ -108,6 +114,18 @@ impl Session {
             let Some(&op) = cmd.first() else {
                 bail!("empty command packet");
             };
+
+            // Between-commands catalog refresh: the previous resultset saw a
+            // post-snapshot relation (its columns were masked by-name, fail
+            // closed). The upstream is idle between commands, so this is the
+            // one safe re-snapshot window. Once per session (PG parity).
+            if self.refresh_catalog {
+                self.refresh_catalog = false;
+                if !self.refreshed_catalog && !self.shared.settings.masks.is_empty() {
+                    self.refreshed_catalog = true;
+                    super::populate_catalog(&mut self.upstream, &self.shared.catalog).await?;
+                }
+            }
             match op {
                 0x01 => return Ok(()),                                    // COM_QUIT
                 0x0E => self.relay_ping(&cmd).await?,                     // COM_PING
@@ -660,6 +678,7 @@ impl Session {
             settings,
             audit: crate::audit::AuditHandle::disabled(),
             server: self.shared.server.clone(),
+            catalog: crate::mysql::columns::MySqlCatalog::default(),
         });
     }
 }
@@ -750,6 +769,7 @@ mod tests {
             settings,
             audit,
             server: info(),
+            catalog: crate::mysql::columns::MySqlCatalog::default(),
         });
         let session = Session::new(
             PacketReader::new(cr),
@@ -1731,6 +1751,35 @@ mod tests {
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
         assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1243);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_catalog_flag_resnapshots_between_commands() {
+        let (mut session, mut client, mut up) = {
+            let mut settings = test_settings();
+            settings.masks = crate::masking::MaskRule::parse_list("users.email").unwrap();
+            harness_with(settings, AuditHandle::disabled())
+        };
+        session.refresh_catalog = true;
+        let handle = tokio::spawn(session.run());
+
+        // Next command triggers the re-snapshot FIRST: TABLES_SQL…
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let q1 = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q1[1..]).contains("information_schema.TABLES"));
+        upstream_resultset(&mut up, &["app", "users"]).await;
+        // …then VIEWS_SQL…
+        let q2 = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q2[1..]).contains("information_schema.VIEWS"));
+        upstream_resultset(&mut up, &["app", "v", "select 1"]).await;
+        // …and only then the client's command.
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();

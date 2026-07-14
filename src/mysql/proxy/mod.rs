@@ -7,6 +7,7 @@ pub mod upstream;
 
 use crate::audit::{AuditEvent, AuditHandle};
 use crate::config::Settings;
+use crate::mysql::columns::MySqlCatalog;
 use anyhow::{Context, Result};
 use mysql_common::constants::CapabilityFlags;
 use std::net::SocketAddr;
@@ -49,6 +50,10 @@ pub struct Shared {
     /// Snapshotted at preflight; drives the client-side capability
     /// advertisement and flavor-specific guard SQL.
     pub server: upstream::ServerInfo,
+    /// Relation/view snapshot for mask resolution. Populated on the first
+    /// client connection when masks are configured; refreshed per-session
+    /// (once) when a resultset references a post-snapshot relation.
+    pub catalog: MySqlCatalog,
 }
 
 /// Applies then read-back-verifies the layer-2 session guards, auditing
@@ -79,6 +84,19 @@ pub(crate) async fn setup_guards(
     Ok(())
 }
 
+/// Snapshots the relation universe + view definitions for mask resolution.
+/// Runs only between commands (or before the session starts) — the classic
+/// protocol is strictly request-response, so the upstream is idle here.
+pub(crate) async fn populate_catalog(
+    up: &mut upstream::Upstream,
+    catalog: &MySqlCatalog,
+) -> Result<()> {
+    let tables = up.query_rows(crate::mysql::columns::TABLES_SQL).await?;
+    let views = up.query_rows(crate::mysql::columns::VIEWS_SQL).await?;
+    catalog.install(&tables, &views);
+    Ok(())
+}
+
 pub struct Proxy {
     listener: TcpListener,
     shared: Arc<Shared>,
@@ -100,6 +118,7 @@ impl Proxy {
             settings,
             audit,
             server,
+            catalog: MySqlCatalog::default(),
         });
         Ok(Proxy { listener, shared })
     }
@@ -179,6 +198,7 @@ mod tests {
                 flavor: Flavor::MySql,
                 capabilities: CapabilityFlags::CLIENT_PROTOCOL_41,
             },
+            catalog: crate::mysql::columns::MySqlCatalog::default(),
         }
     }
 
