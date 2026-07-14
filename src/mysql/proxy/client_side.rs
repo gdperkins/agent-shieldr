@@ -87,13 +87,9 @@ pub async fn serve_connection(
             bail!(e);
         }
     };
-    up.apply_guards(shared.settings.timeout).await?;
-    if let Err(e) = up.verify_guards().await {
-        let mut ev = AuditEvent::base(&session_id, "guard_verification_failed");
-        ev.client_addr = Some(peer.to_string());
-        ev.reason = Some(format!("{e:#}"));
-        ev.engine = Some(shared.server.flavor.as_str().into());
-        shared.audit.emit(ev);
+    if let Err(e) =
+        super::setup_guards(&mut up, &shared, &session_id, Some(&peer.to_string())).await
+    {
         let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
         let _ = writer.write_payload(0, &err).await;
         bail!(e);
