@@ -7,14 +7,18 @@
 use super::upstream::Upstream;
 use super::Shared;
 use crate::audit::AuditEvent;
+use crate::audit::MaskedColumn;
 use crate::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
+use crate::mysql::columns::{parse_column_def, resolve_mysql_masks, ColMeta, MySqlMaskSet};
 use crate::mysql::packets::{
     build_err, eof_status, is_eof, ok_status, parse_stmt_prepare_ok, read_lenenc_int, Packet,
-    PacketReader, PacketWriter, StmtPrepareOk, MAX_PAYLOAD,
+    PacketReader, PacketWriter, StmtPrepareOk, MAX_COMMAND_LEN, MAX_PAYLOAD,
 };
+use crate::mysql::resultset::{rewrite_binary_row, rewrite_text_row};
 use crate::net::BoxedStream;
 use crate::rules::DenyTable;
 use anyhow::{bail, Context, Result};
+use bytes::BytesMut;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +32,14 @@ struct Relayed {
     /// The response was a server ERR packet (head or mid-resultset). A
     /// state-changing command (USE) must not update tracked state on error.
     server_err: bool,
+    /// Masked-column audit entries for this resultset (None = nothing masked).
+    masked: Option<Vec<MaskedColumn>>,
+}
+
+/// Which row encoding this response carries (COM_QUERY vs COM_STMT_EXECUTE).
+enum RowEncoding {
+    Text,
+    Binary,
 }
 
 /// One server-side prepared statement this session prepared through policy.
@@ -65,6 +77,13 @@ pub struct Session {
     deny_tables: Vec<DenyTable>,
     /// Prepared statements by server-assigned id (COM_STMT_PREPARE OK head).
     stmts: HashMap<u32, PreparedStmt>,
+    /// A resultset referenced a relation the catalog snapshot doesn't know;
+    /// re-snapshot before relaying the next command (at most once/session).
+    refresh_catalog: bool,
+    refreshed_catalog: bool,
+    /// Session-wide accumulator for the final `mask_summary` event, keyed by
+    /// (column, strategy) — PG parity.
+    mask_totals: HashMap<(String, String), u64>,
 }
 
 impl Session {
@@ -91,6 +110,9 @@ impl Session {
             current_db,
             deny_tables,
             stmts: HashMap::new(),
+            refresh_catalog: false,
+            refreshed_catalog: false,
+            mask_totals: HashMap::new(),
         }
     }
 
@@ -100,25 +122,73 @@ impl Session {
         ev
     }
 
+    fn note_masked(&mut self, masked: &Option<Vec<MaskedColumn>>) {
+        if let Some(cols) = masked {
+            for m in cols {
+                *self
+                    .mask_totals
+                    .entry((m.column.clone(), m.strategy.clone()))
+                    .or_insert(0) += m.fields;
+            }
+        }
+    }
+
+    /// Session-end aggregate, PG parity: one event listing every masked
+    /// column and its total field count.
+    fn emit_mask_summary(&self) {
+        if self.mask_totals.is_empty() {
+            return;
+        }
+        let mut cols: Vec<MaskedColumn> = self
+            .mask_totals
+            .iter()
+            .map(|((column, strategy), fields)| MaskedColumn {
+                column: column.clone(),
+                strategy: strategy.clone(),
+                fields: *fields,
+            })
+            .collect();
+        cols.sort_by(|a, b| a.column.cmp(&b.column));
+        let mut ev = self.event("mask_summary");
+        ev.masked = Some(cols);
+        self.shared.audit.emit(ev);
+    }
+
     pub async fn run(mut self) -> Result<()> {
         loop {
             let Some((reply_seq, cmd)) = self.client_r.next_payload().await? else {
+                self.emit_mask_summary();
                 return Ok(());
             };
             let Some(&op) = cmd.first() else {
                 bail!("empty command packet");
             };
+
+            // Between-commands catalog refresh: the previous resultset saw a
+            // post-snapshot relation (its columns were masked by-name, fail
+            // closed). The upstream is idle between commands, so this is the
+            // one safe re-snapshot window. Once per session (PG parity).
+            if self.refresh_catalog {
+                self.refresh_catalog = false;
+                if !self.refreshed_catalog && !self.shared.settings.masks.is_empty() {
+                    self.refreshed_catalog = true;
+                    super::populate_catalog(&mut self.upstream, &self.shared.catalog).await?;
+                }
+            }
             match op {
-                0x01 => return Ok(()),                                    // COM_QUIT
-                0x0E => self.relay_ping(&cmd).await?,                     // COM_PING
-                0x03 => self.handle_query(reply_seq, &cmd).await?,        // COM_QUERY
-                0x02 => self.handle_init_db(reply_seq, &cmd).await?,      // COM_INIT_DB
-                0x1F => self.handle_reset_connection(&cmd).await?,        // COM_RESET_CONNECTION
+                0x01 => {
+                    self.emit_mask_summary();
+                    return Ok(());
+                } // COM_QUIT
+                0x0E => self.relay_ping(&cmd).await?, // COM_PING
+                0x03 => self.handle_query(reply_seq, &cmd).await?, // COM_QUERY
+                0x02 => self.handle_init_db(reply_seq, &cmd).await?, // COM_INIT_DB
+                0x1F => self.handle_reset_connection(&cmd).await?, // COM_RESET_CONNECTION
                 0x16 => self.handle_stmt_prepare(reply_seq, &cmd).await?, // COM_STMT_PREPARE
                 0x17 => self.handle_stmt_execute(reply_seq, &cmd).await?, // COM_STMT_EXECUTE
-                0x19 => self.handle_stmt_close(&cmd).await?,              // COM_STMT_CLOSE
-                0x18 => self.handle_stmt_long_data(&cmd).await?,          // COM_STMT_SEND_LONG_DATA
-                0x1A => self.handle_stmt_reset(reply_seq, &cmd).await?,   // COM_STMT_RESET
+                0x19 => self.handle_stmt_close(&cmd).await?, // COM_STMT_CLOSE
+                0x18 => self.handle_stmt_long_data(&cmd).await?, // COM_STMT_SEND_LONG_DATA
+                0x1A => self.handle_stmt_reset(reply_seq, &cmd).await?, // COM_STMT_RESET
                 other => self.reject_command(reply_seq, other).await?,
             }
         }
@@ -272,13 +342,14 @@ impl Session {
                         self.upstream.writer.write_payload(0, cmd).await?;
                     }
                 }
-                match self.relay_response().await {
+                match self.relay_response(RowEncoding::Text).await {
                     Ok(relayed) => {
                         if !relayed.server_err {
                             if let Some(db) = &allowed.use_db {
                                 self.current_db = db.clone();
                             }
                         }
+                        self.note_masked(&relayed.masked);
                         let mut ev = self.event("statement");
                         ev.sql = Some(sql);
                         ev.sql_forwarded = allowed.forward_sql.clone();
@@ -286,6 +357,7 @@ impl Session {
                         ev.decision = Some("allow".into());
                         ev.rows = Some(relayed.rows);
                         ev.duration_ms = Some(started.elapsed().as_millis() as u64);
+                        ev.masked = relayed.masked;
                         self.shared.audit.emit(ev);
                         Ok(())
                     }
@@ -488,14 +560,16 @@ impl Session {
 
         let started = Instant::now();
         self.upstream.writer.write_payload(0, cmd).await?;
-        match self.relay_response().await {
+        match self.relay_response(RowEncoding::Binary).await {
             Ok(relayed) => {
+                self.note_masked(&relayed.masked);
                 let mut ev = self.event("statement");
                 ev.sql = Some(sql);
                 ev.kind = Some(kind.into());
                 ev.decision = Some("allow".into());
                 ev.rows = Some(relayed.rows);
                 ev.duration_ms = Some(started.elapsed().as_millis() as u64);
+                ev.masked = relayed.masked;
                 self.shared.audit.emit(ev);
                 Ok(())
             }
@@ -569,18 +643,22 @@ impl Session {
         self.client_w.forward(&p).await
     }
 
-    /// Relays one COM_QUERY response set packet-by-packet (classic EOF
-    /// framing — DEPRECATE_EOF is never negotiated). Errors are protocol
-    /// violations → the caller tears down.
-    async fn relay_response(&mut self) -> Result<Relayed> {
+    /// Relays one response set packet-by-packet (classic EOF framing —
+    /// DEPRECATE_EOF is never negotiated). With masks configured, column
+    /// definitions are parsed as they relay; a resultset with a masked
+    /// column switches to the reassemble-rewrite-reframe row loop. Errors
+    /// are protocol violations → the caller tears down.
+    async fn relay_response(&mut self, enc: RowEncoding) -> Result<Relayed> {
         enum St {
             Head,
             Cols,
             Rows,
         }
+        let masking = !self.shared.settings.masks.is_empty();
         let mut st = St::Head;
         let mut rows: u64 = 0;
         let mut continued = false; // previous packet was a 0xFFFFFF split
+        let mut cols: Vec<ColMeta> = Vec::new();
         loop {
             let p: Packet = self
                 .upstream
@@ -601,6 +679,7 @@ impl Session {
                         return Ok(Relayed {
                             rows,
                             server_err: true,
+                            masked: None,
                         });
                     }
                     Some(0x00) => {
@@ -611,6 +690,7 @@ impl Session {
                         return Ok(Relayed {
                             rows,
                             server_err: false,
+                            masked: None,
                         });
                     }
                     Some(0xFB) => bail!("upstream requested LOCAL INFILE (never negotiated)"),
@@ -623,7 +703,38 @@ impl Session {
                 },
                 St::Cols => {
                     if is_eof(&p.payload) {
+                        if masking {
+                            let resolved = resolve_mysql_masks(
+                                &cols,
+                                &self.shared.catalog,
+                                &self.shared.settings.masks,
+                                &self.current_db,
+                            );
+                            if resolved.saw_unknown_relation {
+                                self.refresh_catalog = true;
+                            }
+                            if let Some(set) = resolved.set {
+                                // Hand the Rows phase to the masked loop; the
+                                // next proxy seq continues after this EOF.
+                                self.client_w.forward(&p).await?;
+                                let next_seq = p.seq.wrapping_add(1);
+                                let (rows, server_err) =
+                                    self.relay_masked_rows(&set, &enc, next_seq).await?;
+                                return Ok(Relayed {
+                                    rows,
+                                    server_err,
+                                    masked: Some(masked_columns(&set, rows)),
+                                });
+                            }
+                        }
                         st = St::Rows;
+                        self.client_w.forward(&p).await?;
+                        continue;
+                    }
+                    if masking {
+                        // Masking cannot be guaranteed over metadata we
+                        // cannot read — parse failure is a teardown.
+                        cols.push(parse_column_def(&p.payload)?);
                     }
                     self.client_w.forward(&p).await?;
                 }
@@ -636,6 +747,7 @@ impl Session {
                         return Ok(Relayed {
                             rows,
                             server_err: false,
+                            masked: None,
                         });
                     }
                     if p.payload.first() == Some(&0xFF) {
@@ -643,12 +755,69 @@ impl Session {
                         return Ok(Relayed {
                             rows,
                             server_err: true,
+                            masked: None,
                         });
                     }
                     rows += 1;
                     self.client_w.forward(&p).await?;
                 }
             }
+        }
+    }
+
+    /// Rows phase of a resultset with masked columns. Logical rows are
+    /// reassembled (split rows capped at MAX_COMMAND_LEN — fail closed),
+    /// rewritten, and re-framed with proxy-assigned sequence ids: rewrites
+    /// change packet sizes and counts, so upstream seqs cannot be preserved.
+    /// EOF and mid-resultset ERR pass through the same renumbering.
+    async fn relay_masked_rows(
+        &mut self,
+        set: &MySqlMaskSet,
+        enc: &RowEncoding,
+        mut seq: u8,
+    ) -> Result<(u64, bool)> {
+        let mut rows: u64 = 0;
+        loop {
+            let mut logical = BytesMut::new();
+            loop {
+                let p = self
+                    .upstream
+                    .reader
+                    .next_packet()
+                    .await?
+                    .context("upstream closed mid-resultset")?;
+                logical.extend_from_slice(&p.payload);
+                if logical.len() > MAX_COMMAND_LEN {
+                    bail!("masked resultset row exceeds {MAX_COMMAND_LEN} bytes");
+                }
+                if p.payload.len() < MAX_PAYLOAD {
+                    break;
+                }
+            }
+            let payload = logical.freeze();
+            if is_eof(&payload) {
+                if eof_status(&payload) & SERVER_MORE_RESULTS_EXISTS != 0 {
+                    bail!("unexpected multi-result response");
+                }
+                self.client_w.write_payload(seq, &payload).await?;
+                return Ok((rows, false));
+            }
+            if payload.first() == Some(&0xFF) {
+                self.client_w.write_payload(seq, &payload).await?;
+                return Ok((rows, true));
+            }
+            rows += 1;
+            let rewritten = match enc {
+                RowEncoding::Text => rewrite_text_row(&payload, &set.vec)?,
+                RowEncoding::Binary => rewrite_binary_row(&payload, &set.vec, &set.column_types)?,
+            };
+            // A masked set always carries at least one masked slot, so the
+            // rewriters must produce a rewritten row here; `None` would mean
+            // the set/slot invariant broke. Never forward the original bytes.
+            let Some(r) = &rewritten else {
+                bail!("masked resultset produced an unrewritten row");
+            };
+            seq = self.client_w.write_payload(seq, r).await?;
         }
     }
 
@@ -660,6 +829,7 @@ impl Session {
             settings,
             audit: crate::audit::AuditHandle::disabled(),
             server: self.shared.server.clone(),
+            catalog: crate::mysql::columns::MySqlCatalog::default(),
         });
     }
 }
@@ -683,6 +853,29 @@ fn command_name(op: u8) -> &'static str {
         0x1F => "COM_RESET_CONNECTION",
         _ => "unknown",
     }
+}
+
+/// Converts one resultset's resolved mask slots into audit entries. PG
+/// wording exactly: strategy suffixes flag heuristic resolution and
+/// non-text degradation.
+fn masked_columns(set: &MySqlMaskSet, rows: u64) -> Vec<MaskedColumn> {
+    set.slots
+        .iter()
+        .map(|s| {
+            let mut strategy = s.strategy.name().to_string();
+            if s.by_name {
+                strategy.push_str(" (masked_by_name)");
+            }
+            if s.degraded_to_null {
+                strategy.push_str(" (degraded_to_null: non-text binary column)");
+            }
+            MaskedColumn {
+                column: s.column.clone(),
+                strategy,
+                fields: rows,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -750,6 +943,7 @@ mod tests {
             settings,
             audit,
             server: info(),
+            catalog: crate::mysql::columns::MySqlCatalog::default(),
         });
         let session = Session::new(
             PacketReader::new(cr),
@@ -1734,5 +1928,329 @@ mod tests {
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_catalog_flag_resnapshots_between_commands() {
+        let (mut session, mut client, mut up) = {
+            let mut settings = test_settings();
+            settings.masks = crate::masking::MaskRule::parse_list("users.email").unwrap();
+            harness_with(settings, AuditHandle::disabled())
+        };
+        session.refresh_catalog = true;
+        let handle = tokio::spawn(session.run());
+
+        // Next command triggers the re-snapshot FIRST: TABLES_SQL…
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let q1 = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q1[1..]).contains("information_schema.TABLES"));
+        upstream_resultset(&mut up, &["app", "users"]).await;
+        // …then VIEWS_SQL…
+        let q2 = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q2[1..]).contains("information_schema.VIEWS"));
+        upstream_resultset(&mut up, &["app", "v", "select 1"]).await;
+        // …and only then the client's command.
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// Wire-accurate ColumnDefinition41 payload (mirror of columns.rs tests).
+    fn coldef41(
+        schema: &str,
+        table: &str,
+        org_table: &str,
+        name: &str,
+        org_name: &str,
+        ctype: u8,
+        charset: u16,
+    ) -> Vec<u8> {
+        fn ls(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut v = Vec::new();
+        ls(&mut v, "def");
+        ls(&mut v, schema);
+        ls(&mut v, table);
+        ls(&mut v, org_table);
+        ls(&mut v, name);
+        ls(&mut v, org_name);
+        v.push(0x0c);
+        v.extend_from_slice(&charset.to_le_bytes());
+        v.extend_from_slice(&255u32.to_le_bytes());
+        v.push(ctype);
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.push(0);
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    fn masked_settings(rules: &str) -> Settings {
+        let mut settings = test_settings();
+        settings.masks = crate::masking::MaskRule::parse_list(rules).unwrap();
+        settings
+    }
+
+    /// Populates the harness catalog so `users` resolves as a base table in
+    /// database `d` (the harness default).
+    fn populate_test_catalog(session: &Session) {
+        session.shared.catalog.install(
+            &[vec![Some("d".to_string()), Some("users".to_string())]],
+            &[],
+        );
+    }
+
+    #[tokio::test]
+    async fn text_resultset_masks_matching_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("users.email:redact"), audit.clone());
+        populate_test_catalog(&session);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT id, email FROM users"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x02])).await.unwrap(); // 2 columns
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "users", "users", "id", "id", 3, 63),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(
+            3,
+            &coldef41("d", "users", "users", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(4, &eof)).await.unwrap();
+        // Row: id="1", email="a@x.io".
+        up.write_all(&packet(
+            5,
+            &[1, b'1', 6, b'a', b'@', b'x', b'.', b'i', b'o'],
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, vec![0x02]);
+        let _ = read_packet(&mut client).await; // coldef id (verbatim)
+        let _ = read_packet(&mut client).await; // coldef email (verbatim)
+        assert_eq!(read_packet(&mut client).await, eof);
+        let row = read_packet(&mut client).await;
+        let mut expected = vec![1u8, b'1', 8u8];
+        expected.extend_from_slice(b"[MASKED]");
+        assert_eq!(row, expected);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<AuditEvent> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let stmt = events
+            .iter()
+            .find(|e| e.event == "statement")
+            .expect("statement event");
+        let masked = stmt.masked.as_ref().expect("masked columns recorded");
+        assert_eq!(masked[0].column, "d.users.email");
+        assert_eq!(masked[0].strategy, "redact");
+        assert_eq!(masked[0].fields, 1);
+        assert!(
+            events.iter().any(|e| e.event == "mask_summary"),
+            "session-end mask_summary present"
+        );
+    }
+
+    #[tokio::test]
+    async fn binary_resultset_masks_and_degrades() {
+        let (session, mut client, mut up) = harness_with(
+            masked_settings("users.email:redact,users.id:redact"),
+            AuditHandle::disabled(),
+        );
+        populate_test_catalog(&session);
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id, email FROM users").await;
+
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0)))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x02])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "users", "users", "id", "id", 3, 63),
+        ))
+        .await
+        .unwrap(); // MYSQL_TYPE_LONG
+        up.write_all(&packet(
+            3,
+            &coldef41("d", "users", "users", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap(); // VAR_STRING utf8mb4
+        up.write_all(&packet(4, &eof)).await.unwrap();
+        // Binary row: header 0x00, bitmap 0x00, id=7 (LONG), email "a@x.io".
+        up.write_all(&packet(
+            5,
+            &[
+                0x00, 0x00, 7, 0, 0, 0, 6, b'a', b'@', b'x', b'.', b'i', b'o',
+            ],
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, vec![0x02]);
+        let _ = read_packet(&mut client).await;
+        let _ = read_packet(&mut client).await;
+        assert_eq!(read_packet(&mut client).await, eof);
+        let row = read_packet(&mut client).await;
+        // id (int) masked → degraded to NULL: bit (0+2)%8=2 → bitmap 0x04,
+        // value bytes gone; email replaced with lenenc "[MASKED]".
+        let mut expected = vec![0x00u8, 0x04, 8];
+        expected.extend_from_slice(b"[MASKED]");
+        assert_eq!(row, expected);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unmasked_resultset_stays_byte_identical_with_masks_configured() {
+        // Masks configured but this resultset matches nothing: relay must be
+        // the pre-M4 pure streaming path, seqs and bytes untouched.
+        let (session, mut client, mut up) = harness_with(
+            masked_settings("users.email:redact"),
+            AuditHandle::disabled(),
+        );
+        populate_test_catalog(&session);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT id FROM users"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "users", "users", "id", "id", 3, 63),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[1, b'9'])).await.unwrap();
+        up.write_all(&packet(5, &eof)).await.unwrap();
+
+        let (s1, p1) = read_packet_with_seq(&mut client).await;
+        assert_eq!((s1, p1), (1, vec![0x01]));
+        let _ = read_packet(&mut client).await;
+        let _ = read_packet(&mut client).await;
+        let (s4, p4) = read_packet_with_seq(&mut client).await;
+        assert_eq!((s4, p4), (4, vec![1, b'9'])); // upstream seq preserved
+        let _ = read_packet(&mut client).await;
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_relation_masks_by_name_and_flags_refresh() {
+        // Catalog knows nothing about `users` → fail closed: the alias name
+        // still matches the rule, and the next command re-snapshots.
+        let (session, mut client, mut up) =
+            harness_with(masked_settings("*.email:redact"), AuditHandle::disabled());
+        session.shared.catalog.install(&[], &[]); // populated but empty
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM users"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "users", "users", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[3, b'x', b'@', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, vec![0x01]);
+        let _ = read_packet(&mut client).await;
+        assert_eq!(read_packet(&mut client).await, eof);
+        let row = read_packet(&mut client).await;
+        let mut expected = vec![8u8];
+        expected.extend_from_slice(b"[MASKED]");
+        assert_eq!(row, expected);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        // Next command triggers the between-commands re-snapshot.
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let q = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q[1..]).contains("information_schema.TABLES"));
+        upstream_resultset(&mut up, &["d", "users"]).await;
+        let q = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&q[1..]).contains("information_schema.VIEWS"));
+        upstream_resultset(&mut up, &["d", "v", "select 1"]).await;
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_coldef_in_masked_session_tears_down() {
+        let (session, mut client, mut up) = harness_with(
+            masked_settings("users.email:redact"),
+            AuditHandle::disabled(),
+        );
+        populate_test_catalog(&session);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM users"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        // Garbage instead of a ColumnDefinition41 → masking can't be
+        // guaranteed → teardown.
+        up.write_all(&packet(2, &[0x03, b'd', b'e', b'f']))
+            .await
+            .unwrap();
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+        let _ = client;
     }
 }

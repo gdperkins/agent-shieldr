@@ -462,6 +462,174 @@ async fn scenario_prepared_statement_read_path(server: Server) {
     );
 }
 
+async fn scenario_masking_text_protocol(server: Server) {
+    let env = start_env(server, |s| {
+        s.masks = dbshield::masking::MaskRule::parse_list(
+            "users.email:redact,*.ssn:partial,users.id:hash",
+        )
+        .unwrap();
+    })
+    .await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE users (id INT, email TEXT, ssn VARCHAR(16))")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO users VALUES (7, 'a@x.io', '123456789')")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    // Text protocol; the INT mask (hash) must degrade to NULL.
+    let rows: Vec<(Option<i64>, String, String)> = agent
+        .query("SELECT id, email, ssn FROM users")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(None, "[MASKED]".to_string(), "*****6789".to_string())]
+    );
+
+    // Aliases don't dodge the rule (org_name matching).
+    let aliased: Vec<String> = agent
+        .query("SELECT email AS harmless FROM users")
+        .await
+        .unwrap();
+    assert_eq!(aliased, vec!["[MASKED]".to_string()]);
+
+    let events = read_audit(&env).await;
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.masked.as_ref().is_some_and(|m| m
+                .iter()
+                .any(|c| c.column.ends_with("users.email") && c.strategy == "redact"))),
+        "masked audit entries present: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.masked
+                .as_ref()
+                .is_some_and(|m| m.iter().any(|c| c.strategy.contains("degraded_to_null")))),
+        "degradation audited: {events:?}"
+    );
+}
+
+async fn scenario_masking_binary_protocol(server: Server) {
+    let env = start_env(server, |s| {
+        s.masks =
+            dbshield::masking::MaskRule::parse_list("users.email:email,users.id:redact").unwrap();
+    })
+    .await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE users (id INT, email VARCHAR(64))")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO users VALUES (1, 'a@x.io'), (2, 'b@x.io')")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    // exec() = COM_STMT_PREPARE/EXECUTE = binary rows.
+    let rows: Vec<(Option<i64>, String)> = agent
+        .exec(
+            "SELECT id, email FROM users WHERE id > ? ORDER BY email",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, email) in &rows {
+        assert!(id.is_none(), "INT mask degrades to NULL on binary rows");
+        assert!(
+            email.ends_with("@masked.local"),
+            "email strategy applied: {email}"
+        );
+    }
+    // Determinism: same input → same masked output (join-safety).
+    let again: Vec<(Option<i64>, String)> = agent
+        .exec(
+            "SELECT id, email FROM users WHERE id > ? ORDER BY email",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, again);
+}
+
+async fn scenario_masking_through_view_and_join(server: Server) {
+    let env = start_env(server, |s| {
+        s.masks = dbshield::masking::MaskRule::parse_list("users.email:redact").unwrap();
+    })
+    .await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE users (id INT, email TEXT)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("CREATE TABLE orders (id INT, user_id INT)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO users VALUES (1, 'a@x.io')")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO orders VALUES (10, 1)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("CREATE VIEW v_users AS SELECT id, email AS contact FROM users")
+        .await
+        .unwrap();
+
+    // Proxy connects AFTER the view exists → the first-connect snapshot
+    // sees it (the view map resolves contact → users.email).
+    let mut agent = through_proxy(&env).await;
+    let via_view: Vec<String> = agent.query("SELECT contact FROM v_users").await.unwrap();
+    assert_eq!(via_view, vec!["[MASKED]".to_string()]);
+
+    // JOIN: the users.email column stays masked in multi-table results.
+    let joined: Vec<(i64, String)> = agent
+        .query("SELECT o.id, u.email FROM orders o JOIN users u ON u.id = o.user_id")
+        .await
+        .unwrap();
+    assert_eq!(joined, vec![(10, "[MASKED]".to_string())]);
+}
+
+async fn scenario_masking_wildcard_rule(server: Server) {
+    let env = start_env(server, |s| {
+        s.masks = dbshield::masking::MaskRule::parse_list("*.ssn:partial").unwrap();
+    })
+    .await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE a (ssn VARCHAR(16))")
+        .await
+        .unwrap();
+    admin
+        .query_drop("CREATE TABLE b (ssn VARCHAR(16))")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO a VALUES ('111223333')")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO b VALUES ('999887777')")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    let a: Vec<String> = agent.query("SELECT ssn FROM a").await.unwrap();
+    let b: Vec<String> = agent.query("SELECT ssn FROM b").await.unwrap();
+    assert_eq!(a, vec!["*****3333".to_string()]);
+    assert_eq!(b, vec!["*****7777".to_string()]);
+}
+
 // --- entry points ------------------------------------------------------------
 
 #[tokio::test]
@@ -535,6 +703,38 @@ async fn mysql_prepared_statement_read_path() {
 #[tokio::test]
 async fn mariadb_prepared_statement_read_path() {
     scenario_prepared_statement_read_path(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_masking_text_protocol() {
+    scenario_masking_text_protocol(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_masking_text_protocol() {
+    scenario_masking_text_protocol(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_masking_binary_protocol() {
+    scenario_masking_binary_protocol(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_masking_binary_protocol() {
+    scenario_masking_binary_protocol(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_masking_view_and_join() {
+    scenario_masking_through_view_and_join(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_masking_view_and_join() {
+    scenario_masking_through_view_and_join(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_masking_wildcard() {
+    scenario_masking_wildcard_rule(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_masking_wildcard() {
+    scenario_masking_wildcard_rule(Server::MariaDb).await
 }
 
 /// Cold-cache caching_sha2 over plaintext must fail closed, actionably.

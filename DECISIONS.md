@@ -369,6 +369,51 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   stmt table, kind, rows, duration_ms), so `dbshield log` shows one line per
   execution on either protocol.
 
+## MySQL engine (M4)
+
+- **String-typed = string type byte AND non-binary collation.** MySQL's wire
+  metadata distinguishes VARBINARY/BLOB from VARCHAR/TEXT only by collation
+  id 63 (`binary`), not by column type. A masked column is text-maskable iff
+  its type is in the string family (STRING/VAR_STRING/VARCHAR/BLOB family/
+  JSON/ENUM/SET) and its collation is not 63; anything else degrades a
+  non-null strategy to NULL (`degraded_to_null` audit) on BOTH protocols —
+  the text protocol could technically carry a text placeholder in any
+  column, but typed client decoders would choke on it (same reasoning as
+  the PG binary-format decision).
+- **No OID layer: rules match wire names, views via a definition snapshot.**
+  ColumnDefinition41 reports real `(schema, org_table, org_name)` per
+  column, so base-table rules match directly (aliases can't dodge them).
+  Views report the view's own name, so `information_schema.VIEWS`
+  definitions (canonicalized by the server to fully-qualified refs) are
+  parsed with sqlparser and plain-column outputs mapped to base columns,
+  chased transitively through view-on-view up to 4 hops. Expression
+  outputs, unparseable definitions, and over-deep chases fall back to
+  matching the column's alias NAME — and, when the wire carries one, its
+  real `org_name` (an alias must not dodge a `*.column` rule; strictly
+  mask-tightening) — against the rules (`masked_by_name`), never left
+  unexamined (fail closed).
+- **Unknown relations refresh the catalog BETWEEN commands.** A resultset
+  referencing a relation the snapshot doesn't know is masked by-name (fail
+  closed) and flags a re-snapshot that runs before the next command is
+  relayed (the classic protocol is strictly request-response — there is no
+  safe mid-command out-of-band window, unlike PG's extended protocol), at
+  most once per session (PG parity).
+- **Masked resultsets are re-framed; unmasked ones stay byte-identical.**
+  Row rewrites change packet sizes, so a resultset with a masked column has
+  its rows reassembled (split rows capped at MAX_COMMAND_LEN, 16 MiB —
+  larger masked rows tear the session down, fail closed), rewritten, and
+  re-framed with proxy-assigned sequence ids. Resultsets with no masked
+  column — and all traffic without mask rules — keep the pure streaming
+  relay untouched (PRD: only statements with masked columns may be
+  frame-rewritten).
+- **Coldef parse failures in masking sessions tear down.** Masking cannot
+  be guaranteed over metadata dbshield cannot read. Unknown binary column
+  types in a masked resultset likewise fail closed (a width guess would
+  silently corrupt every later column).
+- **Audit parity with PG**: per-statement `masked` entries (strategy string
+  suffixed `(masked_by_name)` / `(degraded_to_null: non-text binary
+  column)`), plus a session-end `mask_summary` aggregate.
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

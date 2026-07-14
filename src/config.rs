@@ -5,7 +5,7 @@
 //! live in the environment.
 
 use crate::errors::DbShieldError;
-use crate::pg::masking::MaskRule;
+use crate::masking::MaskRule;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
@@ -339,9 +339,6 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
     let allow_copy_to = args.allow_copy_to || profile.allow_copy_to.unwrap_or(false);
 
     if engine == Engine::MySql {
-        if !masks.is_empty() {
-            bail!("column masking for MySQL/MariaDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
-        }
         if allow_copy_to {
             bail!("--allow-copy-to is a PostgreSQL-only flag");
         }
@@ -853,13 +850,11 @@ mod tests {
     }
 
     #[test]
-    fn mysql_upstream_refuses_masks() {
-        let (_dir, args) = mysql_fence_args(|a| a.mask = vec!["users.email".into()]);
-        let err = resolve(&args).unwrap_err();
-        assert!(
-            err.to_string().contains("M4"),
-            "expected error to mention M4, got: {err}"
-        );
+    fn mysql_upstream_accepts_masks() {
+        let (_dir, args) = mysql_fence_args(|a| a.mask = vec!["users.email:redact".into()]);
+        let settings = resolve(&args).expect("masking is delivered in M4");
+        assert_eq!(settings.engine, Engine::MySql);
+        assert_eq!(settings.masks.len(), 1);
     }
 
     #[test]
