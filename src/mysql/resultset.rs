@@ -100,7 +100,9 @@ fn binary_value_len(t: ColumnType, buf: &[u8]) -> Result<usize> {
         | MYSQL_TYPE_SET => {
             let mut b = buf;
             let n = read_lenenc_int(&mut b).context("lenenc value truncated")? as usize;
-            (buf.len() - b.len()) + n
+            (buf.len() - b.len())
+                .checked_add(n)
+                .context("lenenc value length overflows")?
         }
         other => bail!("unsupported binary column type {other:?} in masked resultset"),
     })
@@ -329,6 +331,8 @@ mod tests {
             Some(&[1]),                            // TINY
             Some(&[1, 0]),                         // SHORT
             Some(&[1, 0, 0, 0]),                   // LONG
+            Some(&[1, 0, 0, 0]),                   // INT24 (4 bytes, NOT 3)
+            Some(&[0xE7, 0x07]),                   // YEAR (2 bytes)
             Some(&[1, 0, 0, 0, 0, 0, 0, 0]),       // LONGLONG
             Some(&[0, 0, 0x80, 0x3F]),             // FLOAT
             Some(&[0, 0, 0, 0, 0, 0, 0xF0, 0x3F]), // DOUBLE
@@ -337,12 +341,14 @@ mod tests {
             Some(&dec),                            // NEWDECIMAL
             Some(&s),                              // VAR_STRING ← masked
         ]);
-        let mut masks = vec![None; 10];
-        masks[9] = Some(Strategy::Redact);
+        let mut masks = vec![None; 12];
+        masks[11] = Some(Strategy::Redact);
         let types = [
             MYSQL_TYPE_TINY,
             MYSQL_TYPE_SHORT,
             MYSQL_TYPE_LONG,
+            MYSQL_TYPE_INT24,
+            MYSQL_TYPE_YEAR,
             MYSQL_TYPE_LONGLONG,
             MYSQL_TYPE_FLOAT,
             MYSQL_TYPE_DOUBLE,

@@ -811,10 +811,13 @@ impl Session {
                 RowEncoding::Text => rewrite_text_row(&payload, &set.vec)?,
                 RowEncoding::Binary => rewrite_binary_row(&payload, &set.vec, &set.column_types)?,
             };
-            seq = match &rewritten {
-                Some(r) => self.client_w.write_payload(seq, r).await?,
-                None => self.client_w.write_payload(seq, &payload).await?,
+            // A masked set always carries at least one masked slot, so the
+            // rewriters must produce a rewritten row here; `None` would mean
+            // the set/slot invariant broke. Never forward the original bytes.
+            let Some(r) = &rewritten else {
+                bail!("masked resultset produced an unrewritten row");
             };
+            seq = self.client_w.write_payload(seq, r).await?;
         }
     }
 
