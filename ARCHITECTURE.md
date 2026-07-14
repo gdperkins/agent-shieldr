@@ -543,4 +543,215 @@ binary-decoding driver.
 - Client→proxy is plaintext trust auth; safe only on loopback (non-loopback
   binds require `--allow-remote` and print a warning).
 - One upstream connection per client; no pooling.
+
+---
+
+## 13. MySQL / MariaDB engine
+
+Selected by the `mysql://` / `mariadb://` upstream scheme (`main.rs` dispatch,
+`config::parse_upstream_url`). The classic protocol shares nothing with
+Postgres framing, auth, or result encoding, so `src/mysql/` is a parallel
+stack beside `src/pg/`; the engine-agnostic layers (`src/config.rs`,
+`src/audit/`, `src/masking.rs`, `src/rules.rs`, `src/net.rs`) are shared —
+audit events, the mask-rule grammar/strategies, and the TLS connector are
+implemented once and driven by both engines.
+
+```mermaid
+flowchart TD
+    main["main.rs<br/>scheme dispatch"] --> config["config.rs<br/>flags · TOML · profiles"]
+    main --> proxymod
+
+    subgraph proxy["src/mysql/proxy"]
+        proxymod["mod.rs<br/>Shared · capability policy · listener"]
+        client["client_side.rs<br/>synth handshake · trust auth · caps"]
+        upstream["upstream.rs<br/>HandshakeV10 · auth plugins · guards"]
+        preflight["preflight.rs<br/>connect · guards · persistence probe"]
+        session["session.rs<br/>COM_* dispatch · row cap · cancel"]
+        proxymod --> client --> session
+        client --> upstream
+        session --> upstream
+        proxymod --> preflight --> upstream
+    end
+
+    packets["packets.rs<br/>u24-LE framing"] --> proxy
+    classify["classify.rs<br/>sqlparser allowlist"] --> session
+    columns["columns.rs<br/>ColumnDefinition41 → mask plan"] --> session
+    resultset["resultset.rs<br/>text/binary row rewrite"] --> session
+
+    subgraph shared["engine-agnostic (crate root)"]
+        masking["masking.rs<br/>strategies"]
+        rules["rules.rs<br/>DenyTable"]
+        audit["audit/<br/>JSONL writer + viewer"]
+        net["net.rs<br/>TLS connector"]
+    end
+
+    classify --> rules
+    columns --> masking
+    resultset --> masking
+    client --> audit
+    upstream --> net
 ```
+
+### 13.1 Wire framing & capability pinning
+
+Every MySQL/MariaDB packet is `len(3, LE) · seq(1) · payload`
+(`mysql/packets.rs`). A payload of exactly `0xFFFFFF` bytes continues in the
+next packet (same seq+1 rule as the spec); `PacketReader::next_payload`
+reassembles continuations into one logical payload, capped at
+`MAX_COMMAND_LEN` (16 MiB) — anything larger is a protocol violation, not a
+silent truncation (fail closed). The relay path forwards packets verbatim
+(`PacketWriter::forward`); reassembly is reserved for payloads dbshield must
+itself parse (client commands, handshakes).
+
+Both connections are pinned to one *effective* capability set
+(`mysql/proxy/mod.rs::proxy_caps() & client_caps & upstream_caps`), computed
+once at connection setup, so resultset frames stream through without
+re-framing. `proxy_caps()` deliberately never advertises
+`CLIENT_MULTI_STATEMENTS` (a protocol-level `SELECT 1; DROP …` classifier
+bypass), `CLIENT_LOCAL_FILES` (client-file exfiltration via `LOAD DATA
+LOCAL`), `CLIENT_COMPRESS`, `CLIENT_SSL` on the client-facing side (loopback
+plaintext trust, mirroring the PG engine), `CLIENT_DEPRECATE_EOF` (classic EOF
+framing is pinned so the relay state machine has exactly one packet shape),
+`CLIENT_QUERY_ATTRIBUTES`, `CLIENT_SESSION_TRACK`, or `CLIENT_CONNECT_ATTRS`.
+`required_caps()` gates preflight: an upstream missing `PROTOCOL_41`,
+`SECURE_CONNECTION`, `PLUGIN_AUTH`, or `CONNECT_WITH_DB` is refused before
+dbshield serves a single connection.
+
+### 13.2 Auth
+
+`mysql/proxy/upstream.rs` speaks both of MySQL/MariaDB's non-deprecated auth
+plugins: `mysql_native_password` (`scramble_native`, always usable) and
+`caching_sha2_password` (fast-auth over a cached hash, or full auth — a
+cleartext password send — which dbshield refuses unless the upstream
+connection is already TLS-wrapped). An `AuthSwitchRequest` mid-handshake is
+honored by re-scrambling with the plugin the server names. The client-facing
+side never negotiates a plugin at all: `client_side.rs` runs loopback trust
+auth (no password check; PRD §7.1 semantics carried over from the PG engine)
+and rejects a client that demands `CLIENT_SSL` toward the proxy.
+
+### 13.3 Classification (`mysql/classify.rs`)
+
+`sqlparser-rs` with `MySqlDialect` under the scoped PRD exception recorded in
+`DECISIONS.md` ("MySQL engine (M1)") — the PostgreSQL path's `pg_query`
+requirement does not apply here. `classify()` parses the statement and, on
+success, runs one exhaustive `Visitor` (`StatementGuard`) over the **whole**
+tree in a single pass, enforcing in one walk: the read-only shape of every
+nested `Query` (no locking clauses, no `SELECT ... INTO`, no DML/DDL body),
+the function blocklist (`FUNCTION_BLOCKLIST`: `load_file`, the advisory-lock
+family, `sleep`/`benchmark`, replication waits, MariaDB sequence functions,
+plus a targeted `LAST_INSERT_ID(expr)` check) in every expression and
+table-valued-function position, `@var := …` session-state assignment
+anywhere, and deny-table matches on every visited relation (qualifying
+unqualified names with the session's tracked current database). A statement
+that fails to parse, is empty, or is a multi-statement batch is rejected —
+**unparseable fails closed**, exactly like an unrecognized statement kind.
+Recognized top-level kinds (`SELECT`, `SHOW *`, `EXPLAIN`, `USE`, transaction
+control, the SET allowlist, `KILL QUERY`) are matched explicitly; everything
+else is `not_allowed`.
+
+### 13.4 Session state machine (`mysql/proxy/session.rs`)
+
+The classic protocol is strictly request-response — no pipelining, no
+extended-protocol Parse/Bind/Sync queue like the PG engine. `Session::run`
+reads one command packet, dispatches on its first byte, and fully answers it
+before reading the next:
+
+| Command | Handling |
+|---|---|
+| `COM_QUERY` (0x03) | classify → forward/rewrite/reject → relay resultset |
+| `COM_STMT_PREPARE` (0x16) | classified exactly like `COM_QUERY`; only a verbatim-forward or LIMIT-injected-SELECT verdict is preparable — a `BEGIN` rewrite or `USE` state-tracking verdict fails closed |
+| `COM_STMT_EXECUTE` (0x17) | stmt-id table lookup (classified once, at PREPARE); cursor flags refused; relays through the same row-relay/masking machinery as `COM_QUERY`, binary-encoded |
+| `COM_STMT_CLOSE` / `COM_STMT_RESET` / `COM_STMT_SEND_LONG_DATA` (0x19/0x1A/0x18) | stmt-id table lookup; unknown id tears the session down (no ERR response is possible without desyncing the client) |
+| `COM_INIT_DB` (0x02) | relayed; on success updates the session's tracked current database (deny-table qualification) |
+| `COM_RESET_CONNECTION` (0x1F) | relayed; re-applies and re-verifies the layer-2 guards (the command wipes upstream session variables) |
+| `COM_PING` (0x0E) | relayed |
+| `COM_QUIT` (0x01) | closes the session |
+| `KILL QUERY <id>` (parsed as SQL via `COM_QUERY`) | never forwarded as text — translated through the cancel map (§13.6) |
+| anything else (`COM_CHANGE_USER`, `COM_FIELD_LIST`, `COM_SHUTDOWN`, …) | rejected with a synthetic ERR |
+
+A prepared statement is keyed by the server-assigned id from the
+`COM_STMT_PREPARE` OK head (`parse_stmt_prepare_ok`); the table maps
+`stmt_id → (sql, kind)` so `EXECUTE`/`CLOSE`/`RESET`/`SEND_LONG_DATA` can be
+validated and audited without re-classifying.
+
+### 13.5 Masking (`mysql/columns.rs`, `mysql/resultset.rs`)
+
+The classic protocol's `ColumnDefinition41` reports `schema` /
+`table`(alias) / `org_table`(real) / `name`(alias) / `org_name`(real column)
+on every resultset field — base-table mask rules match directly off this wire
+metadata, with no OID catalog to snapshot (unlike the PG engine). Views break
+that: MySQL reports the *view's* own name in `org_table`, so a process-wide
+`MySqlCatalog` snapshots `information_schema.TABLES` (full relation universe)
+and `information_schema.VIEWS` (definitions, parsed with `sqlparser`) and maps
+each plain-column view output to its base `(schema, table, column)`. A column
+whose `org_table` isn't in the snapshot (a relation created after the
+snapshot) falls back to matching the alias **name** against the rules
+(`masked_by_name`, audited) rather than going unexamined — fail closed; the
+session also flags itself for a one-time catalog refresh on the next idle
+window.
+
+A column can carry a text mask only if it is string-typed **and** its
+collation isn't 63 (`binary`) — MySQL's type byte alone can't distinguish
+`BLOB` from `TEXT` or `BINARY` from `CHAR`; collation is the only wire signal.
+Text rows and binary rows are rewritten by separate pure functions
+(`rewrite_text_row`, `rewrite_binary_row`) working off the reassembled
+logical row payload; masked binary rows re-encode per MySQL's
+type-dependent fixed/length-prefixed value widths, dropping value bytes and
+flipping the null-bitmap bit for a `Null`-strategy slot. A masked non-string
+column degrades to `NULL` (value hidden either way; audited), matching the
+PG engine's binary-format-can't-carry-a-text-placeholder rule. NULL inputs
+always stay NULL regardless of strategy.
+
+### 13.6 Row caps & cancellation
+
+Two layers, matching the PG engine's split:
+
+- **Layer A — AST rewrite** (`classify.rs`): a top-level `SELECT` with no
+  `LIMIT` and no `FETCH FIRST … ROWS ONLY` gets `LIMIT max_rows` injected
+  before it is forwarded. A `SELECT` with any existing `LIMIT` — however
+  large, or parameterized — is left to layer B.
+- **Layer B — runtime counter** (`session.rs`): every relayed row (text or
+  binary, masked or not) increments a per-statement counter. When it would
+  exceed `max_rows`, dbshield opens a fresh side connection, sends `KILL
+  QUERY <upstream-thread-id>`, drains the original connection's in-flight
+  response to its EOF/ERR boundary without forwarding the drained bytes, and
+  answers the client with one synthetic ERR (1317, row cap exceeded). The
+  session survives and continues serving.
+
+`KILL QUERY <id>` from the client is never forwarded as literal SQL — a
+proxy-issued synthetic connection id (random, nonzero; `HandshakeV10`'s
+`thread_id`) is registered in a process-wide `cancel_map: id → real upstream
+thread id` on connect and removed on disconnect. `handle_kill_query` looks the
+id up and executes the kill on its own side connection; an unmapped id
+answers the authentic `ER_NO_SUCH_THREAD`. Ids are randomized (not the
+sequential counter M1 shipped with) so one session cannot guess another's id
+and cancel its query.
+
+### 13.7 Preflight (`mysql/proxy/preflight.rs`)
+
+`preflight::snapshot()` runs once, before the listener binds: connect,
+detect flavor/version (MariaDB's `5.5.5-`-prefixed replication-compat version
+string is stripped and recognized), snapshot the upstream's capability
+flags, apply the layer-2 guards, read them back, then run a
+session-persistence probe — `probe_iterations` read-backs of the guard state
+plus `CONNECTION_ID()`, with a competing churn connection running `SELECT 1`
+in a loop, to catch a connection-multiplexing pooler (e.g. PgBouncer-style
+poolers for MySQL, ProxySQL in multiplexing mode) that silently un-persists
+session `SET`s between statements — fatal for layer 2, since a later
+statement could then run without the read-only guard. Detection refuses to
+start. `dbshield check` runs this same `snapshot()` standalone. The
+relation/view snapshot used for masking is a separate step
+(`mysql/proxy/mod.rs::populate_catalog`), taken on the **first client
+connection** once masks are configured — not part of preflight or `dbshield
+check` — with per-connection `setup_guards` (`mod.rs`, applying and reading
+back the guards again on every new session) remaining the last line of
+defense against pooling that preflight's one-time probe misses.
+
+### 13.8 Audit parity
+
+Audit events use the same JSONL schema and writer as the PG engine
+(`src/audit/`), with an `engine` field (`"mysql"` / `"mariadb"`, set from the
+detected `Flavor`) and the same `decision` vocabulary (`allowed` /
+`rewritten` / `rejected`) the viewer colors — `dbshield log` renders both
+engines identically, including the row-count, masked-column, and duration
+fields.
