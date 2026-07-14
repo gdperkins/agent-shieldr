@@ -740,11 +740,54 @@ async fn scenario_masked_and_capped(server: Server) {
     seed_big_table(&mut admin, 300).await;
 
     let mut agent = through_proxy(&env).await;
-    let err = agent
-        .query_drop("SELECT id, email FROM big ORDER BY id LIMIT 200")
+
+    // Stream the result set row-by-row instead of `query_drop`-ing it, so we
+    // observe the actual client-visible bytes of every relayed row rather
+    // than trusting audit bookkeeping alone. `QueryResult::next()` reads one
+    // row at a time off the wire and surfaces the terminal row-cap ERR as an
+    // `Err` from the call that would otherwise yield row 51 (verified against
+    // the vendored mysql_async 0.37.0 source: `next_row` reads a packet, and
+    // when that packet is the server's ERR packet, `read_packet` itself
+    // resolves to `Err` — no panic, no silent truncation).
+    let mut result = agent
+        .query_iter("SELECT id, email FROM big ORDER BY id LIMIT 200")
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("row cap"), "got: {err}");
+        .unwrap();
+    let mut emails = Vec::new();
+    let terminal_err = loop {
+        match result.next().await {
+            Ok(Some(row)) => {
+                let email: String = row.get("email").expect("email column present");
+                emails.push(email);
+            }
+            Ok(None) => panic!(
+                "result stream ended cleanly after {} rows; expected a row-cap ERR",
+                emails.len()
+            ),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        terminal_err.to_string().contains("row cap"),
+        "got: {terminal_err}"
+    );
+
+    // Cap is max_rows=50, firing on row 51: exactly 50 rows should have been
+    // relayed to the client before the ERR. Every one of them must carry the
+    // redacted literal — never a real email — closing the byte-level leak
+    // concern the self-reported audit counters alone couldn't rule out.
+    assert_eq!(
+        emails.len(),
+        50,
+        "expected exactly max_rows=50 relayed rows before the cap error"
+    );
+    for email in &emails {
+        assert_eq!(email, "[MASKED]", "unredacted value observed on the wire");
+        assert!(
+            !email.contains('@'),
+            "unmasked email leaked on the wire: {email}"
+        );
+    }
 
     let events = read_audit(&env).await;
     let capped = events
