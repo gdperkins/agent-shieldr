@@ -264,6 +264,40 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   before starting any container. This never affects the production binary —
   `testcontainers` is a dev-dependency, absent from the `[[bin]]` build.
 
+## MySQL engine (M2)
+
+- **SET allowlist** (spec §"Read-only: three layers"): `SET NAMES` and the
+  `character_set_*`/`collation_*` families gated to ASCII-transparent
+  charsets (utf8/utf8mb3/utf8mb4/ascii/latin1/binary) — a non-transparent
+  multibyte charset could make query bytes parse differently on the server
+  than in the UTF-8-reading classifier; `time_zone` (literal values only);
+  `autocommit` (boolean literals only). Everything else rejected, notably:
+  `sql_mode` (ANSI_QUOTES / PIPES_AS_CONCAT change server-side SQL parsing —
+  a classifier/server-disagreement smuggling vector), the guard variables
+  (`transaction_read_only`, `tx_read_only`, `max_execution_time`,
+  `max_statement_time`, `sql_log_bin`), every `SET GLOBAL`/`@@global`, user
+  variables (`SET @v = …` is writable session state; its value can embed a
+  subquery), `SET NAMES DEFAULT` (server default charset unknowable),
+  `SET TRANSACTION` (isolation churn; not needed by drivers for reads).
+- **`BEGIN`/`START TRANSACTION` is force-rewritten to
+  `START TRANSACTION READ ONLY`** (layer-1 independence from the layer-2
+  session guard). Explicit `READ WRITE` is rejected, not rewritten — the
+  client stated write intent. `COMMIT AND CHAIN` is allowed: the chained
+  transaction inherits the access mode of the committed one (MySQL manual),
+  and layer 2 pins the session read-only regardless.
+- **All SHOW forms are allowed** (spec: "SHOW …"), including sqlparser's
+  `ShowVariable` catch-all (SHOW ENGINES/WARNINGS/GRANTS/…) and
+  SHOW PROCESSLIST — read-only metadata by construction on MySQL/MariaDB;
+  the restricted-role documentation covers information exposure.
+- **EXPLAIN policy mirrors the PG engine**: `EXPLAIN ANALYZE` executes, so
+  its inner statement must be a pure-read SELECT; plain `EXPLAIN` (any inner
+  statement, including DML) never executes on MySQL and is allowed with
+  deny-tables and the function blocklist still enforced on the inner AST.
+  MariaDB's `ANALYZE SELECT` syntax does not parse (sqlparser gap) and is
+  therefore rejected — use `EXPLAIN`; false-restrictive by design.
+- **USE accepts exactly one database identifier**; multi-part or exotic USE
+  forms (CATALOG/WAREHOUSE/ROLE…) are rejected.
+
 ## Dependencies
 
 No dependencies beyond the PRD list plus the utility crates it permits

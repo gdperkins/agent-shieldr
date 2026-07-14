@@ -7,7 +7,7 @@
 use super::upstream::Upstream;
 use super::Shared;
 use crate::audit::AuditEvent;
-use crate::mysql::classify::{classify, Verdict};
+use crate::mysql::classify::{classify, Allowed, Verdict};
 use crate::mysql::packets::{
     build_err, eof_status, is_eof, ok_status, read_lenenc_int, Packet, PacketReader, PacketWriter,
     MAX_PAYLOAD,
@@ -20,12 +20,24 @@ use tokio::io::{ReadHalf, WriteHalf};
 
 const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
 
+/// What one relayed response amounted to.
+struct Relayed {
+    rows: u64,
+    /// The response was a server ERR packet (head or mid-resultset). A
+    /// state-changing command (USE) must not update tracked state on error.
+    server_err: bool,
+}
+
 pub struct Session {
     client_r: PacketReader<ReadHalf<BoxedStream>>,
     client_w: PacketWriter<WriteHalf<BoxedStream>>,
     upstream: Upstream,
     shared: Arc<Shared>,
     session_id: String,
+    /// The session's current database — starts as the configured upstream
+    /// database, follows successful `USE` (and, from Task 6, COM_INIT_DB).
+    /// Qualifies unqualified relation names for deny-table matching.
+    current_db: String,
 }
 
 impl Session {
@@ -36,12 +48,14 @@ impl Session {
         shared: Arc<Shared>,
         session_id: &str,
     ) -> Session {
+        let current_db = shared.settings.upstream.database.clone();
         Session {
             client_r,
             client_w,
             upstream,
             shared,
             session_id: session_id.into(),
+            current_db,
         }
     }
 
@@ -121,9 +135,11 @@ impl Session {
         let verdict = if self.shared.settings.layer1_enforce {
             classify(&sql)
         } else {
-            Verdict::Allow {
+            Verdict::Allow(Allowed {
                 kind: "unclassified",
-            }
+                forward_sql: None,
+                use_db: None,
+            })
         };
 
         match verdict {
@@ -138,16 +154,32 @@ impl Session {
                 self.client_w.write_payload(reply_seq, &err).await?;
                 Ok(())
             }
-            Verdict::Allow { kind } => {
+            Verdict::Allow(allowed) => {
                 let started = Instant::now();
-                self.upstream.writer.write_payload(0, cmd).await?;
+                match &allowed.forward_sql {
+                    Some(fwd) => {
+                        let mut cmd2 = Vec::with_capacity(1 + fwd.len());
+                        cmd2.push(0x03);
+                        cmd2.extend_from_slice(fwd.as_bytes());
+                        self.upstream.writer.write_payload(0, &cmd2).await?;
+                    }
+                    None => {
+                        self.upstream.writer.write_payload(0, cmd).await?;
+                    }
+                }
                 match self.relay_response().await {
-                    Ok(rows) => {
+                    Ok(relayed) => {
+                        if !relayed.server_err {
+                            if let Some(db) = &allowed.use_db {
+                                self.current_db = db.clone();
+                            }
+                        }
                         let mut ev = self.event("statement");
                         ev.sql = Some(sql);
-                        ev.kind = Some(kind.into());
+                        ev.sql_forwarded = allowed.forward_sql.clone();
+                        ev.kind = Some(allowed.kind.into());
                         ev.decision = Some("allow".into());
-                        ev.rows = Some(rows);
+                        ev.rows = Some(relayed.rows);
                         ev.duration_ms = Some(started.elapsed().as_millis() as u64);
                         self.shared.audit.emit(ev);
                         Ok(())
@@ -167,9 +199,9 @@ impl Session {
     }
 
     /// Relays one COM_QUERY response set packet-by-packet (classic EOF
-    /// framing — DEPRECATE_EOF is never negotiated). Returns relayed row
-    /// count. Errors are protocol violations → the caller tears down.
-    async fn relay_response(&mut self) -> Result<u64> {
+    /// framing — DEPRECATE_EOF is never negotiated). Errors are protocol
+    /// violations → the caller tears down.
+    async fn relay_response(&mut self) -> Result<Relayed> {
         enum St {
             Head,
             Cols,
@@ -195,14 +227,20 @@ impl Session {
                 St::Head => match p.payload.first() {
                     Some(0xFF) => {
                         self.client_w.forward(&p).await?;
-                        return Ok(rows);
+                        return Ok(Relayed {
+                            rows,
+                            server_err: true,
+                        });
                     }
                     Some(0x00) => {
                         if ok_status(&p.payload).unwrap_or(0) & SERVER_MORE_RESULTS_EXISTS != 0 {
                             bail!("unexpected multi-result response (CALL/multi-statements are never negotiated)");
                         }
                         self.client_w.forward(&p).await?;
-                        return Ok(rows);
+                        return Ok(Relayed {
+                            rows,
+                            server_err: false,
+                        });
                     }
                     Some(0xFB) => bail!("upstream requested LOCAL INFILE (never negotiated)"),
                     _ => {
@@ -224,11 +262,17 @@ impl Session {
                             bail!("unexpected multi-result response");
                         }
                         self.client_w.forward(&p).await?;
-                        return Ok(rows);
+                        return Ok(Relayed {
+                            rows,
+                            server_err: false,
+                        });
                     }
                     if p.payload.first() == Some(&0xFF) {
                         self.client_w.forward(&p).await?; // mid-resultset server error
-                        return Ok(rows);
+                        return Ok(Relayed {
+                            rows,
+                            server_err: true,
+                        });
                     }
                     rows += 1;
                     self.client_w.forward(&p).await?;
@@ -673,6 +717,42 @@ mod tests {
         assert_eq!(ok[0], 0x00);
 
         client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn begin_is_forwarded_as_start_transaction_read_only() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03BEGIN")).await.unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03START TRANSACTION READ ONLY");
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn use_is_relayed_and_ok_updates_tracking() {
+        // Tracking is observable end-to-end in Task 5 (deny-tables); here we
+        // pin the wire behavior: USE relays verbatim and expects one OK.
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x03USE app2")).await.unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03USE app2");
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
     }
 }

@@ -1,18 +1,20 @@
-//! MySQL classifier unit tests — no Docker required. M1 scope: SELECT-only
-//! allowlist; M2 extends this file to the full spec matrix.
+//! MySQL classifier tests — no Docker required. M2 scope: the full spec
+//! allowlist (SELECT/SHOW/EXPLAIN/USE/SET/transaction control), everything
+//! else rejected. Deny-tables and the function blocklist are covered in the
+//! Task 5 sections below.
 
-use dbshield::mysql::classify::{classify, Verdict};
+use dbshield::mysql::classify::{classify, Allowed, Verdict};
 
-fn allowed(sql: &str) {
+fn allowed(sql: &str) -> Allowed {
     match classify(sql) {
-        Verdict::Allow { .. } => {}
+        Verdict::Allow(a) => a,
         Verdict::Reject { reason, .. } => panic!("expected allow for {sql:?}, got: {reason}"),
     }
 }
 
 fn rejected(sql: &str) {
-    if let Verdict::Allow { kind } = classify(sql) {
-        panic!("expected reject for {sql:?}, got allow ({kind})");
+    if let Verdict::Allow(a) = classify(sql) {
+        panic!("expected reject for {sql:?}, got allow ({})", a.kind);
     }
 }
 
@@ -45,15 +47,130 @@ fn dml_and_ddl_rejected() {
 }
 
 #[test]
-fn m1_scope_statements_rejected_for_now() {
-    // Legitimate statements that M2 will allow — M1 rejects (fail closed).
-    rejected("SHOW TABLES");
-    rejected("USE app");
-    rejected("SET NAMES utf8mb4");
-    rejected("BEGIN");
-    rejected("START TRANSACTION");
-    rejected("COMMIT");
-    rejected("EXPLAIN SELECT 1");
+fn show_family_allowed() {
+    for sql in [
+        "SHOW TABLES",
+        "SHOW FULL TABLES",
+        "SHOW DATABASES",
+        "SHOW COLUMNS FROM users",
+        "SHOW VARIABLES LIKE 'char%'",
+        "SHOW SESSION VARIABLES",
+        "SHOW STATUS",
+        "SHOW CREATE TABLE users",
+        "SHOW COLLATION",
+        "SHOW ENGINES", // ShowVariable catch-all
+        "SHOW FULL PROCESSLIST",
+        "SHOW WARNINGS", // catch-all; drivers issue this after errors
+    ] {
+        assert_eq!(allowed(sql).kind, "show", "{sql}");
+    }
+}
+
+#[test]
+fn use_allowed_and_tracked() {
+    let a = allowed("USE app2");
+    assert_eq!(a.kind, "use");
+    assert_eq!(a.use_db.as_deref(), Some("app2"));
+    let a = allowed("USE `app2`");
+    assert_eq!(a.use_db.as_deref(), Some("app2"));
+    rejected("USE a.b"); // multi-part: not a MySQL database name
+}
+
+#[test]
+fn transaction_control() {
+    for sql in [
+        "BEGIN",
+        "BEGIN WORK",
+        "START TRANSACTION",
+        "START TRANSACTION READ ONLY",
+    ] {
+        let a = allowed(sql);
+        assert_eq!(a.kind, "begin", "{sql}");
+        assert_eq!(
+            a.forward_sql.as_deref(),
+            Some("START TRANSACTION READ ONLY"),
+            "{sql} must be forced read-only"
+        );
+    }
+    rejected("START TRANSACTION READ WRITE"); // explicit write intent
+    assert_eq!(allowed("COMMIT").kind, "commit");
+    assert_eq!(allowed("COMMIT AND CHAIN").kind, "commit"); // chains inherit access mode
+    assert_eq!(allowed("ROLLBACK").kind, "rollback");
+    assert_eq!(allowed("ROLLBACK TO SAVEPOINT sp1").kind, "rollback");
+    assert_eq!(allowed("SAVEPOINT sp1").kind, "savepoint");
+    assert_eq!(allowed("RELEASE SAVEPOINT sp1").kind, "release_savepoint");
+    // Plain reads never carry a rewrite.
+    assert!(allowed("SELECT 1").forward_sql.is_none());
+}
+
+#[test]
+fn set_allowlist() {
+    for sql in [
+        "SET NAMES utf8mb4",
+        "SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci'",
+        "SET NAMES 'utf8'",
+        "SET NAMES binary",
+        "SET autocommit = 1",
+        "SET autocommit = ON",
+        "SET SESSION autocommit = 0",
+        "SET @@session.autocommit = 1",
+        "SET time_zone = '+00:00'",
+        "SET character_set_results = utf8mb4",
+        "SET character_set_client = 'utf8mb4'",
+        "SET collation_connection = 'utf8mb4_unicode_ci'",
+        "SET autocommit = 1, time_zone = 'UTC'", // MySQL comma form
+    ] {
+        assert_eq!(allowed(sql).kind, "set", "{sql}");
+    }
+}
+
+#[test]
+fn set_rejections() {
+    for sql in [
+        // Parser-smuggling vectors: server-side SQL dialect changes.
+        "SET sql_mode = 'ANSI_QUOTES'",
+        "SET SESSION sql_mode = ''",
+        // Non-ASCII-transparent charsets: classifier/server disagreement.
+        "SET NAMES gbk",
+        "SET NAMES DEFAULT",
+        "SET character_set_client = gbk",
+        "SET collation_connection = 'gbk_chinese_ci'",
+        // Guard variables: would undo layer 2.
+        "SET SESSION transaction_read_only = OFF",
+        "SET tx_read_only = OFF",
+        "SET max_execution_time = 0",
+        "SET SESSION max_statement_time = 0",
+        "SET sql_log_bin = 0",
+        // Scope + side channels.
+        "SET GLOBAL max_connections = 1",
+        "SET @@global.autocommit = 1",
+        "SET @v = 1", // user variables are session state
+        "SET @v = (SELECT secret FROM t)",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET SESSION wait_timeout = 10", // not on the allowlist
+        // A mixed batch is rejected wholesale if any member is.
+        "SET autocommit = 1, sql_mode = ''",
+    ] {
+        rejected(sql);
+    }
+}
+
+#[test]
+fn explain_and_describe() {
+    assert_eq!(allowed("EXPLAIN SELECT 1").kind, "explain");
+    assert_eq!(
+        allowed("EXPLAIN FORMAT=JSON SELECT * FROM t").kind,
+        "explain"
+    );
+    assert_eq!(allowed("DESCRIBE users").kind, "describe");
+    assert_eq!(allowed("DESC users").kind, "describe");
+    assert_eq!(allowed("EXPLAIN ANALYZE SELECT 1").kind, "explain");
+    // Plain EXPLAIN of DML never executes on MySQL: allowed (PG parity);
+    // deny-tables/blocklist still apply via the Task 5 walk.
+    assert_eq!(allowed("EXPLAIN UPDATE t SET a = 1").kind, "explain");
+    // EXPLAIN ANALYZE executes the inner statement: SELECT only.
+    rejected("EXPLAIN ANALYZE UPDATE t SET a = 1");
+    rejected("EXPLAIN ANALYZE DELETE FROM t");
 }
 
 #[test]
