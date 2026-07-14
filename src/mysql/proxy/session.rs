@@ -468,8 +468,15 @@ impl Session {
                     max_rows: self.shared.settings.max_rows,
                 },
             ) {
+                // Only the LIMIT-injection select rewrite is preparable.
+                // `kill_query` verdicts carry no forward_sql/use_db, so they
+                // would otherwise slip through as "preparable" and forward the
+                // raw `KILL QUERY <id>` bytes upstream untranslated — reject
+                // them here so KILL is only ever handled via handle_kill_query.
                 Verdict::Allow(a)
-                    if a.use_db.is_some() || (a.forward_sql.is_some() && a.kind != "select") =>
+                    if a.use_db.is_some()
+                        || a.kill_query.is_some()
+                        || (a.forward_sql.is_some() && a.kind != "select") =>
                 {
                     Verdict::Reject {
                         kind: a.kind.to_string(),
@@ -1636,6 +1643,32 @@ mod tests {
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
         assert!(String::from_utf8_lossy(&err).contains("not preparable"));
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_kill_rejected_and_never_reaches_upstream() {
+        // KILL QUERY has no forward_sql/use_db, so it must be explicitly
+        // fenced out of PREPARE — otherwise the raw `KILL QUERY <id>` bytes
+        // would reach the upstream untranslated (bypassing the cancel map).
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16KILL QUERY 42"))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("not preparable"));
+
+        // Nothing may have been forwarded to the upstream.
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "KILL via prepare leaked to upstream");
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
