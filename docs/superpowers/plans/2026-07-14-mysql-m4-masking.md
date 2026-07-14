@@ -51,7 +51,7 @@ Pure move, M2 `DenyTable` precedent: `Strategy`, `apply_strategy`, `partial_mask
 - Consumes: nothing new.
 - Produces: `crate::masking::{Strategy, MaskRule, apply_strategy}` — exact same signatures as today (`Strategy::parse/name`, `MaskRule::parse/parse_list/matches_column/matches_field_name/display`, `apply_strategy(Strategy, &[u8]) -> Option<Vec<u8>>`). All later tasks import from `crate::masking`.
 
-- [ ] **Step 1: Create `src/masking.rs`**
+- [x] **Step 1: Create `src/masking.rs`**
 
 Move these items VERBATIM (byte-identical bodies) from `src/pg/masking/mod.rs` into a new `src/masking.rs`:
 
@@ -63,11 +63,11 @@ Move these items VERBATIM (byte-identical bodies) from `src/pg/masking/mod.rs` i
 - `fn partial_mask` — mod.rs:166-182 (stays private; only `apply_strategy` calls it),
 - from the `tests` module, exactly these tests (they exercise only moved items): `parses_table_column`, `parses_schema_table_column_with_strategy`, `parses_wildcard_table`, `rejects_bad_rules`, `parses_list`, `matching_respects_wildcards_and_case`, `strategy_null`, `strategy_redact`, `strategy_partial`, `strategy_email_is_deterministic`, `strategy_hash_is_full_sha256_hex` — wrapped in a fresh `#[cfg(test)] mod tests { use super::*; … }`.
 
-- [ ] **Step 2: Update `src/lib.rs`**
+- [x] **Step 2: Update `src/lib.rs`**
 
 Add `pub mod masking;` (alphabetical position, after `pub mod errors;`).
 
-- [ ] **Step 3: Shrink `src/pg/masking/mod.rs`**
+- [x] **Step 3: Shrink `src/pg/masking/mod.rs`**
 
 Delete the moved items (including the 11 moved tests) and add, directly under the `pub mod catalog; pub mod datarow;` lines:
 
@@ -77,16 +77,16 @@ pub use crate::masking::{apply_strategy, MaskRule, Strategy};
 
 Everything remaining (`MaskSet`, `SlotMeta`, `effective_strategy`, `ResolvedMasks`, `resolve_masks`, and the PG-specific tests `resolves_masks_by_oid_despite_alias` … `non_text_column_binary_format_degrades_to_null`) stays put — `use super::*` in its tests and `use super::{apply_strategy, Strategy}` in `datarow.rs` now resolve through the re-export.
 
-- [ ] **Step 4: Update `src/config.rs:8`**
+- [x] **Step 4: Update `src/config.rs:8`**
 
 `use crate::pg::masking::MaskRule;` → `use crate::masking::MaskRule;`
 
-- [ ] **Step 5: Pin with the full unit suite**
+- [x] **Step 5: Pin with the full unit suite**
 
 Run: `just lint && just test-unit`
 Expected: identical pass counts to before the move (127 lib + 34 + 17 at the time of writing; the 11 moved tests now run under `masking::tests` instead of `pg::masking::tests`), zero failures. If anything fails, the move was not pure — fix the move, never the callers.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/masking.rs src/lib.rs src/pg/masking/mod.rs src/config.rs
@@ -117,7 +117,7 @@ Pure module: parse coldef payloads with `mysql_common`, decide text-maskability 
   - `pub struct ResolvedMySqlMasks { pub set: Option<MySqlMaskSet>, pub saw_unknown_relation: bool }`
   - `pub fn resolve_mysql_masks(cols: &[ColMeta], catalog: &MySqlCatalog, rules: &[MaskRule], default_db: &str) -> ResolvedMySqlMasks`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `src/mysql/columns.rs` with the module skeleton and this `tests` module (the test helper builds REAL ColumnDefinition41 payloads — Task 6's session tests reuse the same shape):
 
@@ -322,12 +322,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::columns`
 Expected: FAIL to compile — none of the items exist yet.
 
-- [ ] **Step 3: Implement the module**
+- [x] **Step 3: Implement the module**
 
 `src/mysql/columns.rs` body (above the tests module):
 
@@ -716,12 +716,12 @@ pub fn resolve_mysql_masks(
 
 Also add `pub mod columns;` to `src/mysql/mod.rs`. NOTE for the implementer: if clippy flags any unused import, trim it; the code above is the contract, the import list follows the compiler. Verify the sqlparser AST field names against the pinned 0.62 the same way classify.rs does (e.g. `TableFactor::Table { name, alias, .. }`, `ObjectNamePart::as_ident()` via `name.0.iter()`) — if the compiler disagrees on a name, adjust the name, never the fail-closed structure.
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib mysql::columns && just lint`
 Expected: 7/7 new tests pass, lint clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/columns.rs src/mysql/mod.rs
@@ -743,7 +743,7 @@ The catalog becomes process state: a `MySqlCatalog` field on the mysql proxy `Sh
 - Consumes: `MySqlCatalog`, `TABLES_SQL`, `VIEWS_SQL` (Task 2); `Upstream::query_rows`.
 - Produces: `Shared.catalog: crate::mysql::columns::MySqlCatalog`; `pub(crate) async fn populate_catalog(up: &mut Upstream, catalog: &MySqlCatalog) -> Result<()>` in `proxy/mod.rs`; `Session { refresh_catalog: bool, refreshed_catalog: bool, .. }` with the refresh consumed at the top of `run()`'s dispatch loop. Task 6 sets `refresh_catalog`.
 
-- [ ] **Step 1: Add the field and population helper**
+- [x] **Step 1: Add the field and population helper**
 
 In `src/mysql/proxy/mod.rs`:
 
@@ -779,7 +779,7 @@ pub(crate) async fn populate_catalog(
 }
 ```
 
-- [ ] **Step 2: First-connect population in client_side.rs**
+- [x] **Step 2: First-connect population in client_side.rs**
 
 In `serve_connection`, immediately after the `setup_guards(…)` error-handled block and before the connect audit event:
 
@@ -796,7 +796,7 @@ In `serve_connection`, immediately after the `setup_guards(…)` error-handled b
     }
 ```
 
-- [ ] **Step 3: Session refresh hook**
+- [x] **Step 3: Session refresh hook**
 
 In `src/mysql/proxy/session.rs`, `Session` gains two fields (init `false` in `new`):
 
@@ -825,7 +825,7 @@ At the top of `run()`'s loop body, right after the `let Some(&op) = cmd.first()`
 
 Update the session tests' `harness_with` `Shared { … }` construction with `catalog: crate::mysql::columns::MySqlCatalog::default(),`.
 
-- [ ] **Step 4: Unit-test the refresh plumbing**
+- [x] **Step 4: Unit-test the refresh plumbing**
 
 Add to the session tests (scripting the two snapshot queries):
 
@@ -862,12 +862,12 @@ Add to the session tests (scripting the two snapshot queries):
 
 (`test_settings()` builds `Settings` with `masks: vec![]` today — the type is already `Vec<MaskRule>`, so the mutation compiles once this task's imports are in place.)
 
-- [ ] **Step 5: Run to verify**
+- [x] **Step 5: Run to verify**
 
 Run: `cargo test --lib mysql:: && just lint && just test-unit`
 Expected: new test passes; all pre-existing session/proxy tests still pass (they run with empty masks and an unpopulated catalog — no behavior change).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mysql/proxy/mod.rs src/mysql/proxy/client_side.rs src/mysql/proxy/session.rs
@@ -888,7 +888,7 @@ Pure function over one logical text-protocol row payload. NULL stays NULL; maske
 - Consumes: `crate::masking::{apply_strategy, Strategy}`; `read_lenenc_int` from `crate::mysql::packets`.
 - Produces: `pub fn rewrite_text_row(payload: &[u8], masks: &[Option<Strategy>]) -> Result<Option<Bytes>>` (`None` = nothing to rewrite, relay verbatim). Task 6 calls it per reassembled row.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `src/mysql/resultset.rs`:
 
@@ -964,12 +964,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::resultset`
 Expected: compile FAIL — `rewrite_text_row` doesn't exist.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Above the tests module:
 
@@ -1047,12 +1047,12 @@ pub fn rewrite_text_row(payload: &[u8], masks: &[Option<Strategy>]) -> Result<Op
 
 Add `pub mod resultset;` to `src/mysql/mod.rs`.
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib mysql::resultset && just lint`
 Expected: 5/5 pass, lint clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/resultset.rs src/mysql/mod.rs
@@ -1072,7 +1072,7 @@ The binary protocol packs non-string values fixed-width and NULLs into a bitmap.
 - Consumes: `ColumnType` (mysql_common), Task 4's helpers.
 - Produces: `pub fn rewrite_binary_row(payload: &[u8], masks: &[Option<Strategy>], types: &[ColumnType]) -> Result<Option<Bytes>>`. Task 6 calls it for `COM_STMT_EXECUTE` resultsets.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the tests module:
 
@@ -1196,12 +1196,12 @@ Add to the tests module:
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::resultset`
 Expected: compile FAIL — `rewrite_binary_row` doesn't exist.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 ```rust
 use mysql_common::constants::ColumnType;
@@ -1297,12 +1297,12 @@ pub fn rewrite_binary_row(
 }
 ```
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib mysql::resultset && just lint`
 Expected: 11/11 resultset tests pass, lint clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/resultset.rs
@@ -1322,7 +1322,7 @@ git commit -m "feat: binary-protocol row rewrite with exhaustive type-width tabl
 - Consumes: Tasks 2-5 (`parse_column_def`, `resolve_mysql_masks`, `MySqlMaskSet`, `rewrite_text_row`, `rewrite_binary_row`); `MaskedColumn` from `crate::audit`.
 - Produces: `relay_response(&mut self, enc: RowEncoding) -> Result<Relayed>` where `Relayed { rows, server_err, masked: Option<Vec<MaskedColumn>> }`; `enum RowEncoding { Text, Binary }`. `handle_query` passes `Text`, `handle_stmt_execute` passes `Binary`; both attach `relayed.masked` to their statement events. Sets `self.refresh_catalog` (Task 3) on unknown relations.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the session tests module (needs a real-coldef builder — import the shape from columns.rs tests):
 
@@ -1582,12 +1582,12 @@ Add to the session tests module (needs a real-coldef builder — import the shap
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session text_resultset_masks`
 Expected: compile FAIL (`masked` field, `RowEncoding`, `masked_settings` don't exist yet) — then, once stubs compile, behavioral failures (coldefs relayed without parsing, no rewrite).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `src/mysql/proxy/session.rs`:
 
@@ -1869,12 +1869,12 @@ fn masked_columns(set: &MySqlMaskSet, rows: u64) -> Vec<MaskedColumn> {
 ```
 and on the event: `ev.masked = relayed.masked;` (after `ev.rows = …`). `handle_stmt_execute` mirrors both with `RowEncoding::Binary`. `relay_prepare_response` and everything else are untouched.
 
-- [ ] **Step 4: Run the full unit + integration suites**
+- [x] **Step 4: Run the full unit + integration suites**
 
 Run: `cargo test --lib mysql:: && just lint && just test-unit && cargo test --test integration_mysql -- --test-threads=1`
 Expected: all new session tests pass; every pre-existing test passes unchanged (empty masks → `masking == false` → the relay is line-for-line the old one). Integration (still fenced — no masks configurable) stays 19/19.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs
@@ -1893,7 +1893,7 @@ The engine now masks — remove the startup fence and prove the design-doc gate 
 
 **Interfaces:** none new — this is the M4 gate.
 
-- [ ] **Step 1: Remove the fence**
+- [x] **Step 1: Remove the fence**
 
 In `src/config.rs` (resolve()), delete exactly:
 
@@ -1920,7 +1920,7 @@ In `src/config.rs` (resolve()), delete exactly:
 
 (Adapt the constructor helper name to what the surrounding tests actually use — read the neighboring tests first; `mysql_upstream_refuses_masks` at src/config.rs:855-863 shows the exact pattern.)
 
-- [ ] **Step 2: Add the integration scenarios**
+- [x] **Step 2: Add the integration scenarios**
 
 In `tests/integration_mysql.rs` (house pattern: `scenario_*(server: Server)` + two wrappers each; seed via `direct()`, connect via `through_proxy()`; set masks via the `mutate` closure of `start_env` — `s.masks = dbshield::masking::MaskRule::parse_list("…").unwrap()`):
 
@@ -2121,14 +2121,14 @@ async fn mariadb_masking_wildcard() {
 
 NOTE for the implementer: MySQL's text protocol may report TEXT columns with various type bytes across versions — if a masked assertion fails, print the raw audit events and the actual row values BEFORE touching product code; if a genuine product bug surfaces, report BLOCKED with the failure output (do not fix product source in this task).
 
-- [ ] **Step 3: Run the gate**
+- [x] **Step 3: Run the gate**
 
 Run: `cargo test --test integration_mysql masking -- --test-threads=1` (foreground, generous timeout)
 Expected: 8/8 masking tests pass on both images.
 Then: `just lint && just test-unit && cargo test --test integration_mysql -- --test-threads=1`
 Expected: everything green (27 integration tests).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/config.rs tests/integration_mysql.rs
@@ -2144,7 +2144,7 @@ git commit -m "test: M4 gate — masking on both protocols, views, joins, wildca
 - Modify: `src/mysql/mod.rs` (scope line)
 - Modify: `docs/superpowers/plans/2026-07-14-mysql-m4-masking.md` (check off tasks)
 
-- [ ] **Step 1: DECISIONS.md section**
+- [x] **Step 1: DECISIONS.md section**
 
 Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
 
@@ -2193,16 +2193,16 @@ Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
   column)`), plus a session-end `mask_summary` aggregate.
 ```
 
-- [ ] **Step 2: Module doc**
+- [x] **Step 2: Module doc**
 
 `src/mysql/mod.rs` scope line: replace the M3 wording so it reads "M4 scope: full classifier, session read-only guard, deny-tables, prepared statements (COM_STMT_*), column masking (text + binary resultsets), audit. No row caps / KILL cancel (M5) yet — those are refused or rejected, never silently skipped." (match the file's surrounding sentence style).
 
-- [ ] **Step 3: Full gate**
+- [x] **Step 3: Full gate**
 
 Run: `just lint && just test`
 Expected: unit + classifier + both engines' integration suites green (PG suites must be untouched by the Task 1 move — identical counts). This is the M4 gate.
 
-- [ ] **Step 4: Check off this plan's tasks and commit**
+- [x] **Step 4: Check off this plan's tasks and commit**
 
 ```bash
 git add DECISIONS.md src/mysql/mod.rs docs/superpowers/plans/2026-07-14-mysql-m4-masking.md
