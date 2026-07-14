@@ -8,11 +8,14 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ContextModifier, Expr, ObjectName, ObjectNamePart, Query, Set, SetExpr, Statement,
-    TransactionAccessMode, TransactionMode, Use, Value, Visit, Visitor,
+    BinaryOperator, ContextModifier, Expr, Function, FunctionArguments, ObjectName, ObjectNamePart,
+    Query, Set, SetExpr, Statement, TableFactor, TransactionAccessMode, TransactionMode, Use,
+    Value, Visit, Visitor,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
+
+use crate::rules::DenyTable;
 
 #[derive(Debug, Clone)]
 pub struct Allowed {
@@ -46,7 +49,43 @@ fn reject(kind: &str, reason: impl Into<String>) -> Verdict {
     }
 }
 
-pub fn classify(sql: &str) -> Verdict {
+pub struct ClassifyCtx<'a> {
+    pub deny_tables: &'a [DenyTable],
+    /// The session's tracked current database: qualifies unqualified
+    /// relation references for deny-table matching.
+    pub current_db: &'a str,
+}
+
+/// Functions whose presence anywhere in a statement rejects it. Matching is
+/// on the last segment of the (possibly qualified) name, case-insensitively.
+/// `LAST_INSERT_ID` is special-cased in the visitor: only the with-argument
+/// form (which writes session state) is blocked.
+pub const FUNCTION_BLOCKLIST: &[&str] = &[
+    // Server filesystem read → exfiltration of files readable by mysqld.
+    "load_file",
+    // Advisory locks: a "read-only" session could starve writers.
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    "is_free_lock",
+    "is_used_lock",
+    // Time burners (DoS; SLEEP is spec-listed, BENCHMARK is the same family).
+    "sleep",
+    "benchmark",
+    // Replication waits: block until a coordinate is reached (unbounded).
+    "master_pos_wait",
+    "source_pos_wait",
+    // MariaDB sequence manipulation writes sequence state.
+    "setval",
+    "nextval",
+];
+
+fn function_blocked(last_segment: &str) -> bool {
+    let l = last_segment.to_ascii_lowercase();
+    FUNCTION_BLOCKLIST.contains(&l.as_str())
+}
+
+pub fn classify(sql: &str, ctx: &ClassifyCtx) -> Verdict {
     let statements = match Parser::parse_sql(&MySqlDialect {}, sql) {
         Ok(s) => s,
         Err(e) => {
@@ -58,7 +97,7 @@ pub fn classify(sql: &str) -> Verdict {
     };
     match statements.len() {
         0 => reject("empty", "empty statement"),
-        1 => classify_statement(&statements[0]),
+        1 => classify_statement(&statements[0], ctx),
         n => reject(
             "multi_statement",
             format!("multi-statement batches are not permitted ({n} statements)"),
@@ -66,9 +105,16 @@ pub fn classify(sql: &str) -> Verdict {
     }
 }
 
-fn classify_statement(stmt: &Statement) -> Verdict {
+fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
+    // The positional walk runs over the WHOLE statement for every allowed
+    // kind: functions in any expression position (including EXPLAIN's inner
+    // statement and SET values), relations in any table position, `:=`
+    // anywhere, and the read-only shape of every nested Query.
+    if let ControlFlow::Break((kind, reason)) = stmt.visit(&mut StatementGuard { ctx }) {
+        return reject(&kind, reason);
+    }
     match stmt {
-        Statement::Query(q) => classify_query(q),
+        Statement::Query(_) => allow("select"), // shape checks now live in StatementGuard
 
         // ---- metadata reads -------------------------------------------------
         // SHOW is read-only on MySQL/MariaDB across all its forms; the
@@ -82,8 +128,17 @@ fn classify_statement(stmt: &Statement) -> Verdict {
         | Statement::ShowStatus { .. }
         | Statement::ShowCollation { .. }
         | Statement::ShowFunctions { .. }
-        | Statement::ShowCreate { .. }
         | Statement::ShowProcessList { .. } => allow("show"),
+
+        // SHOW CREATE TABLE's object name is NOT routed through
+        // pre_visit_relation by sqlparser (empirically verified) — deny-check
+        // it explicitly.
+        Statement::ShowCreate { obj_name, .. } => {
+            if let Some(reason) = deny_violation(obj_name, ctx) {
+                return reject("deny_table", reason);
+            }
+            allow("show")
+        }
 
         // DESCRIBE t / EXPLAIN t (its table_name IS visited as a relation,
         // so Task 5's deny-table walk covers it).
@@ -98,16 +153,11 @@ fn classify_statement(stmt: &Statement) -> Verdict {
                     "EXPLAIN ANALYZE executes the inner statement; only SELECT is permitted",
                 );
             }
-            if let Statement::Query(q) = statement.as_ref() {
-                // Inner SELECT must be a pure read (locks/INTO/DML at any
-                // depth rejected) whether or not ANALYZE executes it.
-                if let Verdict::Reject { kind, reason } = classify_query(q) {
-                    return Verdict::Reject { kind, reason };
-                }
-            }
+            // Inner SELECT's read-only shape, deny-tables, and the function
+            // blocklist are all enforced by the whole-statement StatementGuard
+            // walk above (it descends into EXPLAIN's inner statement).
             // Plain EXPLAIN of DML never executes on MySQL — allowed, same
-            // policy as the PG engine; deny-tables and the function
-            // blocklist still apply to the inner statement (Task 5 walk).
+            // policy as the PG engine.
             allow("explain")
         }
 
@@ -188,43 +238,136 @@ fn classify_statement(stmt: &Statement) -> Verdict {
     }
 }
 
-fn classify_query(q: &Query) -> Verdict {
-    // Walk the ENTIRE query tree, not just the top level. `pre_visit_query`
-    // fires for every `Query` node the parser produced — the outer query, CTE
-    // definitions (`Query.with`), derived tables (`TableFactor::Derived`), and
-    // subqueries inside expressions (`Expr::Subquery`/`InSubquery`/`Exists`/
-    // `Any`/`All`). Enforcing the read-only invariant in that one hook makes it
-    // exhaustive by construction: a `FOR UPDATE`/`FOR SHARE`, a `SELECT ... INTO`,
-    // or a DML body buried at any depth cannot slip past.
-    match q.visit(&mut ReadOnlyGuard) {
-        ControlFlow::Break(reason) => reject("select_side_channel", reason),
-        ControlFlow::Continue(()) => allow("select"),
-    }
+/// The single exhaustive walk over a whole statement. Runs for every allowed
+/// statement kind and enforces, in one pass: the read-only shape of every
+/// nested `Query` (existing `body_read_violation` logic, unchanged), the
+/// function blocklist in every expression position (including EXPLAIN's
+/// inner statement and SET values), table-valued functions in FROM, `:=`
+/// session-state assignments anywhere, and deny-tables on every visited
+/// relation. `Break` carries (reject-kind, reason). Unmatched/unknown AST
+/// shapes are not specially handled here — they simply don't match any of
+/// the guarded patterns and fall through to `ControlFlow::Continue`, which is
+/// safe because non-guarded positions have no side channel of their own; the
+/// guarded positions above are the exhaustive fail-closed inventory.
+struct StatementGuard<'a, 'b> {
+    ctx: &'a ClassifyCtx<'b>,
 }
 
-/// Rejects any query in the tree that is not an exclusively read-only shape.
-///
-/// Invariant enforced on **every** `Query` node: its `locks` are empty and its
-/// `body` is composed only of read shapes (plain `SELECT` without `INTO`,
-/// `VALUES`, or a set operation / parenthesized subquery over such). Any lock
-/// clause, `SELECT ... INTO`, or data-modifying / unknown `SetExpr` variant
-/// (e.g. an `INSERT` in a CTE body) fails closed.
-struct ReadOnlyGuard;
-
-impl Visitor for ReadOnlyGuard {
-    type Break = &'static str;
+impl Visitor for StatementGuard<'_, '_> {
+    type Break = (String, String);
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
         if !q.locks.is_empty() {
-            return ControlFlow::Break(
-                "SELECT with a locking clause (FOR UPDATE/SHARE) is not permitted",
-            );
+            return ControlFlow::Break((
+                "select_side_channel".into(),
+                "SELECT with a locking clause (FOR UPDATE/SHARE) is not permitted".into(),
+            ));
         }
         if let Some(reason) = body_read_violation(&q.body) {
-            return ControlFlow::Break(reason);
+            return ControlFlow::Break(("select_side_channel".into(), reason.into()));
         }
         ControlFlow::Continue(())
     }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if let Some(reason) = deny_violation(relation, self.ctx) {
+            return ControlFlow::Break(("deny_table".into(), reason));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<Self::Break> {
+        // A table-valued function in FROM (name(args)) is a function call.
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = tf
+        {
+            if let Some(parts) = ident_parts(name) {
+                if let Some(last) = parts.last() {
+                    if function_blocked(last) {
+                        return ControlFlow::Break((
+                            "function_blocked".into(),
+                            format!("function {last:?} is not permitted"),
+                        ));
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        match expr {
+            Expr::Function(f) => {
+                if let Some(reason) = function_violation(f) {
+                    return ControlFlow::Break(("function_blocked".into(), reason));
+                }
+            }
+            Expr::BinaryOp {
+                op: BinaryOperator::Assignment,
+                ..
+            } => {
+                return ControlFlow::Break((
+                    "session_state_write".into(),
+                    "@var := … assignment writes session state and is not permitted".into(),
+                ));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn function_violation(f: &Function) -> Option<String> {
+    let parts = ident_parts(&f.name)?;
+    let last = parts.last()?;
+    if function_blocked(last) {
+        return Some(format!("function {last:?} is not permitted"));
+    }
+    // LAST_INSERT_ID(expr) writes the session's insert-id state; the
+    // no-argument form only reads it.
+    if last.eq_ignore_ascii_case("last_insert_id") {
+        if let FunctionArguments::List(l) = &f.args {
+            if !l.args.is_empty() {
+                return Some(
+                    "LAST_INSERT_ID with an argument sets session state and is not permitted"
+                        .into(),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Deny-tables check for one referenced relation. Unqualified references are
+/// qualified with the session's tracked current database; references with
+/// more than two parts don't exist in MySQL — fail closed.
+fn deny_violation(relation: &ObjectName, ctx: &ClassifyCtx) -> Option<String> {
+    if ctx.deny_tables.is_empty() {
+        return None;
+    }
+    let parts = match ident_parts(relation) {
+        Some(p) => p,
+        None => return Some("unsupported relation name form".into()),
+    };
+    let (schema, name) = match parts.len() {
+        1 => (ctx.current_db.to_string(), parts[0].clone()),
+        2 => (parts[0].clone(), parts[1].clone()),
+        _ => {
+            return Some(format!(
+                "relation {:?} has too many qualifiers",
+                parts.join(".")
+            ))
+        }
+    };
+    for rule in ctx.deny_tables {
+        if rule.matches(&schema, &name) {
+            return Some(format!("table {schema}.{name} is deny-listed"));
+        }
+    }
+    None
 }
 
 /// Checks that a single query's `body` is a pure-read shape. Walks only the

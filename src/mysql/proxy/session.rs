@@ -7,12 +7,13 @@
 use super::upstream::Upstream;
 use super::Shared;
 use crate::audit::AuditEvent;
-use crate::mysql::classify::{classify, Allowed, Verdict};
+use crate::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
 use crate::mysql::packets::{
     build_err, eof_status, is_eof, ok_status, read_lenenc_int, Packet, PacketReader, PacketWriter,
     MAX_PAYLOAD,
 };
 use crate::net::BoxedStream;
+use crate::rules::DenyTable;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,6 +39,8 @@ pub struct Session {
     /// database, follows successful `USE` (and, from Task 6, COM_INIT_DB).
     /// Qualifies unqualified relation names for deny-table matching.
     current_db: String,
+    /// Parsed once from `shared.settings.deny_tables` (Task 3's `DenyTable`).
+    deny_tables: Vec<DenyTable>,
 }
 
 impl Session {
@@ -49,6 +52,12 @@ impl Session {
         session_id: &str,
     ) -> Session {
         let current_db = shared.settings.upstream.database.clone();
+        let deny_tables = shared
+            .settings
+            .deny_tables
+            .iter()
+            .map(|d| DenyTable::parse(d))
+            .collect();
         Session {
             client_r,
             client_w,
@@ -56,6 +65,7 @@ impl Session {
             shared,
             session_id: session_id.into(),
             current_db,
+            deny_tables,
         }
     }
 
@@ -133,7 +143,13 @@ impl Session {
         let sql = sql.trim().to_string();
 
         let verdict = if self.shared.settings.layer1_enforce {
-            classify(&sql)
+            classify(
+                &sql,
+                &ClassifyCtx {
+                    deny_tables: &self.deny_tables,
+                    current_db: &self.current_db,
+                },
+            )
         } else {
             Verdict::Allow(Allowed {
                 kind: "unclassified",
@@ -357,8 +373,13 @@ mod tests {
         }
     }
 
-    /// (session under test, client test-side, upstream test-side)
-    fn harness() -> (Session, DuplexStream, DuplexStream) {
+    /// Shared harness body: builds a session wired to two in-memory duplex
+    /// pipes (client-side, upstream-side) over caller-supplied settings and
+    /// audit handle. All the `harness*` variants below just pick settings.
+    fn harness_with(
+        settings: Settings,
+        audit: AuditHandle,
+    ) -> (Session, DuplexStream, DuplexStream) {
         let (client_mine, client_theirs) = tokio::io::duplex(1 << 20);
         let (up_mine, up_theirs) = tokio::io::duplex(1 << 20);
         let (cr, cw) = tokio::io::split(Box::new(client_mine) as BoxedStream);
@@ -371,8 +392,8 @@ mod tests {
             effective_caps: CapabilityFlags::CLIENT_PROTOCOL_41,
         };
         let shared = std::sync::Arc::new(crate::mysql::proxy::Shared {
-            settings: test_settings(),
-            audit: AuditHandle::disabled(),
+            settings,
+            audit,
             server: info(),
         });
         let session = Session::new(
@@ -385,34 +406,25 @@ mod tests {
         (session, client_theirs, up_theirs)
     }
 
+    /// (session under test, client test-side, upstream test-side)
+    fn harness() -> (Session, DuplexStream, DuplexStream) {
+        harness_with(test_settings(), AuditHandle::disabled())
+    }
+
     /// Like `harness()`, but with a caller-supplied audit handle so tests
     /// can inspect emitted events (`harness()` always wires a disabled
     /// handle).
     fn harness_with_audit(audit: AuditHandle) -> (Session, DuplexStream, DuplexStream) {
-        let (client_mine, client_theirs) = tokio::io::duplex(1 << 20);
-        let (up_mine, up_theirs) = tokio::io::duplex(1 << 20);
-        let (cr, cw) = tokio::io::split(Box::new(client_mine) as BoxedStream);
-        let (ur, uw) = tokio::io::split(Box::new(up_mine) as BoxedStream);
-        let upstream = Upstream {
-            reader: PacketReader::new(ur),
-            writer: PacketWriter::new(uw),
-            info: info(),
-            thread_id: 1,
-            effective_caps: CapabilityFlags::CLIENT_PROTOCOL_41,
-        };
-        let shared = std::sync::Arc::new(crate::mysql::proxy::Shared {
-            settings: test_settings(),
-            audit,
-            server: info(),
-        });
-        let session = Session::new(
-            PacketReader::new(cr),
-            PacketWriter::new(cw),
-            upstream,
-            shared,
-            "test",
-        );
-        (session, client_theirs, up_theirs)
+        harness_with(test_settings(), audit)
+    }
+
+    /// Like `harness()`, but with deny-table rules configured, so a session
+    /// test can prove `current_db` tracking feeds deny-table qualification
+    /// end-to-end.
+    fn harness_with_deny(deny: &[&str]) -> (Session, DuplexStream, DuplexStream) {
+        let mut settings = test_settings();
+        settings.deny_tables = deny.iter().map(|d| d.to_string()).collect();
+        harness_with(settings, AuditHandle::disabled())
     }
 
     fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
@@ -751,6 +763,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn use_switch_changes_deny_table_qualification() {
+        let (session, mut client, mut up) = harness_with_deny(&["app2.secret"]);
+        let handle = tokio::spawn(session.run());
+
+        // Session db is "d": unqualified `secret` = d.secret → not denied.
+        client
+            .write_all(&packet(0, b"\x03SELECT * FROM secret"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // Switch to app2 (server confirms) …
+        client.write_all(&packet(0, b"\x03USE app2")).await.unwrap();
+        let _ = read_packet(&mut up).await;
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // … now the same text is app2.secret → denied, never reaches upstream.
+        client
+            .write_all(&packet(0, b"\x03SELECT * FROM secret"))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "denied statement leaked to upstream");
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();

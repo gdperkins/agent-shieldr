@@ -3,18 +3,43 @@
 //! else rejected. Deny-tables and the function blocklist are covered in the
 //! Task 5 sections below.
 
-use dbshield::mysql::classify::{classify, Allowed, Verdict};
+use dbshield::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
+use dbshield::rules::DenyTable;
+
+fn classify_with(sql: &str, deny: &[&str], current_db: &str) -> Verdict {
+    let rules: Vec<DenyTable> = deny.iter().map(|d| DenyTable::parse(d)).collect();
+    classify(
+        sql,
+        &ClassifyCtx {
+            deny_tables: &rules,
+            current_db,
+        },
+    )
+}
 
 fn allowed(sql: &str) -> Allowed {
-    match classify(sql) {
+    match classify_with(sql, &[], "app") {
         Verdict::Allow(a) => a,
         Verdict::Reject { reason, .. } => panic!("expected allow for {sql:?}, got: {reason}"),
     }
 }
 
 fn rejected(sql: &str) {
-    if let Verdict::Allow(a) = classify(sql) {
+    if let Verdict::Allow(a) = classify_with(sql, &[], "app") {
         panic!("expected reject for {sql:?}, got allow ({})", a.kind);
+    }
+}
+
+fn denied(sql: &str, deny: &[&str], current_db: &str) {
+    match classify_with(sql, deny, current_db) {
+        Verdict::Reject { kind, .. } => assert_eq!(kind, "deny_table", "{sql}"),
+        Verdict::Allow(a) => panic!("expected deny for {sql:?}, got allow ({})", a.kind),
+    }
+}
+
+fn passes(sql: &str, deny: &[&str], current_db: &str) {
+    if let Verdict::Reject { reason, .. } = classify_with(sql, deny, current_db) {
+        panic!("expected allow for {sql:?}, got: {reason}");
     }
 }
 
@@ -251,4 +276,84 @@ fn multi_statement_and_garbage_rejected() {
     rejected("   ");
     rejected("SELEC 1");
     rejected("SELECT * FROM"); // parse error → fail closed
+}
+
+#[test]
+fn function_blocklist_every_position() {
+    // Spec list: server-file reads, advisory locks, time burners,
+    // replication waits, session-state writers, MariaDB sequences.
+    rejected("SELECT LOAD_FILE('/etc/passwd')");
+    rejected("SELECT GET_LOCK('x', 10)");
+    rejected("SELECT RELEASE_LOCK('x')");
+    rejected("SELECT RELEASE_ALL_LOCKS()");
+    rejected("SELECT IS_FREE_LOCK('x')");
+    rejected("SELECT IS_USED_LOCK('x')");
+    rejected("SELECT SLEEP(1)");
+    rejected("SELECT BENCHMARK(100000000, MD5('x'))");
+    rejected("SELECT MASTER_POS_WAIT('f', 4)");
+    rejected("SELECT SOURCE_POS_WAIT('f', 4)");
+    rejected("SELECT SETVAL(seq, 100)");
+    rejected("SELECT NEXTVAL(seq)");
+    // Positions beyond the select list — the walk must be exhaustive.
+    rejected("SELECT * FROM t WHERE SLEEP(1)");
+    rejected("SELECT * FROM t ORDER BY SLEEP(1)");
+    rejected("SELECT * FROM t GROUP BY x HAVING MAX(y) > SLEEP(1)");
+    rejected("SELECT 1 LIMIT 1 OFFSET SLEEP(1)");
+    rejected("SELECT (SELECT SLEEP(1))");
+    rejected("WITH x AS (SELECT SLEEP(1)) SELECT * FROM x");
+    rejected("SELECT * FROM (SELECT SLEEP(1)) d");
+    rejected("SELECT CASE WHEN SLEEP(1) THEN 1 ELSE 2 END");
+    rejected("EXPLAIN UPDATE t SET a = SLEEP(1)"); // inner AST is walked too
+                                                   // Qualified spelling doesn't bypass.
+    rejected("SELECT mysql.SLEEP(1)");
+    // LAST_INSERT_ID: the no-arg form reads; the with-arg form writes.
+    allowed("SELECT LAST_INSERT_ID()");
+    rejected("SELECT LAST_INSERT_ID(5)");
+    // Benign functions stay allowed.
+    allowed("SELECT COUNT(*), MAX(id), LOWER(name) FROM t GROUP BY name");
+    allowed("SELECT DATABASE(), VERSION(), NOW()");
+}
+
+#[test]
+fn session_state_assignment_rejected() {
+    rejected("SELECT @a := 1");
+    rejected("SELECT @a := id FROM t");
+}
+
+#[test]
+fn deny_tables_positions() {
+    let deny = &["app.payments"];
+    denied("SELECT * FROM payments", deny, "app");
+    denied("SELECT * FROM app.payments", deny, "other");
+    denied("SELECT p.x FROM payments p", deny, "app"); // alias
+    denied(
+        "SELECT * FROM users u JOIN payments p ON p.uid = u.id",
+        deny,
+        "app",
+    );
+    denied(
+        "SELECT * FROM users WHERE id IN (SELECT uid FROM payments)",
+        deny,
+        "app",
+    );
+    denied(
+        "WITH p AS (SELECT * FROM payments) SELECT * FROM p",
+        deny,
+        "app",
+    );
+    denied("SELECT * FROM (SELECT * FROM payments) d", deny, "app");
+    denied("DESCRIBE payments", deny, "app");
+    denied("SHOW COLUMNS FROM payments", deny, "app");
+    denied("SHOW CREATE TABLE payments", deny, "app"); // NOT visitor-visited: explicit check
+    denied("SHOW CREATE TABLE app.payments", deny, "other");
+    denied("EXPLAIN SELECT * FROM payments", deny, "app"); // plans leak schema
+                                                           // USE tracking: the same unqualified name in another database is fine.
+    passes("SELECT * FROM payments", deny, "app2");
+    passes("SHOW CREATE TABLE payments", deny, "app2");
+    // Unqualified rule denies the name in every database.
+    denied("SELECT * FROM payments", &["payments"], "app2");
+    // Case-insensitive (MySQL names are case-insensitive on default setups).
+    denied("SELECT * FROM PAYMENTS", deny, "app");
+    // Non-denied tables are unaffected.
+    passes("SELECT * FROM users", deny, "app");
 }

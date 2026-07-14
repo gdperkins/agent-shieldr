@@ -297,6 +297,26 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   therefore rejected — use `EXPLAIN`; false-restrictive by design.
 - **USE accepts exactly one database identifier**; multi-part or exotic USE
   forms (CATALOG/WAREHOUSE/ROLE…) are rejected.
+- **Function blocklist** (spec list + one same-family addition): `LOAD_FILE`,
+  the advisory-lock family (`GET_LOCK`/`RELEASE_LOCK`/`RELEASE_ALL_LOCKS`/
+  `IS_FREE_LOCK`/`IS_USED_LOCK`), `SLEEP` **and `BENCHMARK`** (same
+  time-burner family, deny-by-default addition), `MASTER_POS_WAIT`/
+  `SOURCE_POS_WAIT`, `SETVAL`/`NEXTVAL` (MariaDB sequences),
+  `LAST_INSERT_ID(expr)` (with-argument form only — it writes session state;
+  the no-arg form is a read). Enforced by the visitor in every expression
+  position (WHERE/ORDER BY/HAVING/LIMIT/OFFSET/subqueries/CTEs/EXPLAIN inner
+  statements) and on table-valued functions in FROM. `@var := …` is rejected
+  anywhere (session-state write). Unknown UDFs cannot be blocklisted — writes
+  through them are stopped by layer 2, reads by the documented restricted
+  role (spec layer 3).
+- **Deny-tables qualify unqualified references with the session's tracked
+  current database** (initial = configured database, updated by USE and
+  COM_INIT_DB on server-confirmed success). A qualified rule (`app.payments`)
+  therefore does not fire in other databases; an unqualified rule
+  (`payments`) fires everywhere. A CTE named like a denied table
+  false-positives (rejected) — false-restrictive, same as the PG engine's
+  RangeVar behavior. `SHOW CREATE TABLE`'s object name is deny-checked
+  explicitly (sqlparser does not visit it as a relation — verified).
 
 ## Dependencies
 
