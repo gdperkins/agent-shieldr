@@ -454,6 +454,45 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `catalog refresh failed: …`) before the fail-closed teardown recorded in
   the M4 section.
 
+## MySQL engine (M6)
+
+- **Audit vocabulary is unified across engines.** The MySQL engine now emits
+  `decision` values `allowed`/`rewritten`/`rejected` (past tense), matching the
+  PostgreSQL engine and the shared `audit/viewer.rs` colorizer — previously it
+  emitted `allow`/`reject`, which rendered uncolored in `dbshield log`. Every
+  MySQL reject path (including protocol-command rejects and the two client-KILL
+  reject paths) sets `decision = "rejected"`. Statements with a `forward_sql`
+  rewrite (BEGIN→START TRANSACTION READ ONLY; layer-A LIMIT injection) report
+  `rewritten`; everything else allowed reports `allowed`.
+- **`degraded_to_null` suffix reworded** from "non-text binary column" to
+  "non-string column" in both engines — a masked column degraded to NULL is
+  non-string (numeric/date/binary), and "binary column" was inaccurate on the
+  text protocol. Shared user-facing string; changed in both `session.rs` files.
+- **`mask_summary` on abnormal teardown: deferred (kept PG parity).** Both
+  engines emit the per-session `mask_summary` only on clean exit; an abnormal
+  teardown still records per-statement `masked` entries up to the failure, so
+  no masking activity is lost from the audit trail. Adding a teardown-path
+  emission would diverge from the PG engine for no audit-completeness gain —
+  out of scope for a polish milestone (deny-by-default toward less scope).
+- **Synthetic connection ids are random and nonzero.** The id handed to a
+  client in HandshakeV10 (and mapped to the real upstream thread in the cancel
+  map) was a sequential counter from 1000 — trivially guessable, so a client
+  could cancel another client's in-flight query by enumerating ids. It is now a
+  random nonzero `u32`. A u32 collision between two live sessions is ~N/2^32
+  (negligible on a loopback proxy); a same-instant collision is bounded to
+  same-trust query cancel, no worse than the guessable-id behavior it replaces.
+  `KILL` remains confined to `KILL QUERY` of proxy-issued ids (never
+  `KILL CONNECTION`, never a raw upstream thread id).
+- **`dbshield check`/`init` were already engine-aware** (since the earlier
+  milestones' `main.rs` dispatch); M6 added MySQL `check`-preflight test
+  coverage and a `mysql://` example in the `init` template. No wiring change.
+- **CI runs the full three-database matrix** (`postgres:16-alpine` +
+  `mysql:8.0` + `mariadb:10.6`): unit, both classifier suites, and all
+  integration suites. The musl static build already includes the MySQL engine
+  (the `flate2`/`zlib-rs` pin keeps `mysql_common` C-toolchain-free).
+
+**MySQL/MariaDB parity project complete (M1–M6).**
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

@@ -354,6 +354,8 @@ same preflight standalone.
   DECISIONS.md entries, `check`/`init` engine-awareness, demo script variant,
   musl build, full three-database matrix green.
 
+**Status: M1–M6 complete.**
+
 The PG-tree restructure (`src/pg/` move) lands as milestone 0 of the plan: a
 pure-move commit with the full existing suite green before any MySQL code.
 

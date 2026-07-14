@@ -49,7 +49,7 @@ Move the MySQL engine onto the shared past-tense `decision` vocabulary (`"allowe
 - Consumes: `AuditEvent.decision: Option<String>`, the viewer's `format_event`.
 - Produces: MySQL audit events whose `decision` is one of `"allowed"`/`"rewritten"`/`"rejected"` — no behavioral change beyond the audit-string values.
 
-- [ ] **Step 1: Write/adjust the failing unit test for statement decision strings**
+- [x] **Step 1: Write/adjust the failing unit test for statement decision strings**
 
 Add to the `tests` module in `src/mysql/proxy/session.rs` (near the other audit-reading tests):
 
@@ -100,12 +100,12 @@ Add to the `tests` module in `src/mysql/proxy/session.rs` (near the other audit-
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session::tests::statement_decisions_use_shared_vocabulary`
 Expected: FAIL — the statement decision is `"allow"` (not `"rewritten"`) and the rejected event's `decision` is `None`.
 
-- [ ] **Step 3: Apply the vocabulary transform in `src/mysql/proxy/session.rs`**
+- [x] **Step 3: Apply the vocabulary transform in `src/mysql/proxy/session.rs`**
 
 Change every statement/prepare/execute/kill-success audit emit from the fixed `ev.decision = Some("allow".into());` to the rewritten-aware form where `forward_sql` exists, and the plain `"allowed"` form otherwise. Concretely:
 
@@ -134,7 +134,7 @@ Then set `decision` on every reject path that lacks it, and change the two `"rej
 - `handle_kill_query` unknown-id (~418) and side-conn-failure (~454): add `ev.decision = Some("rejected".into());` after each `ev.reason = ...`.
 - Any remaining `self.event("rejected")` site in this file that sets `reason` but not `decision`: add `ev.decision = Some("rejected".into());`. Find them all with: `grep -n 'event("rejected")' src/mysql/proxy/session.rs` and confirm each subsequent emit sets `decision`.
 
-- [ ] **Step 4: Reword the shared degraded suffix in BOTH engines**
+- [x] **Step 4: Reword the shared degraded suffix in BOTH engines**
 
 In `src/mysql/proxy/session.rs:1079` and `src/pg/proxy/session.rs:1131`, change:
 
@@ -148,18 +148,18 @@ to:
                 strategy.push_str(" (degraded_to_null: non-string column)");
 ```
 
-- [ ] **Step 5: Update the integration assertion**
+- [x] **Step 5: Update the integration assertion**
 
 In `tests/integration_mysql.rs` (the assertion at ~line 181), change `e.decision.as_deref() == Some("allow")` to `e.decision.as_deref() == Some("allowed")`.
 
-- [ ] **Step 6: Run to verify pass + lint + integration**
+- [x] **Step 6: Run to verify pass + lint + integration**
 
 Run: `cargo test --lib mysql::proxy::session && just lint`
 Expected: PASS, clean lint.
 Run: `cargo test --test integration_mysql -- --test-threads=1`
 Expected: all green on both images (the retargeted `Some("allowed")` assertion now matches).
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs src/pg/proxy/session.rs tests/integration_mysql.rs
@@ -179,7 +179,7 @@ Replace the sequential `NEXT_THREAD_ID` counter with a random nonzero `u32`, so 
 - Consumes: `rand::Rng` (already imported), `build_server_handshake`, `CancelRegistration::register`.
 - Produces: a random nonzero `u32` synthetic id per session; no signature changes.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add to the `tests` module in `src/mysql/proxy/client_side.rs` (create a `#[cfg(test)] mod tests` block if none exists; if one exists, add the test there). If the id generator is currently an inline `NEXT_THREAD_ID.fetch_add`, first extract it to a testable function (Step 3 does this), then:
 
@@ -196,12 +196,12 @@ Add to the `tests` module in `src/mysql/proxy/client_side.rs` (create a `#[cfg(t
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::client_side`
 Expected: FAIL to compile — `alloc_synthetic_id` does not exist yet.
 
-- [ ] **Step 3: Implement the random id generator**
+- [x] **Step 3: Implement the random id generator**
 
 In `src/mysql/proxy/client_side.rs`, remove the atomic counter and its import. Delete:
 
@@ -234,17 +234,17 @@ Replace the id assignment (was `let thread_id = NEXT_THREAD_ID.fetch_add(1, Orde
     let thread_id = alloc_synthetic_id();
 ```
 
-- [ ] **Step 4: Run to verify pass + lint**
+- [x] **Step 4: Run to verify pass + lint**
 
 Run: `cargo test --lib mysql::proxy::client_side && just lint`
 Expected: PASS, clean lint (no unused-import warning for the removed atomic import).
 
-- [ ] **Step 5: Confirm the integration KILL scenario is id-scheme-agnostic**
+- [x] **Step 5: Confirm the integration KILL scenario is id-scheme-agnostic**
 
 Run: `cargo test --test integration_mysql kill_translation -- --test-threads=1`
 Expected: both images green — `scenario_kill_translation` reads the real handshake id via `Conn::id()`, so random ids work unchanged.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mysql/proxy/client_side.rs
@@ -265,7 +265,7 @@ git commit -m "fix: randomize MySQL synthetic connection ids (cross-session KILL
 - Consumes: `dbshield::mysql::proxy::preflight::snapshot` (already public), the `check`-equivalent preflight the CLI calls.
 - Produces: test coverage; no product behavior change.
 
-- [ ] **Step 1: Write the `check` integration scenario**
+- [x] **Step 1: Write the `check` integration scenario**
 
 Add to `tests/integration_mysql.rs` (engine-parametrized, both images):
 
@@ -308,7 +308,7 @@ async fn mariadb_check_preflight_succeeds() {
 
 (If `env.db_port` or the `UpstreamConfig`/`SslMode` field names differ, match the file's existing `start_env`/`direct` helpers — the harness already constructs an `UpstreamConfig` there; reuse that shape.)
 
-- [ ] **Step 2: Add the MySQL example to the init template**
+- [x] **Step 2: Add the MySQL example to the init template**
 
 In `src/config.rs`, find `INIT_TEMPLATE` and add a commented MySQL example line beside the existing postgres `upstream = ` line, e.g.:
 
@@ -320,14 +320,14 @@ In `src/config.rs`, find `INIT_TEMPLATE` and add a commented MySQL example line 
 
 (Preserve whichever line is currently uncommented as the active default; only add the MySQL line as a comment. If `init_template_parses` asserts the template parses as valid TOML, adding comment lines keeps it valid — re-run it.)
 
-- [ ] **Step 3: Run**
+- [x] **Step 3: Run**
 
 Run: `cargo test --lib config && just lint`
 Expected: PASS (including `init_template_parses`), clean lint.
 Run: `cargo test --test integration_mysql check_preflight -- --test-threads=1`
 Expected: both images green.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add tests/integration_mysql.rs src/config.rs
@@ -345,11 +345,11 @@ Document the MySQL/MariaDB engine at parity with PostgreSQL and drop the "Postgr
 
 **Interfaces:** none — documentation.
 
-- [ ] **Step 1: Update the banner and intro**
+- [x] **Step 1: Update the banner and intro**
 
 In `README.md`, change the opening description (line ~3) from "A single-binary read-only PostgreSQL proxy" to note both engines, e.g. "A single-binary read-only **PostgreSQL and MySQL/MariaDB** proxy for AI coding agents." Update the ASCII data-flow diagram (line ~11) to mention the MySQL wire path alongside the postgres one, or add a second line for it.
 
-- [ ] **Step 2: Add a "MySQL / MariaDB" section**
+- [x] **Step 2: Add a "MySQL / MariaDB" section**
 
 Add a new `## MySQL / MariaDB` section (after the `## Supabase` section, before `## Development`) covering, in prose parity with the PG material already present:
 
@@ -399,11 +399,11 @@ plumbing as the PG engine (the stricter-than-libmysql hostname verification for
 guard verification, multiplexing-pooler probe) standalone.
 ```
 
-- [ ] **Step 3: Drop the "PostgreSQL only" limitation**
+- [x] **Step 3: Drop the "PostgreSQL only" limitation**
 
 In the `## Limitations (v1)` section, remove or rewrite the `- PostgreSQL only.` bullet (line ~209) — e.g. replace with a note that both engines are supported and any remaining engine-specific caveats (X Protocol / mysqlx out of scope, caching_sha2 full auth needs TLS, etc.).
 
-- [ ] **Step 4: Verify + commit**
+- [x] **Step 4: Verify + commit**
 
 Run: `just lint` (docs-only, but keep the habit; no code changed so tests are unaffected).
 Skim the rendered README for broken markdown.
@@ -424,7 +424,7 @@ Add a per-engine ARCHITECTURE section describing the MySQL stack, mirroring the 
 
 **Interfaces:** none — documentation.
 
-- [ ] **Step 1: Add the MySQL engine section**
+- [x] **Step 1: Add the MySQL engine section**
 
 Add a new top-level section (e.g. `## 13. MySQL / MariaDB engine`, after the existing threat-model section, or interleaved as a per-engine subsection under the module map — match the document's structure) covering:
 
@@ -470,7 +470,7 @@ Audit events use the shared JSONL schema plus an `engine` field
 identically.
 ```
 
-- [ ] **Step 2: Commit**
+- [x] **Step 2: Commit**
 
 ```bash
 git add ARCHITECTURE.md
@@ -490,13 +490,13 @@ Add a MySQL demo mirroring the PG demo, and extend CI to pull the MySQL/MariaDB 
 
 **Interfaces:** none — tooling/CI.
 
-- [ ] **Step 1: Create the MySQL demo script**
+- [x] **Step 1: Create the MySQL demo script**
 
 Create `scripts/demo-mysql.sh`, structurally mirroring `scripts/demo.sh` (read it first for the exact style/flow) but for MySQL: spin up `mysql:8.0`, seed a `users`/`payments` schema with sensitive data, start `dbshield` against `mysql://root:secret@127.0.0.1:<port>/app`, and drive a `mysql` CLI session showing a blocked write, a masked SELECT, a deny-listed table, and the audit tail. Use the same `set -euo pipefail`, `cleanup`/`trap`, and `DBSHIELD_BIN` conventions. Gate on `command -v mysql` (the MySQL CLI) instead of `psql`. Make it executable (`chmod +x`).
 
 The script's exact commands mirror `demo.sh`'s postgres flow; key differences: `docker run ... -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=app -p <port>:3306 mysql:8.0`, wait via `mysqladmin ping`, seed with `docker exec ... mysql -uroot -psecret app -e "..."`, and connect the demo client with `mysql -h 127.0.0.1 -P <proxy_port> -u agent app`.
 
-- [ ] **Step 2: Add the justfile recipe**
+- [x] **Step 2: Add the justfile recipe**
 
 In `justfile`, after the existing `demo` recipe, add:
 
@@ -506,7 +506,7 @@ demo-mysql:
     ./scripts/demo-mysql.sh
 ```
 
-- [ ] **Step 3: Extend CI for the three-database matrix**
+- [x] **Step 3: Extend CI for the three-database matrix**
 
 In `.github/workflows/ci.yml`, in the `test` job:
 - Add `docker pull mysql:8.0` and `docker pull mariadb:10.6` to the "Pre-pull test images" step.
@@ -529,14 +529,14 @@ In `.github/workflows/ci.yml`, in the `test` job:
           cargo test --test integration_mysql -- --test-threads=1
 ```
 
-- [ ] **Step 4: Verify the musl build still includes the MySQL engine**
+- [x] **Step 4: Verify the musl build still includes the MySQL engine**
 
 The `build-musl` job already builds the whole crate (MySQL included) and the `flate2`/`zlib-rs` pin exists precisely so `mysql_common` builds without a C toolchain. Confirm locally if the target is installed:
 
 Run: `just build-musl`
 Expected: a static binary at `target/x86_64-unknown-linux-musl/release/dbshield`. If the musl target/toolchain isn't available in this environment, note that in the report — CI's `build-musl` job covers it — and do not block on it.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/demo-mysql.sh justfile .github/workflows/ci.yml
@@ -555,7 +555,7 @@ Record the M6 decisions, flip the module doc + design-doc + plan to complete, an
 - Modify: `docs/superpowers/specs/2026-07-13-mysql-mariadb-support-design.md` (mark M6 milestone done, if it carries status markers)
 - Modify: `docs/superpowers/plans/2026-07-14-mysql-m6-polish.md` (check off tasks)
 
-- [ ] **Step 1: Add the DECISIONS.md section**
+- [x] **Step 1: Add the DECISIONS.md section**
 
 Insert after the existing "## MySQL engine (M5)" section (before "## Roadmap: next database targets"):
 
@@ -600,7 +600,7 @@ Insert after the existing "## MySQL engine (M5)" section (before "## Roadmap: ne
 **MySQL/MariaDB parity project complete (M1–M6).**
 ```
 
-- [ ] **Step 2: Update the module scope line**
+- [x] **Step 2: Update the module scope line**
 
 In `src/mysql/mod.rs`, update the scope doc line to reflect full parity, e.g.:
 
@@ -613,18 +613,18 @@ In `src/mysql/mod.rs`, update the scope doc line to reflect full parity, e.g.:
 
 (Read the current line first and match its surrounding sentence style.)
 
-- [ ] **Step 3: Mark the design doc + this plan complete**
+- [x] **Step 3: Mark the design doc + this plan complete**
 
 If the design doc's Milestones section carries status markers, mark M6 done. Flip all `- [ ]` to `- [x]` in this plan file (every step of every task was executed).
 
-- [ ] **Step 4: Final full gate**
+- [x] **Step 4: Final full gate**
 
 Run: `just lint && just test`
 Expected: unit + both classifier suites + all integration suites (PG + MySQL + MariaDB) + pooler + supabase green; only `supabase_live` ignored (needs a live URL). This is the M6 gate and the close-out of the parity project. If a container-readiness flake occurs, re-run the single flaking test in isolation, then re-run the full gate clean and report the clean run.
 
 Run (if the musl target is available locally): `just build-musl` — note in the report whether it ran or is CI-only.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add DECISIONS.md src/mysql/mod.rs docs/superpowers/specs/2026-07-13-mysql-mariadb-support-design.md docs/superpowers/plans/2026-07-14-mysql-m6-polish.md
