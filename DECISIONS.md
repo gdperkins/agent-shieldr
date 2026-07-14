@@ -324,6 +324,15 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   across MySQL/MariaDB versions: a wrong assumption in either direction
   could mis-qualify unqualified names for deny-table matching (fail-open).
   `COM_INIT_DB` is relayed and updates tracking only on server-confirmed OK.
+- **The MySQL preflight probe detects connection multiplexing** the way the
+  PG probe detects transaction pooling: apply the guards on the preflight
+  connection, then read `@@session` guard values and `CONNECTION_ID()` back
+  across N statements while a churn connection competes for backends. On a
+  pinned connection these are constant by definition → no false positives;
+  false negatives possible (idle pool), which is why the per-session guard
+  read-back stays. Churn-connection failure degrades the probe rather than
+  refusing (max_connections pressure is legitimate); probe-connection errors
+  fail closed.
 
 ## Dependencies
 

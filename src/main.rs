@@ -158,12 +158,14 @@ async fn check(args: CheckArgs) -> Result<()> {
             let info = dbshield::mysql::proxy::preflight::snapshot(
                 &cfg,
                 std::time::Duration::from_secs(15),
+                dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
             )
             .await
             .context("MySQL preflight failed")?;
             println!("✓ connected + authenticated");
             println!("✓ server {} ({})", info.version, info.flavor.as_str());
             println!("✓ session guards applied and verified (read-only + statement timeout)");
+            println!("✓ session persistence probe passed (no multiplexing pooler detected)");
             println!("all checks passed");
             Ok(())
         }

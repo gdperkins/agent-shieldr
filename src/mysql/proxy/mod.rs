@@ -86,9 +86,13 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn bind(settings: Settings, audit: AuditHandle) -> Result<Proxy> {
-        let server = preflight::snapshot(&settings.upstream, settings.timeout)
-            .await
-            .context("upstream preflight")?;
+        let server = preflight::snapshot(
+            &settings.upstream,
+            settings.timeout,
+            settings.probe_iterations,
+        )
+        .await
+        .context("upstream preflight")?;
         let listener = TcpListener::bind(settings.listen)
             .await
             .with_context(|| format!("binding {}", settings.listen))?;
