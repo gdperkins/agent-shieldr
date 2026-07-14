@@ -337,6 +337,40 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   refusing (max_connections pressure is legitimate); probe-connection errors
   fail closed.
 
+## Roadmap: next database targets (survey, 2026-07-14)
+
+Surveyed candidates for extending engine compatibility. Conclusions recorded
+here; no new engine work starts until the MySQL parity plan (currently at M2
+of M6) is complete.
+
+- **Tier 0 — wire-compatible services on existing engines (do anytime).**
+  Many hosted databases speak the PG or MySQL wire protocol verbatim; what
+  is missing is a test matrix and a documented compatibility list, not code.
+  PG wire: Supabase (design doc exists), Neon, RDS/Aurora Postgres, AlloyDB,
+  CockroachDB, YugabyteDB, TimescaleDB. MySQL wire: PlanetScale/Vitess, TiDB,
+  RDS/Aurora MySQL (the session-persistence preflight probe is load-bearing
+  here — these multiplex). Best compatibility-per-effort available.
+- **Tier 1 — MongoDB is the chosen third engine.** One engine also covers
+  Amazon DocumentDB, Cosmos DB (Mongo API), and FerretDB. Tractable because
+  there is no SQL: `OP_MSG` framing carries commands as structured BSON, so
+  classification is a command-name allowlist (`find`, `aggregate`, `count`,
+  `distinct`, `getMore`, `listCollections`, …) plus a deny-walk for
+  write-capable escape hatches (`$out`/`$merge` stages, `$where`,
+  `mapReduce`, `$function`/`$accumulator`) — unknown command names reject,
+  failing closed with no parser dependency. Masking is field-name based on
+  BSON reply documents (no catalog/OID layer); row caps translate to
+  `limit`/`batchSize` injection plus cursor accounting across `getMore`;
+  auth is SCRAM-SHA-256/SHA-1 (family already implemented for PG).
+  Deny-by-default leanings for the eventual design: refuse `OP_COMPRESSED`
+  and legacy opcodes; cursor/session tracking is the main design question.
+- **Tier 2 — SQL Server (TDS): real enterprise demand, deferred.** Largest
+  lift of the candidates (TDS framing, NTLM/Kerberos/Entra auth) and
+  sqlparser-rs T-SQL coverage is weaker than its MySQL dialect.
+- **Deprioritized:** Redis (native ACLs `+@read` already solve read-only;
+  proxy adds little beyond audit), SQLite/DuckDB (embedded, no wire
+  protocol — a network proxy is the wrong shape), Oracle (proprietary,
+  undocumented protocol).
+
 ## Dependencies
 
 No dependencies beyond the PRD list plus the utility crates it permits
