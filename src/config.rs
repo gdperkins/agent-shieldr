@@ -5,7 +5,7 @@
 //! live in the environment.
 
 use crate::errors::DbShieldError;
-use crate::pg::masking::MaskRule;
+use crate::masking::MaskRule;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
