@@ -5,5 +5,6 @@
 //! (M5) yet — those are refused or rejected, never silently skipped.
 
 pub mod classify;
+pub mod columns;
 pub mod packets;
 pub mod proxy;
