@@ -331,9 +331,14 @@ impl Visitor for StatementGuard<'_, '_> {
 /// name check, but table-valued functions have no `LAST_INSERT_ID`-style
 /// nuance to special-case.
 fn table_function_blocklist_violation(name: &ObjectName) -> Option<String> {
-    let parts = ident_parts(name)?;
-    let last = parts.last()?;
-    if function_blocked(last) {
+    // An unparseable/non-identifier name part (not reachable under MySqlDialect
+    // today — only some other dialects, e.g. Snowflake, generate non-Identifier
+    // ObjectNameParts) must fail closed, matching `function_violation`.
+    let last = match ident_parts(name).and_then(|parts| parts.last().cloned()) {
+        Some(last) => last,
+        None => return Some("function with an unsupported name form is not permitted".into()),
+    };
+    if function_blocked(&last) {
         return Some(format!("function {last:?} is not permitted"));
     }
     None
@@ -522,8 +527,7 @@ fn check_assignment(
         None => return reject("set", "unsupported SET variable form"),
     };
     // Normalize @@-prefixed system variables; user variables stay @-prefixed.
-    let name = if let Some(rest) = raw.strip_prefix("@@global.") {
-        let _ = rest;
+    let name = if raw.starts_with("@@global.") {
         return reject("set_global", "SET @@global is not permitted");
     } else if let Some(rest) = raw.strip_prefix("@@session.") {
         rest.to_string()
