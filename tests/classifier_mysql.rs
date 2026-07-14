@@ -393,6 +393,23 @@ fn session_state_assignment_rejected() {
 }
 
 #[test]
+fn kill_query_with_id_is_allowed_for_translation() {
+    let a = allowed("KILL QUERY 42");
+    assert_eq!(a.kind, "kill_query");
+    assert_eq!(a.kill_query, Some(42));
+    assert_eq!(a.forward_sql, None);
+}
+
+#[test]
+fn other_kill_forms_are_rejected() {
+    rejected("KILL 42");
+    rejected("KILL CONNECTION 42");
+    // Non-literal ids do not parse → rejected as parse errors (fail closed).
+    rejected("KILL QUERY (SELECT 1)");
+    rejected("KILL QUERY @id");
+}
+
+#[test]
 fn deny_tables_positions() {
     let deny = &["app.payments"];
     denied("SELECT * FROM payments", deny, "app");

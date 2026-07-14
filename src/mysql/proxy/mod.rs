@@ -54,6 +54,41 @@ pub struct Shared {
     /// client connection when masks are configured; refreshed per-session
     /// (once) when a resultset references a post-snapshot relation.
     pub catalog: MySqlCatalog,
+    /// Synthetic client connection id (HandshakeV10) → real upstream thread
+    /// id, for KILL QUERY translation. Registered per connection, removed on
+    /// disconnect (RAII).
+    pub cancel_map: std::sync::Mutex<std::collections::HashMap<u32, u32>>,
+}
+
+/// Removes a cancel-map entry when the connection ends, whatever the exit
+/// path (clean QUIT, teardown, guard failure after registration).
+pub(crate) struct CancelRegistration {
+    shared: Arc<Shared>,
+    client_id: u32,
+}
+
+impl CancelRegistration {
+    pub(crate) fn register(shared: &Arc<Shared>, client_id: u32, upstream_thread: u32) -> Self {
+        shared
+            .cancel_map
+            .lock()
+            .expect("cancel_map poisoned")
+            .insert(client_id, upstream_thread);
+        CancelRegistration {
+            shared: shared.clone(),
+            client_id,
+        }
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        self.shared
+            .cancel_map
+            .lock()
+            .expect("cancel_map poisoned")
+            .remove(&self.client_id);
+    }
 }
 
 /// Applies then read-back-verifies the layer-2 session guards, auditing
@@ -119,6 +154,7 @@ impl Proxy {
             audit,
             server,
             catalog: MySqlCatalog::default(),
+            cancel_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         Ok(Proxy { listener, shared })
     }
@@ -199,6 +235,7 @@ mod tests {
                 capabilities: CapabilityFlags::CLIENT_PROTOCOL_41,
             },
             catalog: crate::mysql::columns::MySqlCatalog::default(),
+            cancel_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 

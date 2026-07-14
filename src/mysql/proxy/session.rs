@@ -4,7 +4,7 @@
 //! Anything outside the M1 surface gets a synthetic ERR (or a teardown where
 //! answering would desync the client — see command table in the spec).
 
-use super::upstream::Upstream;
+use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::audit::MaskedColumn;
@@ -315,6 +315,7 @@ impl Session {
                 kind: "unclassified",
                 forward_sql: None,
                 use_db: None,
+                kill_query: None,
             })
         };
 
@@ -331,6 +332,9 @@ impl Session {
                 Ok(())
             }
             Verdict::Allow(allowed) => {
+                if let Some(client_id) = allowed.kill_query {
+                    return self.handle_kill_query(reply_seq, &sql, client_id).await;
+                }
                 let started = Instant::now();
                 match &allowed.forward_sql {
                     Some(fwd) => {
@@ -376,6 +380,69 @@ impl Session {
         }
     }
 
+    /// KILL QUERY <proxy-issued-id>: translate to the real upstream thread id
+    /// and execute on a fresh side connection. The client's statement text is
+    /// never forwarded. Unknown ids answer the authentic ER_NO_SUCH_THREAD.
+    /// A side-connection failure answers ERR but keeps the session — unlike
+    /// the row-cap kill, nothing dbshield owes an interruption to is running.
+    async fn handle_kill_query(&mut self, reply_seq: u8, sql: &str, client_id: u64) -> Result<()> {
+        let target = u32::try_from(client_id).ok().and_then(|id| {
+            self.shared
+                .cancel_map
+                .lock()
+                .expect("cancel_map poisoned")
+                .get(&id)
+                .copied()
+        });
+        let Some(thread) = target else {
+            let mut ev = self.event("rejected");
+            ev.sql = Some(sql.to_string());
+            ev.kind = Some("kill_query".into());
+            ev.reason = Some(format!("unknown connection id {client_id}"));
+            self.shared.audit.emit(ev);
+            let err = build_err(1094, "HY000", "dbshield: unknown connection id");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            return Ok(());
+        };
+
+        let started = Instant::now();
+        let response = async {
+            let mut side =
+                upstream::connect(&self.shared.settings.upstream, self.upstream.effective_caps)
+                    .await?;
+            let p = side.exec_ok(&format!("KILL QUERY {thread}")).await?;
+            side.quit().await;
+            anyhow::Ok(p)
+        }
+        .await;
+
+        match response {
+            Ok(p) => {
+                self.client_w.write_payload(reply_seq, &p.payload).await?;
+                let mut ev = self.event("statement");
+                ev.sql = Some(sql.to_string());
+                ev.kind = Some("kill_query".into());
+                ev.decision = Some("allow".into());
+                ev.reason = Some(format!(
+                    "translated client id {client_id} to upstream thread {thread}"
+                ));
+                ev.duration_ms = Some(started.elapsed().as_millis() as u64);
+                self.shared.audit.emit(ev);
+                Ok(())
+            }
+            Err(e) => {
+                let mut ev = self.event("rejected");
+                ev.sql = Some(sql.to_string());
+                ev.kind = Some("kill_query".into());
+                ev.reason = Some(format!("cancel side connection failed: {e:#}"));
+                self.shared.audit.emit(ev);
+                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                self.client_w.write_payload(reply_seq, &err).await?;
+                Ok(())
+            }
+        }
+    }
+
     /// COM_STMT_PREPARE: classified like COM_QUERY, with one extra fence —
     /// only verdicts that forward the client's bytes verbatim, OR a
     /// LIMIT-injected SELECT rewrite, are preparable. A non-select rewrite
@@ -416,6 +483,7 @@ impl Session {
                 kind: "unclassified",
                 forward_sql: None,
                 use_db: None,
+                kill_query: None,
             })
         };
 
@@ -849,6 +917,7 @@ impl Session {
             audit: crate::audit::AuditHandle::disabled(),
             server: self.shared.server.clone(),
             catalog: crate::mysql::columns::MySqlCatalog::default(),
+            cancel_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
     }
 }
@@ -963,6 +1032,7 @@ mod tests {
             audit,
             server: info(),
             catalog: crate::mysql::columns::MySqlCatalog::default(),
+            cancel_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let session = Session::new(
             PacketReader::new(cr),
@@ -1297,6 +1367,50 @@ mod tests {
         assert_eq!(ok[0], 0x00);
 
         client.write_all(&packet(0, b"\x01")).await.unwrap(); // COM_QUIT
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_query_unknown_id_gets_synthetic_err() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03KILL QUERY 424242"))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1094);
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "unknown-id KILL leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_connection_rejected() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03KILL CONNECTION 42"))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "rejected KILL leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
     }
 

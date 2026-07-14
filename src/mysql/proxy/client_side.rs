@@ -87,6 +87,8 @@ pub async fn serve_connection(
             bail!(e);
         }
     };
+    let _cancel_registration =
+        super::CancelRegistration::register(&shared, thread_id, up.thread_id);
     if let Err(e) =
         super::setup_guards(&mut up, &shared, &session_id, Some(&peer.to_string())).await
     {

@@ -3,7 +3,9 @@
 
 use crate::config::{SslMode, UpstreamConfig};
 use crate::errors::DbShieldError;
-use crate::mysql::packets::{format_err, is_eof, read_lenenc_int, PacketReader, PacketWriter};
+use crate::mysql::packets::{
+    format_err, is_eof, read_lenenc_int, Packet, PacketReader, PacketWriter,
+};
 use crate::net::BoxedStream;
 use anyhow::{bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -420,6 +422,25 @@ impl Upstream {
         self.query_rows(sql).await.map(|_| ())
     }
 
+    /// Sends one COM_QUERY that must answer with a bare OK or ERR (KILL
+    /// QUERY). Returns the response packet so the caller can relay the
+    /// authentic bytes; anything else is a protocol violation.
+    pub async fn exec_ok(&mut self, sql: &str) -> Result<Packet> {
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        self.writer.write_payload(0, &cmd).await?;
+        let p = self
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on exec_ok")?;
+        match p.payload.first() {
+            Some(0x00) | Some(0xFF) => Ok(p),
+            other => bail!("unexpected exec_ok response tag {other:?}"),
+        }
+    }
+
     pub async fn apply_guards(&mut self, timeout: Duration) -> Result<()> {
         self.query_drop(&guard_sql(self.info.flavor, timeout)).await
     }
@@ -453,6 +474,33 @@ mod tests {
     use super::*;
     use mysql_common::constants::CapabilityFlags;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    fn info() -> ServerInfo {
+        ServerInfo {
+            version: "8.0-test".into(),
+            flavor: Flavor::MySql,
+            capabilities: CapabilityFlags::CLIENT_PROTOCOL_41,
+        }
+    }
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+        v.push(seq);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// Reads one command off the scripted upstream side (header + payload).
+    async fn read_packet(s: &mut DuplexStream) -> Vec<u8> {
+        let mut header = [0u8; 4];
+        s.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await.unwrap();
+        payload
+    }
 
     #[test]
     fn flavor_detection() {
@@ -524,5 +572,29 @@ mod tests {
             32
         );
         assert!(auth_response("sha256_password", "pw", &nonce).is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_ok_relays_ok_and_rejects_resultsets() {
+        let (mine, mut theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(Box::new(mine) as BoxedStream);
+        let mut up = Upstream {
+            reader: PacketReader::new(r),
+            writer: PacketWriter::new(w),
+            info: info(),
+            thread_id: 9,
+            effective_caps: CapabilityFlags::CLIENT_PROTOCOL_41,
+        };
+        let task = tokio::spawn(async move {
+            let cmd = read_packet(&mut theirs).await;
+            assert_eq!(&cmd[..], b"\x03KILL QUERY 7");
+            theirs
+                .write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+                .await
+                .unwrap();
+        });
+        let p = up.exec_ok("KILL QUERY 7").await.unwrap();
+        assert_eq!(p.payload[0], 0x00);
+        task.await.unwrap();
     }
 }
