@@ -337,6 +337,38 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   refusing (max_connections pressure is legitimate); probe-connection errors
   fail closed.
 
+## MySQL engine (M3)
+
+- **Preparable surface = verbatim-forward verdicts only.** COM_STMT_PREPARE
+  runs the same classifier as COM_QUERY; verdicts that rewrite
+  (`BEGIN` → `START TRANSACTION READ ONLY`) or track state (`USE`) are
+  rejected at prepare — honoring them through PREPARE/EXECUTE would mean
+  forwarding bytes the policy did not approve. The server refuses to prepare
+  most of these anyway; we reject first (fail closed).
+- **Cursors are refused.** COM_STMT_EXECUTE requires cursor flags 0x00;
+  COM_STMT_FETCH stays rejected. Every EXECUTE response is therefore an
+  immediate OK/ERR/resultset, which the existing relay state machine handles
+  for binary rows unchanged (binary row packets always start 0x00, so
+  EOF/ERR detection and row counting stay sound). PARAMETER_COUNT_AVAILABLE
+  (0x08) never appears because CLIENT_QUERY_ATTRIBUTES is never negotiated.
+- **Unknown stmt ids**: no-response commands (COM_STMT_CLOSE,
+  COM_STMT_SEND_LONG_DATA) tear the session down — a synthetic ERR would
+  desync the client; response-expecting commands (COM_STMT_EXECUTE,
+  COM_STMT_RESET) get the authentic ER_UNKNOWN_STMT_HANDLER (1243). Entries
+  exist only for statements the classifier allowed AND the server confirmed,
+  so the table is bounded by the server's max_prepared_stmt_count.
+- **COM_RESET_CONNECTION clears the stmt-id table** (the server deallocates
+  all prepared statements on reset; a stale entry could collide with a
+  reused server id for a statement we never classified — fail-open).
+- **COM_STMT_SEND_LONG_DATA relays for known ids**: it carries parameter
+  data, which cannot alter the prepared SQL. Assembled client payloads stay
+  capped at MAX_COMMAND_LEN (16 MiB) — larger blob chunks are refused, an
+  acceptable false-restriction for read-path parameters.
+- **Audit**: each allowed prepare emits a `prepare` event (sql, kind); each
+  execute emits the same `statement` event as the text path (sql from the
+  stmt table, kind, rows, duration_ms), so `dbshield log` shows one line per
+  execution on either protocol.
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

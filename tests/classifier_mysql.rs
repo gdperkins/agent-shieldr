@@ -57,6 +57,19 @@ fn plain_selects_allowed() {
 }
 
 #[test]
+fn select_with_placeholders_is_allowed() {
+    // Prepared-statement texts arrive with `?` placeholders; sqlparser
+    // parses them as Value::Placeholder in any expression position.
+    for sql in [
+        "SELECT id FROM users WHERE id > ?",
+        "SELECT id FROM users WHERE id > ? ORDER BY id LIMIT ?",
+        "SELECT * FROM a JOIN b ON a.id = b.id WHERE b.x IN (?, ?, ?)",
+    ] {
+        assert_eq!(allowed(sql).kind, "select", "{sql}");
+    }
+}
+
+#[test]
 fn dml_and_ddl_rejected() {
     rejected("INSERT INTO t VALUES (1)");
     rejected("UPDATE t SET a = 1");

@@ -176,6 +176,28 @@ pub fn build_handshake_ok() -> Bytes {
     Bytes::from_static(&[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
 }
 
+/// COM_STMT_PREPARE OK-head payload:
+/// `[0x00][stmt_id: u32 LE][num_columns: u16 LE][num_params: u16 LE]
+///  [filler: u8][warning_count: u16 LE]` — 12 bytes minimum. Anything else
+/// (ERR, truncated, wrong tag) is `None`; the caller fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StmtPrepareOk {
+    pub stmt_id: u32,
+    pub num_columns: u16,
+    pub num_params: u16,
+}
+
+pub fn parse_stmt_prepare_ok(payload: &[u8]) -> Option<StmtPrepareOk> {
+    if payload.len() < 12 || payload[0] != 0x00 {
+        return None;
+    }
+    Some(StmtPrepareOk {
+        stmt_id: u32::from_le_bytes(payload[1..5].try_into().unwrap()),
+        num_columns: u16::from_le_bytes([payload[5], payload[6]]),
+        num_params: u16::from_le_bytes([payload[7], payload[8]]),
+    })
+}
+
 /// EOF packet: tag 0xFE with a payload shorter than 9 bytes (a row whose
 /// first cell starts with a lenenc 0xFE would be at least 9 bytes long).
 pub fn is_eof(payload: &[u8]) -> bool {
@@ -339,5 +361,25 @@ mod tests {
         let ok = [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
         assert_eq!(ok_status(&ok), Some(0x0002));
         assert!(ok_status(&[0xFF, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn stmt_prepare_ok_head_parse() {
+        // [00][stmt_id=7][num_columns=2][num_params=1][filler][warnings=0]
+        let head = [0x00u8, 7, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0];
+        let ok = parse_stmt_prepare_ok(&head).unwrap();
+        assert_eq!(ok.stmt_id, 7);
+        assert_eq!(ok.num_columns, 2);
+        assert_eq!(ok.num_params, 1);
+
+        // Trailing bytes beyond the 12-byte head are tolerated (ignored).
+        let mut longer = head.to_vec();
+        longer.push(0xAB);
+        assert_eq!(parse_stmt_prepare_ok(&longer), Some(ok));
+
+        // Truncated head, ERR packet, empty payload: all None (fail closed).
+        assert!(parse_stmt_prepare_ok(&head[..11]).is_none());
+        assert!(parse_stmt_prepare_ok(&[0xFF, 0x51, 0x04]).is_none());
+        assert!(parse_stmt_prepare_ok(&[]).is_none());
     }
 }

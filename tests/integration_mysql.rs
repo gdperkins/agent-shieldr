@@ -396,6 +396,72 @@ async fn scenario_reset_connection_guard_durability(server: Server) {
     );
 }
 
+async fn scenario_prepared_statement_read_path(server: Server) {
+    let env = start_env(server, |_| {}).await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE users (id INT, email TEXT)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO users VALUES (1, 'a@x.io'), (2, 'b@x.io')")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+
+    // .exec() drives COM_STMT_PREPARE / COM_STMT_EXECUTE — the binary
+    // protocol, M3's surface.
+    let rows: Vec<(i64, String)> = agent
+        .exec("SELECT id, email FROM users WHERE id > ? ORDER BY id", (0,))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(1, "a@x.io".to_string()), (2, "b@x.io".to_string())]
+    );
+
+    // Re-execute through mysql_async's statement cache with new params.
+    let rows: Vec<(i64, String)> = agent
+        .exec("SELECT id, email FROM users WHERE id > ? ORDER BY id", (1,))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, "b@x.io".to_string())]);
+
+    // A prepared write dies at COM_STMT_PREPARE with a dbshield error.
+    let err = agent
+        .exec_drop("INSERT INTO users VALUES (?, ?)", (3, "evil@x.io"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dbshield"), "got: {err}");
+
+    // …and provably never executed.
+    let n: Vec<i64> = admin.query("SELECT COUNT(*) FROM users").await.unwrap();
+    assert_eq!(n, vec![2]);
+
+    let events = read_audit(&env).await;
+    assert!(
+        events.iter().any(|e| e.event == "prepare"
+            && e.kind.as_deref() == Some("select")
+            && e.engine.is_some()),
+        "prepare event missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.kind.as_deref() == Some("select")
+            && e.rows == Some(2)),
+        "execute statement event with rows=2 missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.event == "rejected"
+            && e.sql
+                .as_deref()
+                .map(|s| s.starts_with("INSERT"))
+                .unwrap_or(false)),
+        "rejected prepare event missing: {events:?}"
+    );
+}
+
 // --- entry points ------------------------------------------------------------
 
 #[tokio::test]
@@ -461,6 +527,14 @@ async fn mysql_reset_connection_guard_durability() {
 #[tokio::test]
 async fn mariadb_reset_connection_guard_durability() {
     scenario_reset_connection_guard_durability(Server::MariaDb).await;
+}
+#[tokio::test]
+async fn mysql_prepared_statement_read_path() {
+    scenario_prepared_statement_read_path(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_prepared_statement_read_path() {
+    scenario_prepared_statement_read_path(Server::MariaDb).await
 }
 
 /// Cold-cache caching_sha2 over plaintext must fail closed, actionably.
