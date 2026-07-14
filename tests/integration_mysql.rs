@@ -247,6 +247,155 @@ async fn scenario_multi_statement_rejected(server: Server) {
     assert_eq!(one, vec![1]);
 }
 
+async fn scenario_metadata_and_set_flow(server: Server) {
+    let env = start_env(server, |_| {}).await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE users (id INT, email TEXT)")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    // Metadata reads work through the proxy.
+    let tables: Vec<String> = agent.query("SHOW TABLES").await.unwrap();
+    assert!(tables.iter().any(|t| t == "users"), "{tables:?}");
+    agent.query_drop("USE app").await.unwrap();
+    // The driver-critical SETs pass…
+    agent.query_drop("SET NAMES utf8mb4").await.unwrap();
+    agent.query_drop("SET autocommit = 1").await.unwrap();
+    agent.query_drop("SET time_zone = '+00:00'").await.unwrap();
+    // …and the smuggling vectors are refused with a dbshield ERR.
+    for sql in [
+        "SET sql_mode = 'ANSI_QUOTES'",
+        "SET GLOBAL max_connections = 100",
+        "SET NAMES gbk",
+        "SET SESSION transaction_read_only = OFF",
+    ] {
+        let err = agent.query_drop(sql).await.unwrap_err();
+        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+    }
+    agent.disconnect().await.unwrap();
+}
+
+async fn scenario_deny_tables_follow_use(server: Server) {
+    let env = start_env(server, |s| s.deny_tables = vec!["app.payments".into()]).await;
+    let mut admin = direct(&env).await;
+    admin
+        .query_drop("CREATE TABLE payments (id INT, amount INT)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO payments VALUES (1, 100)")
+        .await
+        .unwrap();
+    admin.query_drop("CREATE DATABASE app2").await.unwrap();
+    admin
+        .query_drop("CREATE TABLE app2.payments (id INT)")
+        .await
+        .unwrap();
+    admin
+        .query_drop("INSERT INTO app2.payments VALUES (7)")
+        .await
+        .unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    // In app (the connect database), payments is denied — every position.
+    for sql in [
+        "SELECT * FROM payments",
+        "SELECT * FROM app.payments",
+        "SELECT p.amount FROM payments p",
+        "SELECT * FROM (SELECT * FROM payments) d",
+        "WITH p AS (SELECT * FROM payments) SELECT * FROM p",
+        "DESCRIBE payments",
+        "SHOW CREATE TABLE payments",
+        "EXPLAIN SELECT * FROM payments",
+    ] {
+        let err = agent.query_drop(sql).await.unwrap_err();
+        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+    }
+    // Switch database: the same unqualified name now refers to app2.payments,
+    // which no rule covers.
+    agent.query_drop("USE app2").await.unwrap();
+    let rows: Vec<i64> = agent.query("SELECT id FROM payments").await.unwrap();
+    assert_eq!(rows, vec![7]);
+    // The qualified denied table stays denied from anywhere.
+    let err = agent
+        .query_drop("SELECT * FROM app.payments")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dbshield"));
+    agent.disconnect().await.unwrap();
+}
+
+async fn scenario_begin_rewritten_read_only(server: Server) {
+    let env = start_env(server, |_| {}).await;
+    let mut admin = direct(&env).await;
+    admin.query_drop("CREATE TABLE t (id INT)").await.unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    agent.query_drop("BEGIN").await.unwrap();
+    let _: Vec<i64> = agent.query("SELECT id FROM t").await.unwrap();
+    agent.query_drop("COMMIT").await.unwrap();
+    agent.disconnect().await.unwrap();
+
+    // The rewrite is layer-1 machinery: prove via the audit trail that what
+    // reached upstream was the forced read-only form.
+    let events = read_audit(&env).await;
+    let begin = events
+        .iter()
+        .find(|e| e.kind.as_deref() == Some("begin"))
+        .expect("a begin audit event");
+    assert_eq!(
+        begin.sql_forwarded.as_deref(),
+        Some("START TRANSACTION READ ONLY")
+    );
+}
+
+async fn scenario_reset_connection_guard_durability(server: Server) {
+    // Layer 1 off: only the session guard stands between an INSERT and the
+    // database — exactly the layer COM_RESET_CONNECTION wipes.
+    let env = start_env(server, |s| s.layer1_enforce = false).await;
+    let mut admin = direct(&env).await;
+    admin.query_drop("CREATE TABLE t (id INT)").await.unwrap();
+
+    let mut agent = through_proxy(&env).await;
+    let before = agent
+        .query_drop("INSERT INTO t VALUES (1)")
+        .await
+        .unwrap_err();
+    assert!(
+        before.to_string().to_lowercase().contains("read"),
+        "layer 2 must block before reset: {before}"
+    );
+
+    agent
+        .reset()
+        .await
+        .expect("COM_RESET_CONNECTION through the proxy");
+
+    // Guards were re-applied before the reset OK: still read-only.
+    let after = agent
+        .query_drop("INSERT INTO t VALUES (2)")
+        .await
+        .unwrap_err();
+    assert!(
+        after.to_string().to_lowercase().contains("read"),
+        "layer 2 must survive reset: {after}"
+    );
+    // And the session still serves reads.
+    let rows: Vec<i64> = agent.query("SELECT id FROM t").await.unwrap();
+    assert!(rows.is_empty());
+    agent.disconnect().await.unwrap();
+
+    let events = read_audit(&env).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind.as_deref() == Some("reset_connection")),
+        "reset must be audited"
+    );
+}
+
 // --- entry points ------------------------------------------------------------
 
 #[tokio::test]
@@ -280,6 +429,38 @@ async fn mysql_multi_statement_rejected() {
 #[tokio::test]
 async fn mariadb_multi_statement_rejected() {
     scenario_multi_statement_rejected(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_metadata_and_set_flow() {
+    scenario_metadata_and_set_flow(Server::MySql).await;
+}
+#[tokio::test]
+async fn mariadb_metadata_and_set_flow() {
+    scenario_metadata_and_set_flow(Server::MariaDb).await;
+}
+#[tokio::test]
+async fn mysql_deny_tables_follow_use() {
+    scenario_deny_tables_follow_use(Server::MySql).await;
+}
+#[tokio::test]
+async fn mariadb_deny_tables_follow_use() {
+    scenario_deny_tables_follow_use(Server::MariaDb).await;
+}
+#[tokio::test]
+async fn mysql_begin_rewritten_read_only() {
+    scenario_begin_rewritten_read_only(Server::MySql).await;
+}
+#[tokio::test]
+async fn mariadb_begin_rewritten_read_only() {
+    scenario_begin_rewritten_read_only(Server::MariaDb).await;
+}
+#[tokio::test]
+async fn mysql_reset_connection_guard_durability() {
+    scenario_reset_connection_guard_durability(Server::MySql).await;
+}
+#[tokio::test]
+async fn mariadb_reset_connection_guard_durability() {
+    scenario_reset_connection_guard_durability(Server::MariaDb).await;
 }
 
 /// Cold-cache caching_sha2 over plaintext must fail closed, actionably.
