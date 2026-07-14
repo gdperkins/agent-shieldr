@@ -177,15 +177,18 @@ async fn scenario_select_passthrough(server: Server) {
         Server::MySql => "mysql",
         Server::MariaDb => "mariadb",
     };
+    // No LIMIT in the client's SQL → LIMIT-injected → "rewritten" (same
+    // vocabulary the PG engine uses for the identical situation: an
+    // unbounded SELECT is a rewrite, not a plain allow).
     let matched = events.iter().find(|e| {
-        e.event == "statement" && e.decision.as_deref() == Some("allow") && e.rows == Some(2)
+        e.event == "statement" && e.decision.as_deref() == Some("rewritten") && e.rows == Some(2)
     });
     let matched = matched
-        .unwrap_or_else(|| panic!("expected an allowed 2-row statement event, got {events:?}"));
+        .unwrap_or_else(|| panic!("expected a rewritten 2-row statement event, got {events:?}"));
     assert_eq!(
         matched.engine.as_deref(),
         Some(expected_engine),
-        "allowed statement event must carry the engine field, got {matched:?}"
+        "rewritten statement event must carry the engine field, got {matched:?}"
     );
 }
 

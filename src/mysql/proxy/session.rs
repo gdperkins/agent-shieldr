@@ -230,6 +230,7 @@ impl Session {
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 COM_INIT_DB".into());
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             return Ok(());
         };
@@ -249,7 +250,7 @@ impl Session {
         let mut ev = self.event("statement");
         ev.kind = Some("init_db".into());
         ev.sql = Some(format!("USE {db}"));
-        ev.decision = Some("allow".into());
+        ev.decision = Some("allowed".into());
         self.shared.audit.emit(ev);
         Ok(())
     }
@@ -284,7 +285,7 @@ impl Session {
         self.client_w.forward(&p).await?;
         let mut ev = self.event("statement");
         ev.kind = Some("reset_connection".into());
-        ev.decision = Some("allow".into());
+        ev.decision = Some("allowed".into());
         self.shared.audit.emit(ev);
         Ok(())
     }
@@ -293,6 +294,7 @@ impl Session {
         let name = command_name(op);
         let mut ev = self.event("rejected_command");
         ev.reason = Some(format!("command {name} is not permitted"));
+        ev.decision = Some("rejected".into());
         self.shared.audit.emit(ev);
         let err = build_err(
             1235,
@@ -313,6 +315,7 @@ impl Session {
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 query bytes".into());
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             return Ok(());
         };
@@ -342,7 +345,7 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.kind = Some(kind);
                 ev.reason = Some(reason.clone());
-                ev.decision = Some("reject".into());
+                ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
                 let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
@@ -376,7 +379,11 @@ impl Session {
                         ev.sql = Some(sql);
                         ev.sql_forwarded = allowed.forward_sql.clone();
                         ev.kind = Some(allowed.kind.into());
-                        ev.decision = Some("allow".into());
+                        ev.decision = Some(if allowed.forward_sql.is_some() {
+                            "rewritten".into()
+                        } else {
+                            "allowed".into()
+                        });
                         ev.rows = Some(relayed.rows);
                         if relayed.capped {
                             ev.reason = Some("row cap exceeded; upstream canceled".into());
@@ -419,6 +426,7 @@ impl Session {
             ev.sql = Some(sql.to_string());
             ev.kind = Some("kill_query".into());
             ev.reason = Some(format!("unknown connection id {client_id}"));
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             let err = build_err(1094, "HY000", "dbshield: unknown connection id");
             self.client_w.write_payload(reply_seq, &err).await?;
@@ -442,7 +450,7 @@ impl Session {
                 let mut ev = self.event("statement");
                 ev.sql = Some(sql.to_string());
                 ev.kind = Some("kill_query".into());
-                ev.decision = Some("allow".into());
+                ev.decision = Some("allowed".into());
                 ev.reason = Some(format!(
                     "translated client id {client_id} to upstream thread {thread}"
                 ));
@@ -455,6 +463,7 @@ impl Session {
                 ev.sql = Some(sql.to_string());
                 ev.kind = Some("kill_query".into());
                 ev.reason = Some(format!("cancel side connection failed: {e:#}"));
+                ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
                 let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
@@ -474,6 +483,7 @@ impl Session {
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 prepare bytes".into());
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             return Ok(());
         };
@@ -520,7 +530,7 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.kind = Some(kind);
                 ev.reason = Some(reason.clone());
-                ev.decision = Some("reject".into());
+                ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
                 let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
@@ -557,7 +567,11 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.sql_forwarded = allowed.forward_sql.clone();
                 ev.kind = Some(allowed.kind.into());
-                ev.decision = Some("allow".into());
+                ev.decision = Some(if allowed.forward_sql.is_some() {
+                    "rewritten".into()
+                } else {
+                    "allowed".into()
+                });
                 self.shared.audit.emit(ev);
                 Ok(())
             }
@@ -566,7 +580,11 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.sql_forwarded = allowed.forward_sql.clone();
                 ev.kind = Some(allowed.kind.into());
-                ev.decision = Some("allow".into());
+                ev.decision = Some(if allowed.forward_sql.is_some() {
+                    "rewritten".into()
+                } else {
+                    "allowed".into()
+                });
                 ev.reason = Some(server_err);
                 self.shared.audit.emit(ev);
                 Ok(())
@@ -655,6 +673,7 @@ impl Session {
             let mut ev = self.event("rejected");
             ev.kind = Some("stmt_execute".into());
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
             self.client_w.write_payload(reply_seq, &err).await?;
@@ -666,6 +685,7 @@ impl Session {
             ev.sql = Some(sql);
             ev.kind = Some("stmt_execute".into());
             ev.reason = Some(format!("cursor flags {flags:#04x} are not permitted"));
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             let err = build_err(1235, "42000", "dbshield: cursors are not permitted");
             self.client_w.write_payload(reply_seq, &err).await?;
@@ -680,7 +700,7 @@ impl Session {
                 let mut ev = self.event("statement");
                 ev.sql = Some(sql);
                 ev.kind = Some(kind.into());
-                ev.decision = Some("allow".into());
+                ev.decision = Some("allowed".into());
                 ev.rows = Some(relayed.rows);
                 if relayed.capped {
                     ev.reason = Some("row cap exceeded; upstream canceled".into());
@@ -745,6 +765,7 @@ impl Session {
             let mut ev = self.event("rejected");
             ev.kind = Some("stmt_reset".into());
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
+            ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
             let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
             self.client_w.write_payload(reply_seq, &err).await?;
@@ -1076,7 +1097,7 @@ fn masked_columns(set: &MySqlMaskSet, rows: u64) -> Vec<MaskedColumn> {
                 strategy.push_str(" (masked_by_name)");
             }
             if s.degraded_to_null {
-                strategy.push_str(" (degraded_to_null: non-text binary column)");
+                strategy.push_str(" (degraded_to_null: non-string column)");
             }
             MaskedColumn {
                 column: s.column.clone(),
@@ -1343,6 +1364,60 @@ mod tests {
             .find(|e| e.event == "statement")
             .expect("a statement audit event was recorded");
         assert_eq!(stmt.rows, Some(2));
+    }
+
+    #[tokio::test]
+    async fn statement_decisions_use_shared_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) = harness_with_audit(audit.clone());
+        let handle = tokio::spawn(session.run());
+
+        // An unbounded SELECT is LIMIT-injected → forward_sql set → "rewritten".
+        client
+            .write_all(&packet(0, b"\x03SELECT id FROM t"))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x03SELECT id FROM t LIMIT 1000");
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // A rejected write → "rejected".
+        client
+            .write_all(&packet(0, b"\x03INSERT INTO t VALUES (1)"))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<AuditEvent> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let stmt = events
+            .iter()
+            .find(|e| e.event == "statement" && e.sql.as_deref() == Some("SELECT id FROM t"))
+            .expect("statement event");
+        assert_eq!(stmt.decision.as_deref(), Some("rewritten"));
+        let rej = events
+            .iter()
+            .find(|e| {
+                e.event == "rejected"
+                    && e.sql
+                        .as_deref()
+                        .map(|s| s.starts_with("INSERT"))
+                        .unwrap_or(false)
+            })
+            .expect("rejected event");
+        assert_eq!(rej.decision.as_deref(), Some("rejected"));
     }
 
     #[tokio::test]
