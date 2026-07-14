@@ -84,9 +84,11 @@ impl Session {
                 bail!("empty command packet");
             };
             match op {
-                0x01 => return Ok(()),                             // COM_QUIT
-                0x0E => self.relay_ping(&cmd).await?,              // COM_PING
-                0x03 => self.handle_query(reply_seq, &cmd).await?, // COM_QUERY
+                0x01 => return Ok(()),                               // COM_QUIT
+                0x0E => self.relay_ping(&cmd).await?,                // COM_PING
+                0x03 => self.handle_query(reply_seq, &cmd).await?,   // COM_QUERY
+                0x02 => self.handle_init_db(reply_seq, &cmd).await?, // COM_INIT_DB
+                0x1F => self.handle_reset_connection(&cmd).await?,   // COM_RESET_CONNECTION
                 // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
                 // response; answering would desync the client. Tear down.
                 0x18 | 0x19 => {
@@ -111,6 +113,69 @@ impl Session {
             .await?
             .context("upstream closed on ping")?;
         self.client_w.forward(&p).await
+    }
+
+    /// COM_INIT_DB: relay, and follow the session's database on success —
+    /// the tracked database qualifies unqualified names for deny-tables.
+    async fn handle_init_db(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
+        let Ok(db) = std::str::from_utf8(&cmd[1..]) else {
+            let err = build_err(1064, "42000", "dbshield: database name must be valid UTF-8");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            let mut ev = self.event("rejected");
+            ev.reason = Some("non-UTF-8 COM_INIT_DB".into());
+            self.shared.audit.emit(ev);
+            return Ok(());
+        };
+        let db = db.trim().to_string();
+        self.upstream.writer.write_payload(0, cmd).await?;
+        let p = self
+            .upstream
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on COM_INIT_DB")?;
+        let ok = p.payload.first() == Some(&0x00);
+        self.client_w.forward(&p).await?;
+        if ok {
+            self.current_db = db.clone();
+        }
+        let mut ev = self.event("statement");
+        ev.kind = Some("init_db".into());
+        ev.sql = Some(format!("USE {db}"));
+        ev.decision = Some("allow".into());
+        self.shared.audit.emit(ev);
+        Ok(())
+    }
+
+    /// COM_RESET_CONNECTION wipes upstream session variables — including
+    /// layer 2. Restore and re-verify the guards BEFORE answering the client
+    /// (so no command can race into an unguarded window), and re-sync the
+    /// tracked database from the server instead of assuming reset semantics.
+    async fn handle_reset_connection(&mut self, cmd: &[u8]) -> Result<()> {
+        self.upstream.writer.write_payload(0, cmd).await?;
+        let p = self
+            .upstream
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on COM_RESET_CONNECTION")?;
+        let ok = p.payload.first() == Some(&0x00);
+        if ok {
+            super::setup_guards(&mut self.upstream, &self.shared, &self.session_id, None).await?;
+            let rows = self.upstream.query_rows("SELECT DATABASE()").await?;
+            self.current_db = rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .flatten()
+                .unwrap_or_default();
+        }
+        self.client_w.forward(&p).await?;
+        let mut ev = self.event("statement");
+        ev.kind = Some("reset_connection".into());
+        ev.decision = Some("allow".into());
+        self.shared.audit.emit(ev);
+        Ok(())
     }
 
     async fn reject_command(&mut self, reply_seq: u8, op: u8) -> Result<()> {
@@ -805,5 +870,119 @@ mod tests {
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
+    }
+
+    /// Scripted OK packet (seq 1) from the upstream side.
+    async fn upstream_ok(up: &mut DuplexStream) {
+        up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
+            .await
+            .unwrap();
+    }
+
+    /// Scripted single-row text resultset from the upstream side.
+    async fn upstream_resultset(up: &mut DuplexStream, row: &[&str]) {
+        let mut seq = 1u8;
+        up.write_all(&packet(seq, &[row.len() as u8]))
+            .await
+            .unwrap();
+        seq += 1;
+        for _ in row {
+            up.write_all(&packet(seq, &[0x03, b'd', b'e', b'f']))
+                .await
+                .unwrap();
+            seq += 1;
+        }
+        up.write_all(&packet(seq, &[0xFE, 0, 0, 0x02, 0]))
+            .await
+            .unwrap();
+        seq += 1;
+        let mut r = Vec::new();
+        for cell in row {
+            r.push(cell.len() as u8);
+            r.extend_from_slice(cell.as_bytes());
+        }
+        up.write_all(&packet(seq, &r)).await.unwrap();
+        seq += 1;
+        up.write_all(&packet(seq, &[0xFE, 0, 0, 0x02, 0]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn init_db_relays_and_switches_deny_qualification() {
+        let (session, mut client, mut up) = harness_with_deny(&["app2.secret"]);
+        let handle = tokio::spawn(session.run());
+
+        // COM_INIT_DB app2 → relayed verbatim, OK → tracking updated.
+        client.write_all(&packet(0, b"\x02app2")).await.unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x02app2");
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // Unqualified `secret` is now app2.secret → denied at layer 1.
+        client
+            .write_all(&packet(0, b"\x03SELECT * FROM secret"))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_connection_reapplies_guards_and_resyncs_db() {
+        let (session, mut client, mut up) = harness_with_deny(&["app2.secret"]);
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x1F")).await.unwrap();
+
+        // Upstream: OK to the reset itself…
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(fwd, vec![0x1Fu8]);
+        upstream_ok(&mut up).await;
+        // …then the session re-applies layer 2: guard SET → OK…
+        let guard = read_packet(&mut up).await;
+        assert_eq!(guard[0], 0x03);
+        assert!(String::from_utf8_lossy(&guard[1..]).contains("transaction_read_only"));
+        upstream_ok(&mut up).await;
+        // …read-back → resultset proving the guards stuck…
+        let readback = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&readback[1..]).contains("@@session"));
+        upstream_resultset(&mut up, &["1", "15000"]).await;
+        // …and re-syncs the tracked database from the server.
+        let dbq = read_packet(&mut up).await;
+        assert!(String::from_utf8_lossy(&dbq[1..]).contains("DATABASE()"));
+        upstream_resultset(&mut up, &["app2"]).await;
+
+        // Only now does the client get its OK.
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // The re-synced db drives deny-tables: `secret` = app2.secret → denied.
+        client
+            .write_all(&packet(0, b"\x03SELECT * FROM secret"))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut client).await[0], 0xFF);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_connection_guard_failure_tears_down() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x1F")).await.unwrap();
+        let _ = read_packet(&mut up).await; // relayed reset
+        upstream_ok(&mut up).await;
+        let _ = read_packet(&mut up).await; // guard SET arrives…
+                                            // …but fails: session must tear down, not serve unguarded.
+        let err = crate::mysql::packets::build_err(1105, "HY000", "nope");
+        up.write_all(&packet(1, &err)).await.unwrap();
+
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
     }
 }

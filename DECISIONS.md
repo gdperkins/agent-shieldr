@@ -317,6 +317,13 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   false-positives (rejected) — false-restrictive, same as the PG engine's
   RangeVar behavior. `SHOW CREATE TABLE`'s object name is deny-checked
   explicitly (sqlparser does not visit it as a relation — verified).
+- **COM_RESET_CONNECTION answers the client only after layer 2 is restored
+  and read-back-verified** (a guard failure tears the session down — the
+  `DISCARD ALL` posture ported). The tracked current database is re-synced
+  from the server (`SELECT DATABASE()`) instead of trusting reset semantics
+  across MySQL/MariaDB versions: a wrong assumption in either direction
+  could mis-qualify unqualified names for deny-table matching (fail-open).
+  `COM_INIT_DB` is relayed and updates tracking only on server-confirmed OK.
 
 ## Dependencies
 
