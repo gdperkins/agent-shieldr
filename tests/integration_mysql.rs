@@ -630,6 +630,230 @@ async fn scenario_masking_wildcard_rule(server: Server) {
     assert_eq!(b, vec!["*****7777".to_string()]);
 }
 
+async fn seed_big_table(admin: &mut mysql_async::Conn, rows: usize) {
+    admin
+        .query_drop("CREATE TABLE big (id INT PRIMARY KEY, email TEXT)")
+        .await
+        .unwrap();
+    // Batched inserts keep container round-trips low.
+    for chunk in (0..rows).collect::<Vec<_>>().chunks(100) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| format!("({i}, 'u{i}@x.io')"))
+            .collect();
+        admin
+            .query_drop(format!("INSERT INTO big VALUES {}", values.join(",")))
+            .await
+            .unwrap();
+    }
+}
+
+async fn scenario_row_cap(server: Server) {
+    let env = start_env(server, |s| s.max_rows = 50).await;
+    let mut admin = direct(&env).await;
+    seed_big_table(&mut admin, 300).await;
+
+    let mut agent = through_proxy(&env).await;
+
+    // Unbounded SELECT: layer A injects LIMIT 50 → exactly 50 rows, no error.
+    let rows: Vec<i64> = agent.query("SELECT id FROM big ORDER BY id").await.unwrap();
+    assert_eq!(rows.len(), 50);
+
+    // Bounded under the cap: untouched.
+    let rows: Vec<i64> = agent
+        .query("SELECT id FROM big ORDER BY id LIMIT 10")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 10);
+
+    // Bounded ABOVE the cap: layer B fires — the query errors with the cap
+    // message and the session survives.
+    let err = agent
+        .query_drop("SELECT id FROM big ORDER BY id LIMIT 200")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("row cap"), "got: {err}");
+    let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
+    assert_eq!(one, vec![1]);
+
+    let events = read_audit(&env).await;
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.sql_forwarded
+                .as_deref()
+                .map(|s| s.ends_with("LIMIT 50"))
+                .unwrap_or(false)),
+        "layer-A injected LIMIT missing from audit: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.reason.as_deref() == Some("row cap exceeded; upstream canceled")
+            && e.rows == Some(50)),
+        "capped statement audit missing: {events:?}"
+    );
+}
+
+async fn scenario_prepared_row_cap(server: Server) {
+    let env = start_env(server, |s| s.max_rows = 50).await;
+    let mut admin = direct(&env).await;
+    seed_big_table(&mut admin, 300).await;
+
+    let mut agent = through_proxy(&env).await;
+
+    // Prepared unbounded SELECT: rewritten at COM_STMT_PREPARE → 50 rows.
+    let rows: Vec<i64> = agent
+        .exec("SELECT id FROM big WHERE id >= ? ORDER BY id", (0,))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 50);
+
+    // Prepared bounded-above-cap: the runtime cap fires on the binary path.
+    let err = agent
+        .exec_drop(
+            "SELECT id FROM big WHERE id >= ? ORDER BY id LIMIT 200",
+            (0,),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("row cap"), "got: {err}");
+    let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
+    assert_eq!(one, vec![1]);
+
+    let events = read_audit(&env).await;
+    assert!(
+        events.iter().any(|e| e.event == "prepare"
+            && e.sql_forwarded
+                .as_deref()
+                .map(|s| s.ends_with("LIMIT 50"))
+                .unwrap_or(false)),
+        "rewritten prepare audit missing: {events:?}"
+    );
+}
+
+async fn scenario_masked_and_capped(server: Server) {
+    let env = start_env(server, |s| {
+        s.max_rows = 50;
+        s.masks = dbshield::masking::MaskRule::parse_list("big.email:redact").unwrap();
+    })
+    .await;
+    let mut admin = direct(&env).await;
+    seed_big_table(&mut admin, 300).await;
+
+    let mut agent = through_proxy(&env).await;
+
+    // Stream the result set row-by-row instead of `query_drop`-ing it, so we
+    // observe the actual client-visible bytes of every relayed row rather
+    // than trusting audit bookkeeping alone. `QueryResult::next()` reads one
+    // row at a time off the wire and surfaces the terminal row-cap ERR as an
+    // `Err` from the call that would otherwise yield row 51 (verified against
+    // the vendored mysql_async 0.37.0 source: `next_row` reads a packet, and
+    // when that packet is the server's ERR packet, `read_packet` itself
+    // resolves to `Err` — no panic, no silent truncation).
+    let mut result = agent
+        .query_iter("SELECT id, email FROM big ORDER BY id LIMIT 200")
+        .await
+        .unwrap();
+    let mut emails = Vec::new();
+    let terminal_err = loop {
+        match result.next().await {
+            Ok(Some(row)) => {
+                let email: String = row.get("email").expect("email column present");
+                emails.push(email);
+            }
+            Ok(None) => panic!(
+                "result stream ended cleanly after {} rows; expected a row-cap ERR",
+                emails.len()
+            ),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        terminal_err.to_string().contains("row cap"),
+        "got: {terminal_err}"
+    );
+
+    // Cap is max_rows=50, firing on row 51: exactly 50 rows should have been
+    // relayed to the client before the ERR. Every one of them must carry the
+    // redacted literal — never a real email — closing the byte-level leak
+    // concern the self-reported audit counters alone couldn't rule out.
+    assert_eq!(
+        emails.len(),
+        50,
+        "expected exactly max_rows=50 relayed rows before the cap error"
+    );
+    for email in &emails {
+        assert_eq!(email, "[MASKED]", "unredacted value observed on the wire");
+        assert!(
+            !email.contains('@'),
+            "unmasked email leaked on the wire: {email}"
+        );
+    }
+
+    let events = read_audit(&env).await;
+    let capped = events
+        .iter()
+        .find(|e| {
+            e.event == "statement"
+                && e.reason.as_deref() == Some("row cap exceeded; upstream canceled")
+        })
+        .expect("capped statement event");
+    assert_eq!(capped.rows, Some(50));
+    let masked = capped
+        .masked
+        .as_ref()
+        .expect("masked columns on capped stmt");
+    assert!(masked
+        .iter()
+        .any(|c| c.column.ends_with("big.email") && c.strategy == "redact" && c.fields == 50));
+}
+
+async fn scenario_kill_translation(server: Server) {
+    let env = start_env(server, |_| {}).await;
+
+    let conn1 = through_proxy(&env).await;
+    let conn1_id = conn1.id(); // the proxy's synthetic HandshakeV10 id
+    let mut conn2 = through_proxy(&env).await;
+
+    // Known id: translated onto a side connection. Killing an idle query is
+    // a no-op OK on both servers — deterministic without racing a slow query.
+    conn2
+        .query_drop(format!("KILL QUERY {conn1_id}"))
+        .await
+        .unwrap();
+
+    // conn1 is unharmed (KILL QUERY interrupts a statement, not the session).
+    let mut conn1 = conn1;
+    let one: Vec<i64> = conn1.query("SELECT 1").await.unwrap();
+    assert_eq!(one, vec![1]);
+
+    // Unknown id → authentic ER_NO_SUCH_THREAD-style refusal, never forwarded.
+    let err = conn2.query_drop("KILL QUERY 999999999").await.unwrap_err();
+    assert!(
+        err.to_string().contains("unknown connection id"),
+        "got: {err}"
+    );
+
+    // Every other KILL form is rejected.
+    for sql in [
+        format!("KILL CONNECTION {conn1_id}"),
+        format!("KILL {conn1_id}"),
+    ] {
+        let err = conn2.query_drop(sql.as_str()).await.unwrap_err();
+        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+    }
+
+    let events = read_audit(&env).await;
+    assert!(
+        events.iter().any(|e| e.event == "statement"
+            && e.kind.as_deref() == Some("kill_query")
+            && e.reason
+                .as_deref()
+                .map(|r| r.contains("translated client id"))
+                .unwrap_or(false)),
+        "kill_query translation audit missing: {events:?}"
+    );
+}
+
 // --- entry points ------------------------------------------------------------
 
 #[tokio::test]
@@ -735,6 +959,39 @@ async fn mysql_masking_wildcard() {
 #[tokio::test]
 async fn mariadb_masking_wildcard() {
     scenario_masking_wildcard_rule(Server::MariaDb).await
+}
+
+#[tokio::test]
+async fn mysql_row_cap() {
+    scenario_row_cap(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_row_cap() {
+    scenario_row_cap(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_prepared_row_cap() {
+    scenario_prepared_row_cap(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_prepared_row_cap() {
+    scenario_prepared_row_cap(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_masked_and_capped() {
+    scenario_masked_and_capped(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_masked_and_capped() {
+    scenario_masked_and_capped(Server::MariaDb).await
+}
+#[tokio::test]
+async fn mysql_kill_translation() {
+    scenario_kill_translation(Server::MySql).await
+}
+#[tokio::test]
+async fn mariadb_kill_translation() {
+    scenario_kill_translation(Server::MariaDb).await
 }
 
 /// Cold-cache caching_sha2 over plaintext must fail closed, actionably.

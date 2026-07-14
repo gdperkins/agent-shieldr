@@ -338,11 +338,8 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
 
     let allow_copy_to = args.allow_copy_to || profile.allow_copy_to.unwrap_or(false);
 
-    if engine == Engine::MySql {
-        if allow_copy_to {
-            bail!("--allow-copy-to is a PostgreSQL-only flag");
-        }
-        tracing::warn!("MySQL engine: row caps are not enforced yet (spec milestone M5)");
+    if engine == Engine::MySql && allow_copy_to {
+        bail!("--allow-copy-to is a PostgreSQL-only flag");
     }
 
     Ok(Settings {

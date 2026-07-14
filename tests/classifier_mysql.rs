@@ -13,6 +13,7 @@ fn classify_with(sql: &str, deny: &[&str], current_db: &str) -> Verdict {
         &ClassifyCtx {
             deny_tables: &rules,
             current_db,
+            max_rows: 1000,
         },
     )
 }
@@ -67,6 +68,51 @@ fn select_with_placeholders_is_allowed() {
     ] {
         assert_eq!(allowed(sql).kind, "select", "{sql}");
     }
+}
+
+#[test]
+fn unbounded_select_gets_limit_injected() {
+    let a = allowed("SELECT id FROM users");
+    assert_eq!(a.kind, "select");
+    assert_eq!(
+        a.forward_sql.as_deref(),
+        Some("SELECT id FROM users LIMIT 1000")
+    );
+
+    // Placeholders survive the deparse untouched.
+    let a = allowed("SELECT id FROM users WHERE id > ?");
+    assert_eq!(
+        a.forward_sql.as_deref(),
+        Some("SELECT id FROM users WHERE id > ? LIMIT 1000")
+    );
+
+    // The LIMIT applies to the whole set operation, not a branch.
+    let a = allowed("SELECT id FROM a UNION SELECT id FROM b");
+    assert_eq!(
+        a.forward_sql.as_deref(),
+        Some("SELECT id FROM a UNION SELECT id FROM b LIMIT 1000")
+    );
+}
+
+#[test]
+fn bounded_selects_and_non_selects_are_not_rewritten() {
+    // Any existing LIMIT — even far above the cap — is layer B's job.
+    for sql in [
+        "SELECT id FROM users LIMIT 10",
+        "SELECT id FROM users LIMIT 999999",
+        "SELECT id FROM users LIMIT 5, 10",
+        "SELECT id FROM users LIMIT 10 OFFSET 20",
+        "SELECT id FROM users WHERE id > ? LIMIT ?",
+        // FETCH FIRST bounds via Query.fetch, not limit_clause; injecting a
+        // LIMIT beside it is a MariaDB syntax error.
+        "SELECT id FROM users FETCH FIRST 5 ROWS ONLY",
+    ] {
+        assert_eq!(allowed(sql).forward_sql, None, "{sql}");
+    }
+    // SHOW / EXPLAIN / SET are never rewritten.
+    assert_eq!(allowed("SHOW TABLES").forward_sql, None);
+    assert_eq!(allowed("EXPLAIN SELECT id FROM users").forward_sql, None);
+    assert_eq!(allowed("SET autocommit = 1").forward_sql, None);
 }
 
 #[test]
@@ -137,8 +183,10 @@ fn transaction_control() {
     assert_eq!(allowed("ROLLBACK TO SAVEPOINT sp1").kind, "rollback");
     assert_eq!(allowed("SAVEPOINT sp1").kind, "savepoint");
     assert_eq!(allowed("RELEASE SAVEPOINT sp1").kind, "release_savepoint");
-    // Plain reads never carry a rewrite.
-    assert!(allowed("SELECT 1").forward_sql.is_none());
+    // A bounded read never carries a rewrite (unlike BEGIN, which is always
+    // forced read-only). Unbounded SELECTs DO carry a rewrite — that's layer
+    // A's LIMIT injection, covered by `unbounded_select_gets_limit_injected`.
+    assert!(allowed("SELECT 1 LIMIT 1").forward_sql.is_none());
 }
 
 #[test]
@@ -342,6 +390,23 @@ fn function_blocklist_table_factor_function_variant() {
 fn session_state_assignment_rejected() {
     rejected("SELECT @a := 1");
     rejected("SELECT @a := id FROM t");
+}
+
+#[test]
+fn kill_query_with_id_is_allowed_for_translation() {
+    let a = allowed("KILL QUERY 42");
+    assert_eq!(a.kind, "kill_query");
+    assert_eq!(a.kill_query, Some(42));
+    assert_eq!(a.forward_sql, None);
+}
+
+#[test]
+fn other_kill_forms_are_rejected() {
+    rejected("KILL 42");
+    rejected("KILL CONNECTION 42");
+    // Non-literal ids do not parse → rejected as parse errors (fail closed).
+    rejected("KILL QUERY (SELECT 1)");
+    rejected("KILL QUERY @id");
 }
 
 #[test]

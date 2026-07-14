@@ -8,9 +8,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, ContextModifier, Expr, Function, FunctionArguments, ObjectName, ObjectNamePart,
-    Query, Set, SetExpr, Statement, TableFactor, TransactionAccessMode, TransactionMode, Use,
-    Value, Visit, Visitor,
+    BinaryOperator, ContextModifier, Expr, Function, FunctionArguments, KillType, LimitClause,
+    ObjectName, ObjectNamePart, Query, Set, SetExpr, Statement, TableFactor, TransactionAccessMode,
+    TransactionMode, Use, Value, Visit, Visitor,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
@@ -21,11 +21,16 @@ use crate::rules::DenyTable;
 pub struct Allowed {
     pub kind: &'static str,
     /// SQL to forward instead of the client's text (BEGIN is forced to
-    /// START TRANSACTION READ ONLY). None → forward the original bytes.
+    /// START TRANSACTION READ ONLY; unbounded SELECTs gain LIMIT max_rows).
+    /// None → forward the original bytes.
     pub forward_sql: Option<String>,
     /// `USE <db>`: the session updates its tracked current database with
     /// this value once the server confirms the switch.
     pub use_db: Option<String>,
+    /// `KILL QUERY <id>`: the session translates this proxy-issued id to the
+    /// real upstream thread id and executes the kill on a side connection.
+    /// The statement is NEVER forwarded as-is.
+    pub kill_query: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +44,7 @@ fn allow(kind: &'static str) -> Verdict {
         kind,
         forward_sql: None,
         use_db: None,
+        kill_query: None,
     })
 }
 
@@ -54,6 +60,8 @@ pub struct ClassifyCtx<'a> {
     /// The session's tracked current database: qualifies unqualified
     /// relation references for deny-table matching.
     pub current_db: &'a str,
+    /// Row cap for layer-A LIMIT injection (`Settings.max_rows`, always > 0).
+    pub max_rows: i64,
 }
 
 /// Functions whose presence anywhere in a statement rejects it. Matching is
@@ -114,7 +122,33 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
         return reject(&kind, reason);
     }
     match stmt {
-        Statement::Query(_) => allow("select"), // shape checks now live in StatementGuard
+        // Shape checks (locking clauses, INTO, nested DML, …) live in
+        // StatementGuard above. An unbounded top-level SELECT gets `LIMIT
+        // max_rows` injected (layer A); a bounded SELECT — any existing
+        // LIMIT, however large — is left to the runtime cap (layer B),
+        // mirroring the PG engine's split. Deparse via Display; placeholders
+        // survive unchanged.
+        Statement::Query(q) => {
+            // `FETCH FIRST n ROWS ONLY` lives in `Query.fetch`, not
+            // `limit_clause` — it already bounds the query, and injecting a
+            // LIMIT beside it is a syntax error on MariaDB.
+            if q.limit_clause.is_none() && q.fetch.is_none() {
+                let mut q2 = q.clone();
+                q2.limit_clause = Some(LimitClause::LimitOffset {
+                    limit: Some(Expr::value(Value::Number(ctx.max_rows.to_string(), false))),
+                    offset: None,
+                    limit_by: vec![],
+                });
+                Verdict::Allow(Allowed {
+                    kind: "select",
+                    forward_sql: Some(Statement::Query(q2).to_string()),
+                    use_db: None,
+                    kill_query: None,
+                })
+            } else {
+                allow("select")
+            }
+        }
 
         // ---- metadata reads -------------------------------------------------
         // SHOW is read-only on MySQL/MariaDB across all its forms; the
@@ -172,6 +206,7 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
                     kind: "use",
                     forward_sql: None,
                     use_db: Some(db),
+                    kill_query: None,
                 }),
                 None => reject("use", "USE requires a single database name"),
             }
@@ -217,6 +252,7 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
                 kind: "begin",
                 forward_sql: Some("START TRANSACTION READ ONLY".to_string()),
                 use_db: None,
+                kill_query: None,
             })
         }
         Statement::Commit { end: true, .. } => reject("commit", "END blocks are not permitted"),
@@ -230,6 +266,25 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
 
         // ---- SET allowlist ---------------------------------------------------
         Statement::Set(set) => classify_set(set),
+
+        // ---- cancel translation ----------------------------------------------
+        // The one permitted KILL form. The id is the proxy-issued synthetic
+        // connection id; the session maps it to the real upstream thread and
+        // executes the kill on a fresh side connection — the client's text
+        // never reaches the upstream.
+        Statement::Kill {
+            modifier: Some(KillType::Query),
+            id,
+        } => Verdict::Allow(Allowed {
+            kind: "kill_query",
+            forward_sql: None,
+            use_db: None,
+            kill_query: Some(*id),
+        }),
+        Statement::Kill { .. } => reject(
+            "kill",
+            "only KILL QUERY <proxy-issued-connection-id> is permitted",
+        ),
 
         other => reject(
             "not_allowed",
