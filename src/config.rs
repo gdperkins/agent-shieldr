@@ -644,6 +644,8 @@ pub const INIT_TEMPLATE: &str = r#"# dbshield configuration
 [profiles.prod]
 # Real credentials; ${ENV_VAR} interpolation is supported.
 upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
+# For MySQL/MariaDB, use the mysql:// (or mariadb://) scheme and ssl-mode= values:
+# upstream = "mysql://user:${DB_PASSWORD}@db.internal:3306/app?ssl-mode=REQUIRED"
 listen = "127.0.0.1:6432"
 max_rows = 1000
 timeout = "15s"
