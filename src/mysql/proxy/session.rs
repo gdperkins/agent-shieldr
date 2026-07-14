@@ -34,6 +34,10 @@ struct Relayed {
     server_err: bool,
     /// Masked-column audit entries for this resultset (None = nothing masked).
     masked: Option<Vec<MaskedColumn>>,
+    /// The row cap fired: forwarding stopped, the upstream query was
+    /// canceled, and the client got a synthetic ERR instead of the rest of
+    /// the resultset.
+    capped: bool,
 }
 
 /// Which row encoding this response carries (COM_QUERY vs COM_STMT_EXECUTE).
@@ -84,6 +88,10 @@ pub struct Session {
     /// Session-wide accumulator for the final `mask_summary` event, keyed by
     /// (column, strategy) — PG parity.
     mask_totals: HashMap<(String, String), u64>,
+    /// Test-only: the in-memory harness has no real upstream for the cap's
+    /// side connection; the drain/ERR mechanics are testable without it.
+    #[cfg(test)]
+    skip_side_kill: bool,
 }
 
 impl Session {
@@ -113,6 +121,8 @@ impl Session {
             refresh_catalog: false,
             refreshed_catalog: false,
             mask_totals: HashMap::new(),
+            #[cfg(test)]
+            skip_side_kill: false,
         }
     }
 
@@ -361,6 +371,9 @@ impl Session {
                         ev.kind = Some(allowed.kind.into());
                         ev.decision = Some("allow".into());
                         ev.rows = Some(relayed.rows);
+                        if relayed.capped {
+                            ev.reason = Some("row cap exceeded; upstream canceled".into());
+                        }
                         ev.duration_ms = Some(started.elapsed().as_millis() as u64);
                         ev.masked = relayed.masked;
                         self.shared.audit.emit(ev);
@@ -662,6 +675,9 @@ impl Session {
                 ev.kind = Some(kind.into());
                 ev.decision = Some("allow".into());
                 ev.rows = Some(relayed.rows);
+                if relayed.capped {
+                    ev.reason = Some("row cap exceeded; upstream canceled".into());
+                }
                 ev.duration_ms = Some(started.elapsed().as_millis() as u64);
                 ev.masked = relayed.masked;
                 self.shared.audit.emit(ev);
@@ -774,6 +790,7 @@ impl Session {
                             rows,
                             server_err: true,
                             masked: None,
+                            capped: false,
                         });
                     }
                     Some(0x00) => {
@@ -785,6 +802,7 @@ impl Session {
                             rows,
                             server_err: false,
                             masked: None,
+                            capped: false,
                         });
                     }
                     Some(0xFB) => bail!("upstream requested LOCAL INFILE (never negotiated)"),
@@ -812,12 +830,13 @@ impl Session {
                                 // next proxy seq continues after this EOF.
                                 self.client_w.forward(&p).await?;
                                 let next_seq = p.seq.wrapping_add(1);
-                                let (rows, server_err) =
+                                let (rows, server_err, capped) =
                                     self.relay_masked_rows(&set, &enc, next_seq).await?;
                                 return Ok(Relayed {
                                     rows,
                                     server_err,
                                     masked: Some(masked_columns(&set, rows)),
+                                    capped,
                                 });
                             }
                         }
@@ -842,6 +861,7 @@ impl Session {
                             rows,
                             server_err: false,
                             masked: None,
+                            capped: false,
                         });
                     }
                     if p.payload.first() == Some(&0xFF) {
@@ -850,6 +870,19 @@ impl Session {
                             rows,
                             server_err: true,
                             masked: None,
+                            capped: false,
+                        });
+                    }
+                    if rows >= self.shared.settings.max_rows as u64 {
+                        // `p` (the overflowing row) is consumed, not forwarded;
+                        // the client's next expected seq is exactly p.seq.
+                        self.cap_overflow(p.seq, p.payload.len() == MAX_PAYLOAD)
+                            .await?;
+                        return Ok(Relayed {
+                            rows,
+                            server_err: false,
+                            masked: None,
+                            capped: true,
                         });
                     }
                     rows += 1;
@@ -869,7 +902,7 @@ impl Session {
         set: &MySqlMaskSet,
         enc: &RowEncoding,
         mut seq: u8,
-    ) -> Result<(u64, bool)> {
+    ) -> Result<(u64, bool, bool)> {
         let mut rows: u64 = 0;
         loop {
             let mut logical = BytesMut::new();
@@ -894,11 +927,17 @@ impl Session {
                     bail!("unexpected multi-result response");
                 }
                 self.client_w.write_payload(seq, &payload).await?;
-                return Ok((rows, false));
+                return Ok((rows, false, false));
             }
             if payload.first() == Some(&0xFF) {
                 self.client_w.write_payload(seq, &payload).await?;
-                return Ok((rows, true));
+                return Ok((rows, true, false));
+            }
+            if rows >= self.shared.settings.max_rows as u64 {
+                // The overflowing logical row is fully reassembled (no split
+                // state) and discarded unrewritten — it never reaches the wire.
+                self.cap_overflow(seq, false).await?;
+                return Ok((rows, false, true));
             }
             rows += 1;
             let rewritten = match enc {
@@ -913,6 +952,74 @@ impl Session {
             };
             seq = self.client_w.write_payload(seq, r).await?;
         }
+    }
+
+    #[cfg(test)]
+    fn skip_side_kill_for_test(&mut self) {
+        self.skip_side_kill = true;
+    }
+
+    fn should_side_kill(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.skip_side_kill
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    /// Row cap hit: kill our own upstream query on a fresh side connection,
+    /// drain the in-flight response without forwarding (the query may also
+    /// have completed naturally — the drain handles both), and answer the
+    /// client with one synthetic ERR. The session survives. Side-connection
+    /// failure tears down: a runaway query is never left running (fail
+    /// closed). `mid_split` seeds the drain when the overflowing row's own
+    /// continuation packets are still in flight.
+    async fn cap_overflow(&mut self, err_seq: u8, mid_split: bool) -> Result<()> {
+        if self.should_side_kill() {
+            let thread = self.upstream.thread_id;
+            let mut side =
+                upstream::connect(&self.shared.settings.upstream, self.upstream.effective_caps)
+                    .await
+                    .context("row-cap cancel connection")?;
+            side.query_rows(&format!("KILL QUERY {thread}"))
+                .await
+                .context("row-cap KILL QUERY")?;
+            side.quit().await;
+        }
+        let mut continued = mid_split;
+        loop {
+            let p = self
+                .upstream
+                .reader
+                .next_packet()
+                .await?
+                .context("upstream closed during cap drain")?;
+            let was_continuation = continued;
+            continued = p.payload.len() == MAX_PAYLOAD;
+            if was_continuation {
+                continue;
+            }
+            if is_eof(&p.payload) {
+                if eof_status(&p.payload) & SERVER_MORE_RESULTS_EXISTS != 0 {
+                    bail!("unexpected multi-result response");
+                }
+                break;
+            }
+            if p.payload.first() == Some(&0xFF) {
+                break; // the interrupted query's own ERR — consumed, not relayed
+            }
+        }
+        let max = self.shared.settings.max_rows;
+        let err = build_err(
+            1317,
+            "70100",
+            &format!("dbshield: row cap ({max}) exceeded; upstream query canceled"),
+        );
+        self.client_w.write_payload(err_seq, &err).await?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1070,6 +1177,17 @@ mod tests {
         let mut settings = test_settings();
         settings.deny_tables = deny.iter().map(|d| d.to_string()).collect();
         harness_with(settings, AuditHandle::disabled())
+    }
+
+    /// Like `harness()`, but with a small row cap and the side-kill skipped
+    /// (the in-memory harness has no real upstream to open a side connection
+    /// to; the drain + synthetic-ERR mechanics are what these tests pin).
+    fn harness_with_cap(max_rows: i64) -> (Session, DuplexStream, DuplexStream) {
+        let mut settings = test_settings();
+        settings.max_rows = max_rows;
+        let (mut session, client, up) = harness_with(settings, AuditHandle::disabled());
+        session.skip_side_kill_for_test();
+        (session, client, up)
     }
 
     fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
@@ -1326,6 +1444,93 @@ mod tests {
         let mut payload = vec![0u8; len];
         s.read_exact(&mut payload).await.unwrap();
         (header[3], payload)
+    }
+
+    #[tokio::test]
+    async fn runtime_cap_stops_rows_and_errs_with_correct_seq() {
+        let (session, mut client, mut up) = harness_with_cap(2);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT id FROM t LIMIT 5"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        for (i, r) in [b"a", b"b", b"c", b"d"].iter().enumerate() {
+            up.write_all(&packet(4 + i as u8, &[0x01, r[0]]))
+                .await
+                .unwrap();
+        }
+        up.write_all(&packet(8, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, vec![0x01, b'a']);
+        assert_eq!(read_packet(&mut client).await, vec![0x01, b'b']);
+        // Row 3 hits the cap: the client gets ONE synthetic ERR at the seq it
+        // expects next (the packet that was not forwarded carried seq 6).
+        let (seq, err) = read_packet_with_seq(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1317);
+        assert!(String::from_utf8_lossy(&err).contains("row cap"));
+        assert_eq!(seq, 6);
+
+        // The session survives and serves the next statement.
+        client
+            .write_all(&packet(0, b"\x03SELECT 1 LIMIT 1"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_cap_drains_split_overflow_row() {
+        let (session, mut client, mut up) = harness_with_cap(1);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT id FROM t LIMIT 5"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &[0x01, b'a'])).await.unwrap();
+        // Row 2 overflows AND is split: its continuation must be drained, not
+        // mistaken for the terminating EOF.
+        let big = vec![0x30u8; MAX_PAYLOAD];
+        up.write_all(&packet(5, &big)).await.unwrap();
+        up.write_all(&packet(6, &[0x30, 0x30])).await.unwrap(); // continuation
+        up.write_all(&packet(7, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, vec![0x01, b'a']);
+        let (_, err) = read_packet_with_seq(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1317);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2457,5 +2662,76 @@ mod tests {
             .unwrap();
         assert!(handle.await.unwrap().is_err(), "session must tear down");
         let _ = client;
+    }
+
+    #[tokio::test]
+    async fn masked_resultset_cap_never_leaks_and_errs() {
+        // Masked + capped: rows under the cap are rewritten, the overflowing
+        // row is discarded (never forwarded in any form), then one ERR.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let mut settings = test_settings();
+        settings.max_rows = 1;
+        settings.masks = crate::masking::MaskRule::parse_list("t.email:redact").unwrap();
+        let (mut session, mut client, mut up) = harness_with(settings, audit.clone());
+        session.skip_side_kill_for_test();
+        session
+            .shared
+            .catalog
+            .install(&[vec![Some("d".to_string()), Some("t".to_string())]], &[]);
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x03SELECT email FROM t LIMIT 5"))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+
+        up.write_all(&packet(1, &[0x01])).await.unwrap();
+        up.write_all(&packet(
+            2,
+            &coldef41("d", "t", "t", "email", "email", 253, 45),
+        ))
+        .await
+        .unwrap();
+        up.write_all(&packet(3, &[0xFE, 0, 0, 0x02, 0]))
+            .await
+            .unwrap();
+        up.write_all(&packet(4, &[0x05, b'a', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(5, &[0x05, b'b', b'@', b'x', b'.', b'y']))
+            .await
+            .unwrap();
+        up.write_all(&packet(6, &[0xFE, 0, 0, 0x02, 0]))
+            .await
+            .unwrap();
+
+        let _ = read_packet(&mut client).await; // colcount
+        let _ = read_packet(&mut client).await; // coldef
+        let _ = read_packet(&mut client).await; // eof
+        let row1 = read_packet(&mut client).await;
+        assert_eq!(&row1[1..], b"[MASKED]");
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1317);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let stmt = contents
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+            .find(|e| e.event == "statement")
+            .expect("statement event");
+        assert_eq!(
+            stmt.reason.as_deref(),
+            Some("row cap exceeded; upstream canceled")
+        );
+        assert_eq!(stmt.rows, Some(1));
+        assert!(stmt.masked.is_some());
     }
 }
