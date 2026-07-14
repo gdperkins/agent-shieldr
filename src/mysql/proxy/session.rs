@@ -116,16 +116,9 @@ impl Session {
                 0x1F => self.handle_reset_connection(&cmd).await?,        // COM_RESET_CONNECTION
                 0x16 => self.handle_stmt_prepare(reply_seq, &cmd).await?, // COM_STMT_PREPARE
                 0x17 => self.handle_stmt_execute(reply_seq, &cmd).await?, // COM_STMT_EXECUTE
-                // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
-                // response; answering would desync the client. Tear down.
-                0x18 | 0x19 => {
-                    let mut ev = self.event("rejected_command");
-                    ev.reason = Some(format!(
-                        "no-response command {op:#04x} without a prepared statement"
-                    ));
-                    self.shared.audit.emit(ev);
-                    bail!("no-response command {op:#04x}; tearing down");
-                }
+                0x19 => self.handle_stmt_close(&cmd).await?,              // COM_STMT_CLOSE
+                0x18 => self.handle_stmt_long_data(&cmd).await?,          // COM_STMT_SEND_LONG_DATA
+                0x1A => self.handle_stmt_reset(reply_seq, &cmd).await?,   // COM_STMT_RESET
                 other => self.reject_command(reply_seq, other).await?,
             }
         }
@@ -196,6 +189,10 @@ impl Session {
                 .cloned()
                 .flatten()
                 .unwrap_or_default();
+            // The server deallocates all prepared statements on reset; a
+            // stale table entry could later collide with a reused server id
+            // for a statement we never classified (fail-open) — clear it.
+            self.stmts.clear();
         }
         self.client_w.forward(&p).await?;
         let mut ev = self.event("statement");
@@ -512,6 +509,64 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    /// Shared gate for the no-response stmt commands (CLOSE, SEND_LONG_DATA):
+    /// a policy ERR is impossible without desyncing the client, so an id we
+    /// never prepared tears the session down instead (fail closed).
+    fn no_response_stmt_id(&self, cmd: &[u8], name: &str) -> Result<u32> {
+        if cmd.len() < 5 {
+            bail!("malformed {name} ({} bytes)", cmd.len());
+        }
+        let stmt_id = u32::from_le_bytes(cmd[1..5].try_into().unwrap());
+        if !self.stmts.contains_key(&stmt_id) {
+            let mut ev = self.event("rejected_command");
+            ev.reason = Some(format!(
+                "{name} for unknown prepared statement id {stmt_id}"
+            ));
+            self.shared.audit.emit(ev);
+            bail!("{name} for unknown stmt id {stmt_id}; tearing down");
+        }
+        Ok(stmt_id)
+    }
+
+    async fn handle_stmt_close(&mut self, cmd: &[u8]) -> Result<()> {
+        let stmt_id = self.no_response_stmt_id(cmd, "COM_STMT_CLOSE")?;
+        self.upstream.writer.write_payload(0, cmd).await?;
+        self.stmts.remove(&stmt_id);
+        Ok(())
+    }
+
+    /// Parameter data only — it cannot change the prepared SQL, so relaying
+    /// is safe for any statement this session prepared through policy.
+    async fn handle_stmt_long_data(&mut self, cmd: &[u8]) -> Result<()> {
+        self.no_response_stmt_id(cmd, "COM_STMT_SEND_LONG_DATA")?;
+        self.upstream.writer.write_payload(0, cmd).await?;
+        Ok(())
+    }
+
+    async fn handle_stmt_reset(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
+        if cmd.len() < 5 {
+            bail!("malformed COM_STMT_RESET ({} bytes)", cmd.len());
+        }
+        let stmt_id = u32::from_le_bytes(cmd[1..5].try_into().unwrap());
+        if !self.stmts.contains_key(&stmt_id) {
+            let mut ev = self.event("rejected");
+            ev.kind = Some("stmt_reset".into());
+            ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
+            self.shared.audit.emit(ev);
+            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            return Ok(());
+        }
+        self.upstream.writer.write_payload(0, cmd).await?;
+        let p = self
+            .upstream
+            .reader
+            .next_packet()
+            .await?
+            .context("upstream closed on COM_STMT_RESET")?;
+        self.client_w.forward(&p).await
     }
 
     /// Relays one COM_QUERY response set packet-by-packet (classic EOF
@@ -1517,6 +1572,165 @@ mod tests {
         let _ = read_packet(&mut up).await;
         upstream_ok(&mut up).await;
         assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_close_relays_and_forgets_id() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        // CLOSE stmt 7: relayed verbatim, no response expected.
+        let mut close = vec![0x19u8];
+        close.extend_from_slice(&7u32.to_le_bytes());
+        client.write_all(&packet(0, &close)).await.unwrap();
+        assert_eq!(read_packet(&mut up).await, close);
+
+        // The id is gone: executing it now yields ER_UNKNOWN_STMT_HANDLER.
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0)))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1243);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_close_unknown_id_tears_down() {
+        let (session, mut client, _up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        let mut close = vec![0x19u8];
+        close.extend_from_slice(&42u32.to_le_bytes());
+        client.write_all(&packet(0, &close)).await.unwrap();
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn stmt_long_data_known_id_relays_and_session_continues() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        let mut long_data = vec![0x18u8];
+        long_data.extend_from_slice(&7u32.to_le_bytes());
+        long_data.extend_from_slice(&0u16.to_le_bytes()); // param 0
+        long_data.extend_from_slice(b"blobchunk");
+        client.write_all(&packet(0, &long_data)).await.unwrap();
+        assert_eq!(read_packet(&mut up).await, long_data);
+
+        // No response was owed; the next command still works.
+        client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
+        let _ = read_packet(&mut up).await;
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_long_data_unknown_id_tears_down() {
+        let (session, mut client, _up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        let mut long_data = vec![0x18u8];
+        long_data.extend_from_slice(&42u32.to_le_bytes());
+        long_data.extend_from_slice(&0u16.to_le_bytes());
+        client.write_all(&packet(0, &long_data)).await.unwrap();
+        assert!(handle.await.unwrap().is_err(), "session must tear down");
+    }
+
+    #[tokio::test]
+    async fn stmt_reset_known_id_relays_response() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        let mut reset = vec![0x1Au8];
+        reset.extend_from_slice(&7u32.to_le_bytes());
+        client.write_all(&packet(0, &reset)).await.unwrap();
+        assert_eq!(read_packet(&mut up).await, reset);
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_reset_unknown_id_gets_synthetic_err() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        let mut reset = vec![0x1Au8];
+        reset.extend_from_slice(&42u32.to_le_bytes());
+        client.write_all(&packet(0, &reset)).await.unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1243);
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "unknown-id reset leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_fetch_rejected() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        // COM_STMT_FETCH is cursor-only; cursors are never permitted.
+        let mut fetch = vec![0x1Cu8];
+        fetch.extend_from_slice(&7u32.to_le_bytes());
+        fetch.extend_from_slice(&10u32.to_le_bytes());
+        client.write_all(&packet(0, &fetch)).await.unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("COM_STMT_FETCH"));
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_connection_clears_prepared_statements() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        // COM_RESET_CONNECTION: scripted like the existing guard test.
+        client.write_all(&packet(0, b"\x1F")).await.unwrap();
+        let _ = read_packet(&mut up).await; // relayed reset
+        upstream_ok(&mut up).await;
+        let _ = read_packet(&mut up).await; // guard SET
+        upstream_ok(&mut up).await;
+        let _ = read_packet(&mut up).await; // guard read-back
+        upstream_resultset(&mut up, &["1", "15000"]).await;
+        let _ = read_packet(&mut up).await; // SELECT DATABASE()
+        upstream_resultset(&mut up, &["app"]).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
+
+        // The server deallocated all prepared statements; so did we.
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0)))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1243);
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
