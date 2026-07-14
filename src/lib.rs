@@ -9,6 +9,7 @@ pub mod errors;
 pub mod mysql;
 pub mod net;
 pub mod pg;
+pub mod rules;
 
 pub use config::Settings;
 pub use pg::proxy::Proxy;
