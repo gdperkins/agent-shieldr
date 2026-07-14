@@ -51,7 +51,7 @@ A pure function: given the first response packet's payload, extract the server-a
 - Consumes: nothing new.
 - Produces: `pub struct StmtPrepareOk { pub stmt_id: u32, pub num_columns: u16, pub num_params: u16 }` and `pub fn parse_stmt_prepare_ok(payload: &[u8]) -> Option<StmtPrepareOk>`. Task 2's session code calls this on the head packet of every PREPARE response.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the `tests` module in `src/mysql/packets.rs`:
 
@@ -77,12 +77,12 @@ Add to the `tests` module in `src/mysql/packets.rs`:
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::packets`
 Expected: FAIL — `parse_stmt_prepare_ok` not found.
 
-- [ ] **Step 3: Implement the parser**
+- [x] **Step 3: Implement the parser**
 
 Add to `src/mysql/packets.rs` (near `ok_status`, after `build_handshake_ok`):
 
@@ -110,12 +110,12 @@ pub fn parse_stmt_prepare_ok(payload: &[u8]) -> Option<StmtPrepareOk> {
 }
 ```
 
-- [ ] **Step 4: Run to verify pass + lint**
+- [x] **Step 4: Run to verify pass + lint**
 
 Run: `cargo test --lib mysql::packets && just lint`
 Expected: PASS, clean lint.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/packets.rs
@@ -136,7 +136,7 @@ PREPARE is classified with the same classifier as COM_QUERY, with one extra fenc
 - Consumes: `parse_stmt_prepare_ok` / `StmtPrepareOk` from Task 1; existing `classify`, `build_err`, `is_eof`, `MAX_PAYLOAD`.
 - Produces: `Session.stmts: HashMap<u32, PreparedStmt>` where `struct PreparedStmt { sql: String, kind: &'static str, num_params: u16, num_columns: u16 }` — Tasks 3 and 4 key every other `COM_STMT_*` command off this table. Audit event `"prepare"` (new event string; the viewer formats unknown events generically).
 
-- [ ] **Step 1: Update the M1 test that pins PREPARE rejection, then write the failing session tests**
+- [x] **Step 1: Update the M1 test that pins PREPARE rejection, then write the failing session tests**
 
 The existing `unknown_command_rejected_and_more_results_tears_down` test sends `\x16SELECT 1` and asserts a synthetic ERR ("COM_STMT_PREPARE (0x16): rejected in M1"). That pin inverts in this task. Change that test's first section to use a command that stays rejected — `COM_CHANGE_USER` (0x11):
 
@@ -307,7 +307,7 @@ Then add to the `tests` module in `src/mysql/proxy/session.rs`:
     }
 ```
 
-- [ ] **Step 2: Add the classifier placeholder pin**
+- [x] **Step 2: Add the classifier placeholder pin**
 
 In `tests/classifier_mysql.rs`, add (near the other allow tests, using the file's existing `allowed(sql)` helper, which panics on reject and returns the `Allowed`):
 
@@ -326,12 +326,12 @@ fn select_with_placeholders_is_allowed() {
 }
 ```
 
-- [ ] **Step 3: Run to verify failure**
+- [x] **Step 3: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session && cargo test --test classifier_mysql select_with_placeholders`
 Expected: session tests FAIL — PREPARE currently falls into `reject_command` (synthetic ERR for every prepare, so `stmt_prepare_relays_ok_head_and_metadata_blocks` hangs or asserts 0xFF where it expects the head). The classifier test should PASS already (placeholders parse) — it is a pin, not a change driver; if it fails, the classifier has a real gap to fix in this task.
 
-- [ ] **Step 4: Implement prepare handling**
+- [x] **Step 4: Implement prepare handling**
 
 In `src/mysql/proxy/session.rs`:
 
@@ -542,12 +542,12 @@ enum PrepareRelay {
     }
 ```
 
-- [ ] **Step 5: Run to verify pass**
+- [x] **Step 5: Run to verify pass**
 
 Run: `cargo test --lib mysql::proxy::session && cargo test --test classifier_mysql && just lint`
 Expected: PASS, clean lint. (`clippy` will flag the unused `stmts` reads until Task 3 — the `#[allow(dead_code)]` markers cover only `num_params`/`num_columns`; `sql`/`kind` are read by the audit path in this task, and the map itself is written here and read in Task 3. If clippy complains about a never-read field at this commit, extend the `#[allow(dead_code)]` to that field and remove it in the task that consumes it.)
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs tests/classifier_mysql.rs
@@ -567,7 +567,7 @@ EXECUTE is pure table lookup + relay: the SQL was already classified at PREPARE.
 - Consumes: `self.stmts` from Task 2; existing `relay_response`, `build_err`.
 - Produces: audit `"statement"` events for executes (same shape as the COM_QUERY path: `sql`, `kind`, `decision`, `rows`, `duration_ms`), so `dbshield log` shows one line per execution.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the `tests` module in `src/mysql/proxy/session.rs`:
 
@@ -719,12 +719,12 @@ Add to the `tests` module in `src/mysql/proxy/session.rs`:
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session stmt_execute`
 Expected: FAIL — 0x17 still falls into `reject_command`, so executes get a generic 1235 ERR (not 1243) and the relay tests never see forwarded commands.
 
-- [ ] **Step 3: Implement execute handling**
+- [x] **Step 3: Implement execute handling**
 
 In `run()`'s dispatch:
 
@@ -797,12 +797,12 @@ Note the borrow order: `(sql, kind)` are cloned out of the table entry **before*
 
 If Task 2 left `#[allow(dead_code)]` on `sql`/`kind`, remove those markers now (this task reads them). `num_params`/`num_columns` keep theirs until M4/M5.
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib mysql::proxy::session && just lint`
 Expected: PASS, clean lint.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs
@@ -822,7 +822,7 @@ The no-response commands (`CLOSE`, `SEND_LONG_DATA`) can only be relayed or torn
 - Consumes: `self.stmts` from Task 2.
 - Produces: nothing new for later tasks; completes the `COM_STMT_*` policy table from the spec.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the `tests` module in `src/mysql/proxy/session.rs`:
 
@@ -987,12 +987,12 @@ Add to the `tests` module in `src/mysql/proxy/session.rs`:
     }
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [x] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib mysql::proxy::session stmt_ && cargo test --lib mysql::proxy::session reset_connection_clears`
 Expected: FAIL — 0x18/0x19 currently tear down unconditionally (so the known-id tests fail), 0x1A falls into `reject_command` with 1235 (not 1243), and `reset_connection_clears_prepared_statements` gets a relayed execute instead of the 1243 ERR.
 
-- [ ] **Step 3: Implement the lifecycle handlers**
+- [x] **Step 3: Implement the lifecycle handlers**
 
 In `run()`'s dispatch, **replace** the `0x18 | 0x19` teardown arm with:
 
@@ -1073,12 +1073,12 @@ In `handle_reset_connection`, inside the `if ok { ... }` block (with the guard r
             self.stmts.clear();
 ```
 
-- [ ] **Step 4: Run to verify pass**
+- [x] **Step 4: Run to verify pass**
 
 Run: `cargo test --lib mysql::proxy::session && just lint`
 Expected: PASS (including all pre-existing session tests — the old unconditional 0x18/0x19 teardown test `run()` arm is gone, but the M1 test asserting that behavior was written against *unknown* ids, which still tears down; if a pre-existing test asserted teardown wording, update its expectation to the new audit reason), clean lint.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mysql/proxy/session.rs
@@ -1098,7 +1098,7 @@ The milestone gate from the spec: `mysql_async` (which drives PREPARE/EXECUTE na
 - Consumes: existing harness (`start_env`, `direct`, `through_proxy`, `read_audit`, `Server`).
 - Produces: the M3 gate evidence.
 
-- [ ] **Step 1: Write the scenario**
+- [x] **Step 1: Write the scenario**
 
 Add after `scenario_reset_connection_guard_durability`:
 
@@ -1185,17 +1185,17 @@ async fn mariadb_prepared_statement_read_path() {
 }
 ```
 
-- [ ] **Step 2: Run the new tests (Docker required)**
+- [x] **Step 2: Run the new tests (Docker required)**
 
 Run: `cargo test --test integration_mysql prepared_statement -- --test-threads=1`
 Expected: PASS on both images. If `exec` fails mid-relay, debug against the wire facts in the header before touching the relay — framing mistakes are the highest-risk failure mode; add temporary `eprintln!` tracing in the test (not the proxy) first.
 
-- [ ] **Step 3: Run the full integration + unit suites**
+- [x] **Step 3: Run the full integration + unit suites**
 
 Run: `just lint && just test-unit && cargo test --test integration_mysql -- --test-threads=1`
 Expected: everything green.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add tests/integration_mysql.rs
@@ -1213,7 +1213,7 @@ git commit -m "test: M3 gate — mysql_async binary read path; prepared INSERT r
 
 **Interfaces:** none — documentation and the milestone gate.
 
-- [ ] **Step 1: Add the DECISIONS.md section**
+- [x] **Step 1: Add the DECISIONS.md section**
 
 Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
 
@@ -1251,7 +1251,7 @@ Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
   execution on either protocol.
 ```
 
-- [ ] **Step 2: Update the mysql module doc**
+- [x] **Step 2: Update the mysql module doc**
 
 In `src/mysql/mod.rs`, the module doc currently reads "read-only guard, audit. No masking/deny-tables/row caps/prepared" (M1 wording; deny-tables landed in M2). Update the scope line to:
 
@@ -1262,12 +1262,12 @@ In `src/mysql/mod.rs`, the module doc currently reads "read-only guard, audit. N
 
 (Adjust to the file's actual surrounding sentence so it reads naturally — the requirement is that the doc no longer claims deny-tables or prepared statements are missing.)
 
-- [ ] **Step 3: Full-suite gate**
+- [x] **Step 3: Full-suite gate**
 
 Run: `just lint && just test`
 Expected: unit + classifier + both engines' integration suites all green. This is the M3 gate.
 
-- [ ] **Step 4: Check off this plan's tasks and commit**
+- [x] **Step 4: Check off this plan's tasks and commit**
 
 ```bash
 git add DECISIONS.md src/mysql/mod.rs docs/superpowers/plans/2026-07-14-mysql-m3-prepared-statements.md
