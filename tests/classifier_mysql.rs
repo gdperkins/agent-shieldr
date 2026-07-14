@@ -314,6 +314,17 @@ fn function_blocklist_every_position() {
     allowed("SELECT DATABASE(), VERSION(), NOW()");
 }
 
+// Regression: `[LATERAL] name(args)` in FROM parses to sqlparser's
+// TableFactor::Function variant, which is a SEPARATE AST shape from
+// `TableFactor::Table { name, args: Some(_), .. }`. The blocklist walk must
+// cover both, or a blocklisted function called this way reaches Allow.
+#[test]
+fn function_blocklist_table_factor_function_variant() {
+    rejected("SELECT * FROM LATERAL sleep(1) AS x");
+    rejected("SELECT * FROM t JOIN LATERAL sleep(1) AS x ON true");
+    rejected("SELECT * FROM t, LATERAL get_lock('x', 10) AS y");
+}
+
 #[test]
 fn session_state_assignment_rejected() {
     rejected("SELECT @a := 1");

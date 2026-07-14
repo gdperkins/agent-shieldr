@@ -277,22 +277,28 @@ impl Visitor for StatementGuard<'_, '_> {
     }
 
     fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<Self::Break> {
-        // A table-valued function in FROM (name(args)) is a function call.
-        if let TableFactor::Table {
-            name,
-            args: Some(_),
-            ..
-        } = tf
-        {
-            if let Some(parts) = ident_parts(name) {
-                if let Some(last) = parts.last() {
-                    if function_blocked(last) {
-                        return ControlFlow::Break((
-                            "function_blocked".into(),
-                            format!("function {last:?} is not permitted"),
-                        ));
-                    }
-                }
+        // A table-valued function in FROM is a function call in table
+        // position, under either of two distinct sqlparser AST shapes:
+        // `name(args)` (TableFactor::Table with args) and `[LATERAL]
+        // name(args)` (TableFactor::Function — LATERAL is not valid
+        // MySQL/MariaDB syntax, but the classifier must still fail closed on
+        // it rather than silently miss the name). The function's ARGS are
+        // separate `Expr`s already walked by `pre_visit_expr`, so only the
+        // top-level NAME needs the blocklist check here. This is NOT a
+        // deny-tables check — a table-valued function name is not a
+        // relation.
+        let name = match tf {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            } => Some(name),
+            TableFactor::Function { name, .. } => Some(name),
+            _ => None,
+        };
+        if let Some(name) = name {
+            if let Some(reason) = table_function_blocklist_violation(name) {
+                return ControlFlow::Break(("function_blocked".into(), reason));
             }
         }
         ControlFlow::Continue(())
@@ -320,10 +326,29 @@ impl Visitor for StatementGuard<'_, '_> {
     }
 }
 
-fn function_violation(f: &Function) -> Option<String> {
-    let parts = ident_parts(&f.name)?;
+/// Blocklist check for a table-valued function's name in FROM position
+/// (`name(args)` or `[LATERAL] name(args)`). Mirrors `function_violation`'s
+/// name check, but table-valued functions have no `LAST_INSERT_ID`-style
+/// nuance to special-case.
+fn table_function_blocklist_violation(name: &ObjectName) -> Option<String> {
+    let parts = ident_parts(name)?;
     let last = parts.last()?;
     if function_blocked(last) {
+        return Some(format!("function {last:?} is not permitted"));
+    }
+    None
+}
+
+fn function_violation(f: &Function) -> Option<String> {
+    // An unparseable/non-identifier name part (not reachable under
+    // MySqlDialect today — only some other dialects, e.g. Snowflake,
+    // generate non-Identifier ObjectNameParts) must fail closed: treat it as
+    // a violation, not a pass, for consistency with `deny_violation`.
+    let last = match ident_parts(&f.name).and_then(|parts| parts.last().cloned()) {
+        Some(last) => last,
+        None => return Some("function with an unsupported name form is not permitted".into()),
+    };
+    if function_blocked(&last) {
         return Some(format!("function {last:?} is not permitted"));
     }
     // LAST_INSERT_ID(expr) writes the session's insert-id state; the
