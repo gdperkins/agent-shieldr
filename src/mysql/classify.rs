@@ -8,9 +8,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, ContextModifier, Expr, Function, FunctionArguments, ObjectName, ObjectNamePart,
-    Query, Set, SetExpr, Statement, TableFactor, TransactionAccessMode, TransactionMode, Use,
-    Value, Visit, Visitor,
+    BinaryOperator, ContextModifier, Expr, Function, FunctionArguments, LimitClause, ObjectName,
+    ObjectNamePart, Query, Set, SetExpr, Statement, TableFactor, TransactionAccessMode,
+    TransactionMode, Use, Value, Visit, Visitor,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
@@ -54,6 +54,8 @@ pub struct ClassifyCtx<'a> {
     /// The session's tracked current database: qualifies unqualified
     /// relation references for deny-table matching.
     pub current_db: &'a str,
+    /// Row cap for layer-A LIMIT injection (`Settings.max_rows`, always > 0).
+    pub max_rows: i64,
 }
 
 /// Functions whose presence anywhere in a statement rejects it. Matching is
@@ -114,7 +116,29 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
         return reject(&kind, reason);
     }
     match stmt {
-        Statement::Query(_) => allow("select"), // shape checks now live in StatementGuard
+        // Shape checks (locking clauses, INTO, nested DML, …) live in
+        // StatementGuard above. An unbounded top-level SELECT gets `LIMIT
+        // max_rows` injected (layer A); a bounded SELECT — any existing
+        // LIMIT, however large — is left to the runtime cap (layer B),
+        // mirroring the PG engine's split. Deparse via Display; placeholders
+        // survive unchanged.
+        Statement::Query(q) => {
+            if q.limit_clause.is_none() {
+                let mut q2 = q.clone();
+                q2.limit_clause = Some(LimitClause::LimitOffset {
+                    limit: Some(Expr::value(Value::Number(ctx.max_rows.to_string(), false))),
+                    offset: None,
+                    limit_by: vec![],
+                });
+                Verdict::Allow(Allowed {
+                    kind: "select",
+                    forward_sql: Some(Statement::Query(q2).to_string()),
+                    use_db: None,
+                })
+            } else {
+                allow("select")
+            }
+        }
 
         // ---- metadata reads -------------------------------------------------
         // SHOW is read-only on MySQL/MariaDB across all its forms; the

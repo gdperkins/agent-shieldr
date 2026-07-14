@@ -307,6 +307,7 @@ impl Session {
                 &ClassifyCtx {
                     deny_tables: &self.deny_tables,
                     current_db: &self.current_db,
+                    max_rows: self.shared.settings.max_rows,
                 },
             )
         } else {
@@ -376,9 +377,10 @@ impl Session {
     }
 
     /// COM_STMT_PREPARE: classified like COM_QUERY, with one extra fence —
-    /// only verdicts that forward the client's bytes verbatim are preparable.
-    /// A rewrite verdict (BEGIN) or state-tracking verdict (USE) cannot be
-    /// honored through PREPARE/EXECUTE, so those fail closed.
+    /// only verdicts that forward the client's bytes verbatim, OR a
+    /// LIMIT-injected SELECT rewrite, are preparable. A non-select rewrite
+    /// verdict (BEGIN) or state-tracking verdict (USE) cannot be honored
+    /// through PREPARE/EXECUTE, so those fail closed.
     async fn handle_stmt_prepare(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
             let err = build_err(1064, "42000", "dbshield: statement must be valid UTF-8");
@@ -396,9 +398,12 @@ impl Session {
                 &ClassifyCtx {
                     deny_tables: &self.deny_tables,
                     current_db: &self.current_db,
+                    max_rows: self.shared.settings.max_rows,
                 },
             ) {
-                Verdict::Allow(a) if a.forward_sql.is_some() || a.use_db.is_some() => {
+                Verdict::Allow(a)
+                    if a.use_db.is_some() || (a.forward_sql.is_some() && a.kind != "select") =>
+                {
                     Verdict::Reject {
                         kind: a.kind.to_string(),
                         reason: format!("{} is not preparable", a.kind),
@@ -429,7 +434,19 @@ impl Session {
             Verdict::Allow(a) => a,
         };
 
-        self.upstream.writer.write_payload(0, cmd).await?;
+        match &allowed.forward_sql {
+            Some(fwd) => {
+                // A LIMIT-injected SELECT: prepare the rewritten text, so the
+                // statement the server compiles is the one policy approved.
+                let mut cmd2 = Vec::with_capacity(1 + fwd.len());
+                cmd2.push(0x16);
+                cmd2.extend_from_slice(fwd.as_bytes());
+                self.upstream.writer.write_payload(0, &cmd2).await?;
+            }
+            None => {
+                self.upstream.writer.write_payload(0, cmd).await?;
+            }
+        }
         match self.relay_prepare_response().await {
             Ok(PrepareRelay::Prepared(head)) => {
                 self.stmts.insert(
@@ -443,6 +460,7 @@ impl Session {
                 );
                 let mut ev = self.event("prepare");
                 ev.sql = Some(sql);
+                ev.sql_forwarded = allowed.forward_sql.clone();
                 ev.kind = Some(allowed.kind.into());
                 ev.decision = Some("allow".into());
                 self.shared.audit.emit(ev);
@@ -451,6 +469,7 @@ impl Session {
             Ok(PrepareRelay::ServerErr(server_err)) => {
                 let mut ev = self.event("prepare");
                 ev.sql = Some(sql);
+                ev.sql_forwarded = allowed.forward_sql.clone();
                 ev.kind = Some(allowed.kind.into());
                 ev.decision = Some("allow".into());
                 ev.reason = Some(server_err);
@@ -1023,7 +1042,7 @@ mod tests {
 
         client.write_all(&packet(0, b"\x03SELECT 1")).await.unwrap();
         let fwd = read_packet(&mut up).await;
-        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        assert_eq!(&fwd[..], b"\x03SELECT 1 LIMIT 1000");
         // Upstream answers OK.
         up.write_all(&packet(1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]))
             .await
@@ -1509,6 +1528,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_unbounded_select_is_prepared_rewritten() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, b"\x16SELECT id FROM t"))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(&fwd[..], b"\x16SELECT id FROM t LIMIT 1000");
+        let head = [0x00u8, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let coldef = [0x03u8, b'd', b'e', b'f'];
+        let eof = [0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &head)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        assert_eq!(read_packet(&mut client).await, head.to_vec());
+        assert_eq!(read_packet(&mut client).await, coldef.to_vec());
+        assert_eq!(read_packet(&mut client).await, eof.to_vec());
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_begin_still_rejected_after_fence_relaxation() {
+        let (session, mut client, _up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client.write_all(&packet(0, b"\x16BEGIN")).await.unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("not preparable"));
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn stmt_prepare_relays_ok_head_and_metadata_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
@@ -1521,7 +1579,7 @@ mod tests {
             .await
             .unwrap();
         let fwd = read_packet(&mut up).await;
-        assert_eq!(&fwd[..], b"\x16SELECT id FROM t WHERE id > ?");
+        assert_eq!(&fwd[..], b"\x16SELECT id FROM t WHERE id > ? LIMIT 1000");
 
         // OK head: stmt_id=7, num_columns=1, num_params=1.
         let head = [0x00u8, 7, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
@@ -1680,7 +1738,7 @@ mod tests {
     async fn stmt_execute_cursor_flags_rejected() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         client
             .write_all(&packet(0, &execute_cmd(7, 0x01))) // READ_ONLY cursor
@@ -1706,7 +1764,7 @@ mod tests {
         let audit = crate::audit::spawn_writer(&path).await.unwrap();
         let (session, mut client, mut up) = harness_with_audit(audit.clone());
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         client
             .write_all(&packet(0, &execute_cmd(7, 0)))
@@ -1775,7 +1833,7 @@ mod tests {
     async fn stmt_close_relays_and_forgets_id() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         // CLOSE stmt 7: relayed verbatim, no response expected.
         let mut close = vec![0x19u8];
@@ -1811,7 +1869,7 @@ mod tests {
     async fn stmt_long_data_known_id_relays_and_session_continues() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         let mut long_data = vec![0x18u8];
         long_data.extend_from_slice(&7u32.to_le_bytes());
@@ -1846,7 +1904,7 @@ mod tests {
     async fn stmt_reset_known_id_relays_response() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         let mut reset = vec![0x1Au8];
         reset.extend_from_slice(&7u32.to_le_bytes());
@@ -1884,7 +1942,7 @@ mod tests {
     async fn stmt_fetch_rejected() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         // COM_STMT_FETCH is cursor-only; cursors are never permitted.
         let mut fetch = vec![0x1Cu8];
@@ -1903,7 +1961,7 @@ mod tests {
     async fn reset_connection_clears_prepared_statements() {
         let (session, mut client, mut up) = harness();
         let handle = tokio::spawn(session.run());
-        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t LIMIT 5").await;
 
         // COM_RESET_CONNECTION: scripted like the existing guard test.
         client.write_all(&packet(0, b"\x1F")).await.unwrap();
@@ -1951,7 +2009,7 @@ mod tests {
         upstream_resultset(&mut up, &["app", "v", "select 1"]).await;
         // …and only then the client's command.
         let fwd = read_packet(&mut up).await;
-        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        assert_eq!(&fwd[..], b"\x03SELECT 1 LIMIT 1000");
         upstream_ok(&mut up).await;
         assert_eq!(read_packet(&mut client).await[0], 0x00);
 
@@ -2222,7 +2280,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&q[1..]).contains("information_schema.VIEWS"));
         upstream_resultset(&mut up, &["d", "v", "select 1"]).await;
         let fwd = read_packet(&mut up).await;
-        assert_eq!(&fwd[..], b"\x03SELECT 1");
+        assert_eq!(&fwd[..], b"\x03SELECT 1 LIMIT 1000");
         upstream_ok(&mut up).await;
         assert_eq!(read_packet(&mut client).await[0], 0x00);
 
