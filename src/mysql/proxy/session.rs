@@ -36,9 +36,7 @@ struct Relayed {
 /// server confirmed, so the table is bounded by the server's own
 /// max_prepared_stmt_count.
 struct PreparedStmt {
-    #[allow(dead_code)] // read back from `stmts` starting in Task 3
     sql: String,
-    #[allow(dead_code)]
     kind: &'static str,
     #[allow(dead_code)] // consumed by M4/M5
     num_params: u16,
@@ -117,6 +115,7 @@ impl Session {
                 0x02 => self.handle_init_db(reply_seq, &cmd).await?,      // COM_INIT_DB
                 0x1F => self.handle_reset_connection(&cmd).await?,        // COM_RESET_CONNECTION
                 0x16 => self.handle_stmt_prepare(reply_seq, &cmd).await?, // COM_STMT_PREPARE
+                0x17 => self.handle_stmt_execute(reply_seq, &cmd).await?, // COM_STMT_EXECUTE
                 // COM_STMT_SEND_LONG_DATA / COM_STMT_CLOSE expect no server
                 // response; answering would desync the client. Tear down.
                 0x18 | 0x19 => {
@@ -455,6 +454,63 @@ impl Session {
             }
             remaining -= 1;
             self.client_w.forward(&p).await?;
+        }
+    }
+
+    /// COM_STMT_EXECUTE: `[0x17][stmt_id: u32][flags: u8][iteration: u32]…`.
+    /// The SQL was classified at PREPARE; execute is table lookup + relay.
+    /// Cursor flags are refused (cursors are never negotiated, so every
+    /// response is an immediate OK/ERR/resultset — binary rows start 0x00,
+    /// which is what keeps relay_response's EOF/ERR detection sound here).
+    async fn handle_stmt_execute(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
+        if cmd.len() < 10 {
+            bail!("malformed COM_STMT_EXECUTE ({} bytes)", cmd.len());
+        }
+        let stmt_id = u32::from_le_bytes(cmd[1..5].try_into().unwrap());
+        let flags = cmd[5];
+        let Some(stmt) = self.stmts.get(&stmt_id) else {
+            let mut ev = self.event("rejected");
+            ev.kind = Some("stmt_execute".into());
+            ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
+            self.shared.audit.emit(ev);
+            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            return Ok(());
+        };
+        let (sql, kind) = (stmt.sql.clone(), stmt.kind);
+        if flags != 0 {
+            let mut ev = self.event("rejected");
+            ev.sql = Some(sql);
+            ev.kind = Some("stmt_execute".into());
+            ev.reason = Some(format!("cursor flags {flags:#04x} are not permitted"));
+            self.shared.audit.emit(ev);
+            let err = build_err(1235, "42000", "dbshield: cursors are not permitted");
+            self.client_w.write_payload(reply_seq, &err).await?;
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        self.upstream.writer.write_payload(0, cmd).await?;
+        match self.relay_response().await {
+            Ok(relayed) => {
+                let mut ev = self.event("statement");
+                ev.sql = Some(sql);
+                ev.kind = Some(kind.into());
+                ev.decision = Some("allow".into());
+                ev.rows = Some(relayed.rows);
+                ev.duration_ms = Some(started.elapsed().as_millis() as u64);
+                self.shared.audit.emit(ev);
+                Ok(())
+            }
+            Err(e) => {
+                let mut ev = self.event("protocol_violation");
+                ev.sql = Some(sql);
+                ev.reason = Some(format!("{e:#}"));
+                self.shared.audit.emit(ev);
+                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let _ = self.client_w.write_payload(reply_seq, &err).await;
+                Err(e)
+            }
         }
     }
 
@@ -1315,6 +1371,152 @@ mod tests {
         assert_eq!(read_packet(&mut client).await, head.to_vec());
         assert_eq!(read_packet(&mut client).await, coldef.to_vec());
         assert_eq!(read_packet(&mut client).await, eof.to_vec());
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// Drives a scripted COM_STMT_PREPARE of `sql` (stmt_id 7, one column,
+    /// no params) through a running session and consumes the client-side
+    /// response, leaving the session ready for follow-up COM_STMT_* tests.
+    async fn prepare_scripted(client: &mut DuplexStream, up: &mut DuplexStream, sql: &str) {
+        let mut cmd = vec![0x16u8];
+        cmd.extend_from_slice(sql.as_bytes());
+        client.write_all(&packet(0, &cmd)).await.unwrap();
+        let fwd = read_packet(up).await;
+        assert_eq!(fwd[0], 0x16);
+        let head = [0x00u8, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let coldef = [0x03u8, b'd', b'e', b'f'];
+        let eof = [0xFEu8, 0, 0, 0x02, 0];
+        up.write_all(&packet(1, &head)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        assert_eq!(read_packet(client).await, head.to_vec());
+        assert_eq!(read_packet(client).await, coldef.to_vec());
+        assert_eq!(read_packet(client).await, eof.to_vec());
+    }
+
+    /// COM_STMT_EXECUTE for stmt_id 7, no cursor, iteration_count 1.
+    fn execute_cmd(stmt_id: u32, flags: u8) -> Vec<u8> {
+        let mut v = vec![0x17u8];
+        v.extend_from_slice(&stmt_id.to_le_bytes());
+        v.push(flags);
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v
+    }
+
+    #[tokio::test]
+    async fn stmt_execute_unknown_id_gets_synthetic_err() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+
+        client
+            .write_all(&packet(0, &execute_cmd(42, 0)))
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1243);
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "unknown-id execute leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_execute_cursor_flags_rejected() {
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0x01))) // READ_ONLY cursor
+            .await
+            .unwrap();
+        let err = read_packet(&mut client).await;
+        assert_eq!(err[0], 0xFF);
+        assert!(String::from_utf8_lossy(&err).contains("cursor"));
+
+        let mut probe = [0u8; 1];
+        let got =
+            tokio::time::timeout(std::time::Duration::from_millis(50), up.read(&mut probe)).await;
+        assert!(got.is_err(), "cursor execute leaked to upstream");
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stmt_execute_relays_binary_resultset_and_audits_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let (session, mut client, mut up) = harness_with_audit(audit.clone());
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SELECT id FROM t").await;
+
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0)))
+            .await
+            .unwrap();
+        let fwd = read_packet(&mut up).await;
+        assert_eq!(fwd, execute_cmd(7, 0));
+
+        let colcount = vec![0x01u8];
+        let coldef = vec![0x03u8, b'd', b'e', b'f'];
+        let eof = vec![0xFEu8, 0, 0, 0x02, 0];
+        // Binary rows: 0x00 header, NULL bitmap, then values — opaque to the
+        // relay; what matters is the 0x00 first byte.
+        let brow1 = vec![0x00u8, 0x00, 0x01, b'a'];
+        let brow2 = vec![0x00u8, 0x00, 0x01, b'b'];
+
+        up.write_all(&packet(1, &colcount)).await.unwrap();
+        up.write_all(&packet(2, &coldef)).await.unwrap();
+        up.write_all(&packet(3, &eof)).await.unwrap();
+        up.write_all(&packet(4, &brow1)).await.unwrap();
+        up.write_all(&packet(5, &brow2)).await.unwrap();
+        up.write_all(&packet(6, &eof)).await.unwrap();
+
+        assert_eq!(read_packet(&mut client).await, colcount);
+        assert_eq!(read_packet(&mut client).await, coldef);
+        assert_eq!(read_packet(&mut client).await, eof);
+        assert_eq!(read_packet(&mut client).await, brow1);
+        assert_eq!(read_packet(&mut client).await, brow2);
+        assert_eq!(read_packet(&mut client).await, eof);
+
+        client.write_all(&packet(0, b"\x01")).await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        audit.flush().await;
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let stmt = contents
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+            .find(|e| e.event == "statement")
+            .expect("an execute statement event was recorded");
+        assert_eq!(stmt.rows, Some(2));
+        assert_eq!(stmt.kind.as_deref(), Some("select"));
+        assert!(stmt.sql.as_deref().unwrap().contains("SELECT id FROM t"));
+    }
+
+    #[tokio::test]
+    async fn stmt_execute_ok_only_response_relays() {
+        // A prepared statement with no resultset (e.g. SET) answers a bare OK.
+        let (session, mut client, mut up) = harness();
+        let handle = tokio::spawn(session.run());
+        prepare_scripted(&mut client, &mut up, "SET autocommit = 1").await;
+
+        client
+            .write_all(&packet(0, &execute_cmd(7, 0)))
+            .await
+            .unwrap();
+        let _ = read_packet(&mut up).await;
+        upstream_ok(&mut up).await;
+        assert_eq!(read_packet(&mut client).await[0], 0x00);
 
         client.write_all(&packet(0, b"\x01")).await.unwrap();
         handle.await.unwrap().unwrap();
