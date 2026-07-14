@@ -496,8 +496,8 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded
-here; no new engine work starts until the MySQL parity plan (currently at M2
-of M6) is complete.
+here; the MySQL parity plan that gated this work is now complete (M1–M6), so
+these next-engine candidates are unblocked.
 
 - **Tier 0 — wire-compatible services on existing engines (do anytime).**
   Many hosted databases speak the PG or MySQL wire protocol verbatim; what

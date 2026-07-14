@@ -109,13 +109,9 @@ fn print_banner(settings: &config::Settings) {
         settings.upstream.user,
         settings.upstream.sslmode,
     );
-    let row_cap_note = match settings.engine {
-        config::Engine::Postgres => "",
-        config::Engine::MySql => " (mysql: M5)",
-    };
     println!(
-        "  policy       read-only (3 layers), row cap {}{}, timeout {:?}",
-        settings.max_rows, row_cap_note, settings.timeout
+        "  policy       read-only (3 layers), row cap {}, timeout {:?}",
+        settings.max_rows, settings.timeout
     );
     if settings.deny_tables.is_empty() {
         println!("  deny-tables  (none)");

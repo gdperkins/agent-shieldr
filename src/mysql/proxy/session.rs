@@ -1,8 +1,9 @@
 //! Per-connection session: strictly request-response (the classic protocol
 //! has no pipelining), so the state machine is "one command, one response
-//! set". Commands are allowlisted; COM_QUERY goes through the classifier.
-//! Anything outside the M1 surface gets a synthetic ERR (or a teardown where
-//! answering would desync the client — see command table in the spec).
+//! set". Commands are allowlisted; COM_QUERY and COM_STMT_PREPARE go through
+//! the classifier. Anything outside the allowlisted command surface gets a
+//! synthetic ERR (or a teardown where answering would desync the client —
+//! see the command table in the spec).
 
 use super::upstream::{self, Upstream};
 use super::Shared;
@@ -47,17 +48,14 @@ enum RowEncoding {
 }
 
 /// One server-side prepared statement this session prepared through policy.
-/// M4 (masking) extends this with column metadata; M5 (row caps) consumes
-/// `kind`. Entries exist only for statements the classifier allowed and the
-/// server confirmed, so the table is bounded by the server's own
-/// max_prepared_stmt_count.
+/// Records what a COM_STMT_EXECUTE needs from the statement classified at
+/// PREPARE time: the original `sql` (for audit) and its `kind`. Entries exist
+/// only for statements the classifier allowed and the server confirmed, so the
+/// table is bounded by the server's own max_prepared_stmt_count. Resultset
+/// column metadata is re-read from each EXECUTE response, not cached here.
 struct PreparedStmt {
     sql: String,
     kind: &'static str,
-    #[allow(dead_code)] // consumed by M4/M5
-    num_params: u16,
-    #[allow(dead_code)]
-    num_columns: u16,
 }
 
 /// Outcome of relaying a COM_STMT_PREPARE response.
@@ -559,8 +557,6 @@ impl Session {
                     PreparedStmt {
                         sql: sql.clone(),
                         kind: allowed.kind,
-                        num_params: head.num_params,
-                        num_columns: head.num_columns,
                     },
                 );
                 let mut ev = self.event("prepare");

@@ -666,7 +666,8 @@ before reading the next:
 | `COM_QUERY` (0x03) | classify → forward/rewrite/reject → relay resultset |
 | `COM_STMT_PREPARE` (0x16) | classified exactly like `COM_QUERY`; only a verbatim-forward or LIMIT-injected-SELECT verdict is preparable — a `BEGIN` rewrite or `USE` state-tracking verdict fails closed |
 | `COM_STMT_EXECUTE` (0x17) | stmt-id table lookup (classified once, at PREPARE); cursor flags refused; relays through the same row-relay/masking machinery as `COM_QUERY`, binary-encoded |
-| `COM_STMT_CLOSE` / `COM_STMT_RESET` / `COM_STMT_SEND_LONG_DATA` (0x19/0x1A/0x18) | stmt-id table lookup; unknown id tears the session down (no ERR response is possible without desyncing the client) |
+| `COM_STMT_CLOSE` / `COM_STMT_SEND_LONG_DATA` (0x19/0x18) | stmt-id table lookup; these owe no response, so an unknown id tears the session down (a synthetic ERR would desync the client) |
+| `COM_STMT_RESET` (0x1A) | stmt-id table lookup; a responding command, so an unknown id gets a synthetic ERR 1243 and the session continues |
 | `COM_INIT_DB` (0x02) | relayed; on success updates the session's tracked current database (deny-table qualification) |
 | `COM_RESET_CONNECTION` (0x1F) | relayed; re-applies and re-verifies the layer-2 guards (the command wipes upstream session variables) |
 | `COM_PING` (0x0E) | relayed |
