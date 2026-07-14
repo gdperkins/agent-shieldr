@@ -342,9 +342,6 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         if !masks.is_empty() {
             bail!("column masking for MySQL/MariaDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
         }
-        if !deny_tables.is_empty() {
-            bail!("--deny-table for MySQL/MariaDB is not implemented yet (spec milestone M2)");
-        }
         if allow_copy_to {
             bail!("--allow-copy-to is a PostgreSQL-only flag");
         }
@@ -866,13 +863,10 @@ mod tests {
     }
 
     #[test]
-    fn mysql_upstream_refuses_deny_tables() {
+    fn mysql_upstream_accepts_deny_tables() {
         let (_dir, args) = mysql_fence_args(|a| a.deny_table = vec!["payments".into()]);
-        let err = resolve(&args).unwrap_err();
-        assert!(
-            err.to_string().contains("M2"),
-            "expected error to mention M2, got: {err}"
-        );
+        let settings = resolve(&args).expect("deny-tables are delivered in M2");
+        assert_eq!(settings.deny_tables, vec!["payments"]);
     }
 
     #[test]

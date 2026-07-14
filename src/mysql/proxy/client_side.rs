@@ -56,7 +56,7 @@ pub async fn serve_connection(
     let hello = build_server_handshake(&shared.server.version, thread_id, &salt, advertised);
     writer.write_payload(0, &hello).await?;
 
-    let (resp_seq, resp) = match reader.next_payload().await? {
+    let (reply_seq, resp) = match reader.next_payload().await? {
         Some(p) => p,
         None => return Ok(()), // client probed and left
     };
@@ -64,13 +64,13 @@ pub async fn serve_connection(
         Ok(c) => c,
         Err(e) => {
             let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
-            let _ = writer.write_payload(resp_seq.wrapping_add(1), &err).await;
+            let _ = writer.write_payload(reply_seq, &err).await;
             bail!(e);
         }
     };
     let effective = client_caps & advertised;
     writer
-        .write_payload(resp_seq.wrapping_add(1), &build_handshake_ok())
+        .write_payload(reply_seq, &build_handshake_ok())
         .await?;
 
     // Per-connection upstream, pinned to the same effective capability set.
@@ -87,13 +87,9 @@ pub async fn serve_connection(
             bail!(e);
         }
     };
-    up.apply_guards(shared.settings.timeout).await?;
-    if let Err(e) = up.verify_guards().await {
-        let mut ev = AuditEvent::base(&session_id, "guard_verification_failed");
-        ev.client_addr = Some(peer.to_string());
-        ev.reason = Some(format!("{e:#}"));
-        ev.engine = Some(shared.server.flavor.as_str().into());
-        shared.audit.emit(ev);
+    if let Err(e) =
+        super::setup_guards(&mut up, &shared, &session_id, Some(&peer.to_string())).await
+    {
         let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
         let _ = writer.write_payload(0, &err).await;
         bail!(e);

@@ -204,6 +204,9 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **M1 classifier is SELECT-only.** SET/USE/SHOW/transaction-control arrive
   with the full allowlist in M2; until then they are rejected (false-restrictive
   by design).
+  *(Superseded in M2: the full allowlist — SHOW, USE, SET allowlist,
+  transaction control, EXPLAIN — landed with deny-tables and the function
+  blocklist; see "MySQL engine (M2)".)*
 - **The classifier walks the full query tree to enforce read-only-ness of
   every nested query body — locking clauses, `SELECT ... INTO`, and DML in
   CTE/subquery positions**, not just the top-level query, via a sqlparser
@@ -263,6 +266,76 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   installs the `aws-lc-rs` provider explicitly (once, via `std::sync::Once`)
   before starting any container. This never affects the production binary —
   `testcontainers` is a dev-dependency, absent from the `[[bin]]` build.
+
+## MySQL engine (M2)
+
+- **SET allowlist** (spec §"Read-only: three layers"): `SET NAMES` and the
+  `character_set_*`/`collation_*` families gated to ASCII-transparent
+  charsets (utf8/utf8mb3/utf8mb4/ascii/latin1/binary) — a non-transparent
+  multibyte charset could make query bytes parse differently on the server
+  than in the UTF-8-reading classifier; `time_zone` (literal values only);
+  `autocommit` (boolean literals only). Everything else rejected, notably:
+  `sql_mode` (ANSI_QUOTES / PIPES_AS_CONCAT change server-side SQL parsing —
+  a classifier/server-disagreement smuggling vector), the guard variables
+  (`transaction_read_only`, `tx_read_only`, `max_execution_time`,
+  `max_statement_time`, `sql_log_bin`), every `SET GLOBAL`/`@@global`, user
+  variables (`SET @v = …` is writable session state; its value can embed a
+  subquery), `SET NAMES DEFAULT` (server default charset unknowable),
+  `SET TRANSACTION` (isolation churn; not needed by drivers for reads).
+- **`BEGIN`/`START TRANSACTION` is force-rewritten to
+  `START TRANSACTION READ ONLY`** (layer-1 independence from the layer-2
+  session guard). Explicit `READ WRITE` is rejected, not rewritten — the
+  client stated write intent. `COMMIT AND CHAIN` is allowed: the chained
+  transaction inherits the access mode of the committed one (MySQL manual),
+  and layer 2 pins the session read-only regardless.
+- **All SHOW forms are allowed** (spec: "SHOW …"), including sqlparser's
+  `ShowVariable` catch-all (SHOW ENGINES/WARNINGS/GRANTS/…) and
+  SHOW PROCESSLIST — read-only metadata by construction on MySQL/MariaDB;
+  the restricted-role documentation covers information exposure.
+- **EXPLAIN policy mirrors the PG engine**: `EXPLAIN ANALYZE` executes, so
+  its inner statement must be a pure-read SELECT; plain `EXPLAIN` (any inner
+  statement, including DML) never executes on MySQL and is allowed with
+  deny-tables and the function blocklist still enforced on the inner AST.
+  MariaDB's `ANALYZE SELECT` syntax does not parse (sqlparser gap) and is
+  therefore rejected — use `EXPLAIN`; false-restrictive by design.
+- **USE accepts exactly one database identifier**; multi-part or exotic USE
+  forms (CATALOG/WAREHOUSE/ROLE…) are rejected.
+- **Function blocklist** (spec list + one same-family addition): `LOAD_FILE`,
+  the advisory-lock family (`GET_LOCK`/`RELEASE_LOCK`/`RELEASE_ALL_LOCKS`/
+  `IS_FREE_LOCK`/`IS_USED_LOCK`), `SLEEP` **and `BENCHMARK`** (same
+  time-burner family, deny-by-default addition), `MASTER_POS_WAIT`/
+  `SOURCE_POS_WAIT`, `SETVAL`/`NEXTVAL` (MariaDB sequences),
+  `LAST_INSERT_ID(expr)` (with-argument form only — it writes session state;
+  the no-arg form is a read). Enforced by the visitor in every expression
+  position (WHERE/ORDER BY/HAVING/LIMIT/OFFSET/subqueries/CTEs/EXPLAIN inner
+  statements) and on table-valued functions in FROM. `@var := …` is rejected
+  anywhere (session-state write). Unknown UDFs cannot be blocklisted — writes
+  through them are stopped by layer 2, reads by the documented restricted
+  role (spec layer 3).
+- **Deny-tables qualify unqualified references with the session's tracked
+  current database** (initial = configured database, updated by USE and
+  COM_INIT_DB on server-confirmed success). A qualified rule (`app.payments`)
+  therefore does not fire in other databases; an unqualified rule
+  (`payments`) fires everywhere. A CTE named like a denied table
+  false-positives (rejected) — false-restrictive, same as the PG engine's
+  RangeVar behavior. `SHOW CREATE TABLE`'s object name is deny-checked
+  explicitly (sqlparser does not visit it as a relation — verified).
+- **COM_RESET_CONNECTION answers the client only after layer 2 is restored
+  and read-back-verified** (a guard failure tears the session down — the
+  `DISCARD ALL` posture ported). The tracked current database is re-synced
+  from the server (`SELECT DATABASE()`) instead of trusting reset semantics
+  across MySQL/MariaDB versions: a wrong assumption in either direction
+  could mis-qualify unqualified names for deny-table matching (fail-open).
+  `COM_INIT_DB` is relayed and updates tracking only on server-confirmed OK.
+- **The MySQL preflight probe detects connection multiplexing** the way the
+  PG probe detects transaction pooling: apply the guards on the preflight
+  connection, then read `@@session` guard values and `CONNECTION_ID()` back
+  across N statements while a churn connection competes for backends. On a
+  pinned connection these are constant by definition → no false positives;
+  false negatives possible (idle pool), which is why the per-session guard
+  read-back stays. Churn-connection failure degrades the probe rather than
+  refusing (max_connections pressure is legitimate); probe-connection errors
+  fail closed.
 
 ## Dependencies
 
