@@ -204,6 +204,9 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **M1 classifier is SELECT-only.** SET/USE/SHOW/transaction-control arrive
   with the full allowlist in M2; until then they are rejected (false-restrictive
   by design).
+  *(Superseded in M2: the full allowlist — SHOW, USE, SET allowlist,
+  transaction control, EXPLAIN — landed with deny-tables and the function
+  blocklist; see "MySQL engine (M2)".)*
 - **The classifier walks the full query tree to enforce read-only-ness of
   every nested query body — locking clauses, `SELECT ... INTO`, and DML in
   CTE/subquery positions**, not just the top-level query, via a sqlparser

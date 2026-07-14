@@ -58,9 +58,10 @@ Per-engine stacks under `src/pg/` (PostgreSQL) and `src/mysql/` (MySQL/MariaDB),
 selected by the upstream URL scheme in `main.rs`. `src/pg/proxy/` connection
 lifecycle + session state machine; `src/pg/policy/` classify + rewrite (pg_query);
 `src/pg/masking/` rules, catalog OID map, DataRow rewrite. `src/mysql/` mirrors it:
-`packets.rs` framing, `classify.rs` (sqlparser SELECT-only allowlist), `proxy/`
-upstream auth + client handshake + session relay. Engine-agnostic layers stay at
-the crate root: `src/net.rs` shared TLS connector + stream types; `src/audit/`
+`packets.rs` framing, `classify.rs` (sqlparser allowlist: SELECT/SHOW/EXPLAIN/
+USE/SET/transactions, function blocklist, deny-tables), `proxy/` upstream auth
++ client handshake + session relay. Engine-agnostic layers stay at the crate
+root: `src/net.rs` shared TLS connector + stream types; `src/audit/`
 JSONL writer + `dbshield log` viewer; `src/config.rs` TOML + flags + profiles +
 engine detection. `src/lib.rs` exposes the crate so integration tests can drive
 the proxy in-process.
