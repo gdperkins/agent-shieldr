@@ -8,3 +8,4 @@ pub mod classify;
 pub mod columns;
 pub mod packets;
 pub mod proxy;
+pub mod resultset;
