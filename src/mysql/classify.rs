@@ -123,7 +123,10 @@ fn classify_statement(stmt: &Statement, ctx: &ClassifyCtx) -> Verdict {
         // mirroring the PG engine's split. Deparse via Display; placeholders
         // survive unchanged.
         Statement::Query(q) => {
-            if q.limit_clause.is_none() {
+            // `FETCH FIRST n ROWS ONLY` lives in `Query.fetch`, not
+            // `limit_clause` — it already bounds the query, and injecting a
+            // LIMIT beside it is a syntax error on MariaDB.
+            if q.limit_clause.is_none() && q.fetch.is_none() {
                 let mut q2 = q.clone();
                 q2.limit_clause = Some(LimitClause::LimitOffset {
                     limit: Some(Expr::value(Value::Number(ctx.max_rows.to_string(), false))),

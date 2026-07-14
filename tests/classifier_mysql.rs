@@ -103,6 +103,9 @@ fn bounded_selects_and_non_selects_are_not_rewritten() {
         "SELECT id FROM users LIMIT 5, 10",
         "SELECT id FROM users LIMIT 10 OFFSET 20",
         "SELECT id FROM users WHERE id > ? LIMIT ?",
+        // FETCH FIRST bounds via Query.fetch, not limit_clause; injecting a
+        // LIMIT beside it is a MariaDB syntax error.
+        "SELECT id FROM users FETCH FIRST 5 ROWS ONLY",
     ] {
         assert_eq!(allowed(sql).forward_sql, None, "{sql}");
     }
