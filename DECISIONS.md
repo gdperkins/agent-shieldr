@@ -388,8 +388,10 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   parsed with sqlparser and plain-column outputs mapped to base columns,
   chased transitively through view-on-view up to 4 hops. Expression
   outputs, unparseable definitions, and over-deep chases fall back to
-  matching the column's alias NAME against the rules (`masked_by_name`) —
-  never left unexamined (fail closed).
+  matching the column's alias NAME — and, when the wire carries one, its
+  real `org_name` (an alias must not dodge a `*.column` rule; strictly
+  mask-tightening) — against the rules (`masked_by_name`), never left
+  unexamined (fail closed).
 - **Unknown relations refresh the catalog BETWEEN commands.** A resultset
   referencing a relation the snapshot doesn't know is masked by-name (fail
   closed) and flags a re-snapshot that runs before the next command is

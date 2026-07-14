@@ -336,9 +336,15 @@ pub fn resolve_mysql_masks(
         }
 
         let hit = if by_name {
+            // Match the alias AND (when the wire carries it) the real column
+            // name — an unknown relation's `SELECT ssn AS x` must not dodge a
+            // `*.ssn` rule. Strictly mask-tightening: it can only add masks.
             rules
                 .iter()
-                .find(|r| r.matches_field_name(&c.name))
+                .find(|r| {
+                    r.matches_field_name(&c.name)
+                        || (!c.org_name.is_empty() && r.matches_field_name(&c.org_name))
+                })
                 .map(|r| (r.strategy, c.name.clone(), true))
         } else {
             let (s, t, col) = resolved.as_ref().unwrap();
@@ -567,6 +573,23 @@ mod tests {
         let r = resolve_mysql_masks(&unknown, &cat, &rules, "app");
         assert!(r.saw_unknown_relation);
         assert!(r.set.unwrap().slots[0].by_name);
+
+        // An alias on an unknown relation must not dodge the rule: the wire's
+        // org_name still matches (`SELECT ssn AS x FROM t2`).
+        let aliased = [col(
+            "app",
+            "t2",
+            "t2",
+            "x",
+            "ssn",
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+            45,
+        )];
+        let r = resolve_mysql_masks(&aliased, &cat, &rules, "app");
+        assert!(r.saw_unknown_relation);
+        let set = r.set.expect("org_name match must mask the aliased column");
+        assert_eq!(set.vec[0], Some(Strategy::Partial));
+        assert!(set.slots[0].by_name);
     }
 
     #[test]
