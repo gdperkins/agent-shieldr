@@ -402,3 +402,38 @@ fn max_time_ms_not_injected_where_unsupported() {
         }
     }
 }
+
+#[test]
+fn list_collections_filter_drops_denied() {
+    use dbshield::mongo::documents::filter_list_collections;
+    let reply = doc! {
+        "cursor": {
+            "id": 0i64,
+            "ns": "app.$cmd.listCollections",
+            "firstBatch": [
+                {"name": "users", "type": "collection"},
+                {"name": "payments", "type": "collection"},
+                {"name": "orders", "type": "collection"},
+            ],
+        },
+        "ok": 1.0,
+    };
+    let deny = vec![DenyTable::parse("payments")];
+    let filtered = filter_list_collections(&reply, "app", &deny).expect("payments removed");
+    let batch = filtered
+        .get_document("cursor")
+        .unwrap()
+        .get_array("firstBatch")
+        .unwrap();
+    let names: Vec<&str> = batch
+        .iter()
+        .filter_map(|b| b.as_document()?.get_str("name").ok())
+        .collect();
+    assert_eq!(names, vec!["users", "orders"]);
+
+    // Nothing denied → None (forward verbatim).
+    assert!(filter_list_collections(&reply, "app", &[]).is_none());
+    // A qualified rule in another db does not filter here.
+    let deny_other = vec![DenyTable::parse("other.payments")];
+    assert!(filter_list_collections(&reply, "app", &deny_other).is_none());
+}

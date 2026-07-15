@@ -8,6 +8,7 @@ use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mongo::classify::{classify, Verdict};
+use crate::mongo::documents::filter_list_collections;
 use crate::mongo::wire::{
     build_error_doc, build_op_msg, build_op_reply, parse_op_msg, parse_op_query_handshake,
     sanitize_for_upstream, Message, MessageReader, MessageWriter, FLAG_MORE_TO_COME, OP_MSG,
@@ -202,6 +203,28 @@ impl Session {
         if reply.op_code == OP_MSG && reply_flags & FLAG_MORE_TO_COME != 0 {
             self.audit_violation("upstream reply with moreToCome (exhaust never negotiated)");
             bail!("upstream reply with moreToCome");
+        }
+        // Deny-collections: hide denied collections from listCollections
+        // output. A separate reply-side rewrite from the request-side
+        // maxTimeMS injection above — both may apply to one command.
+        if command == "listCollections" && !self.shared.deny.is_empty() {
+            if let Ok(parsed_reply) = parse_op_msg(&reply) {
+                if let Some(filtered) =
+                    filter_list_collections(&parsed_reply.doc, db, &self.shared.deny)
+                {
+                    let frame = build_op_msg(0, msg.request_id, &filtered);
+                    self.writer.write_frame(&frame).await?;
+                    self.audit_statement(
+                        command,
+                        db,
+                        doc,
+                        decision,
+                        None,
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return Ok(());
+                }
+            }
         }
         self.writer.forward(&reply).await?;
         self.audit_statement(
