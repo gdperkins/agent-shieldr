@@ -1212,11 +1212,16 @@ Append to `DECISIONS.md` under a new `## MongoDB engine (M2)` heading:
   an unknown stage fails closed. A pipeline element that is not a
   single-key document is rejected.
 - **`maxTimeMS` is injected/clamped on time-bounded reads** (find, aggregate,
-  count, distinct, getMore, list*/*Stats, explain) — the per-command
+  count, distinct, list*/*Stats, explain) — the per-command
   statement-timeout analog, since MongoDB has no session-level timeout. A
   client value at or under the bound is forwarded unchanged; a larger value
   or absence triggers a rewrite (audited `rewritten`). This is the engine's
   first request re-encode; result-set frames still stream verbatim.
+  **`getMore` is deliberately excluded** — MongoDB rejects `maxTimeMS` on a
+  getMore for a non-awaitData cursor (`BadValue`), and the engine rejects all
+  awaitData/tailable cursors, so injecting it would break every paginated
+  read. (Caught by the M2 integration suite; the originating find/aggregate's
+  `maxTimeMS` plus the server cursor timeout bound the operation instead.)
 - **`explain` classifies its inner command** (find/count/distinct/aggregate
   only) as if top-level — deny-collections and the stage allowlist apply to
   the inner command, and plain explain of a write/DDL/unknown inner command
