@@ -1,0 +1,310 @@
+//! M1 integration tests against real MongoDB 7.0 and 8.0 (testcontainers,
+//! auth enabled). The official mongodb driver is the client. Every test runs
+//! against both images.
+
+use dbshield::audit::AuditEvent;
+use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
+use dbshield::{audit, mongo};
+use mongodb::bson::doc;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{GenericImage, ImageExt};
+
+const TAGS: &[&str] = &["7.0", "8.0"];
+
+struct TestEnv {
+    _container: testcontainers::ContainerAsync<GenericImage>,
+    db_port: u16,
+    proxy_addr: SocketAddr,
+    audit_path: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
+/// Root client straight to the container (bypasses the proxy) for seeding
+/// and user management.
+async fn root_client(db_port: u16) -> mongodb::Client {
+    let uri = format!("mongodb://root:shield@127.0.0.1:{db_port}/?authSource=admin");
+    mongodb::Client::with_uri_str(&uri).await.unwrap()
+}
+
+/// Starts a container, creates the read-only proxy user + seed data, binds
+/// the proxy in-process. `mutate` adjusts Settings (e.g. layer1_enforce).
+async fn start_env(tag: &str, mutate: impl FnOnce(&mut Settings)) -> TestEnv {
+    ensure_crypto_provider();
+    let container = GenericImage::new("mongo", tag)
+        .with_exposed_port(27017.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Waiting for connections"))
+        .with_env_var("MONGO_INITDB_ROOT_USERNAME", "root")
+        .with_env_var("MONGO_INITDB_ROOT_PASSWORD", "shield")
+        .start()
+        .await
+        .expect("starting mongo container (is Docker running? image pre-pulled?)");
+    let db_port = container.get_host_port_ipv4(27017).await.unwrap();
+
+    // The image restarts mongod during init; retry until auth works.
+    let root = root_client(db_port).await;
+    for attempt in 0.. {
+        match root.database("admin").run_command(doc! {"ping": 1}).await {
+            Ok(_) => break,
+            Err(_) if attempt < 50 => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await
+            }
+            Err(e) => panic!("mongo container never became ready: {e}"),
+        }
+    }
+
+    // Read-only proxy user + seed documents.
+    root.database("admin")
+        .run_command(doc! {
+            "createUser": "shield_ro", "pwd": "ro_pw",
+            "roles": [{"role": "read", "db": "app"}],
+        })
+        .await
+        .expect("createUser");
+    let users = root
+        .database("app")
+        .collection::<mongodb::bson::Document>("users");
+    users
+        .insert_many((0..250i32).map(|i| doc! {"i": i, "email": format!("u{i}@x.com")}))
+        .await
+        .expect("seeding");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let audit_path = tmp.path().join("audit.jsonl");
+    let mut settings = Settings {
+        engine: Engine::MongoDb,
+        upstream: UpstreamConfig {
+            host: "127.0.0.1".into(),
+            port: db_port,
+            user: "shield_ro".into(),
+            password: "ro_pw".into(),
+            database: "app".into(),
+            auth_database: Some("admin".into()),
+            sslmode: SslMode::Disable,
+        },
+        listen: "127.0.0.1:0".parse().unwrap(),
+        allow_remote: false,
+        max_rows: 1000,
+        timeout: std::time::Duration::from_secs(15),
+        deny_tables: vec![],
+        masks: vec![],
+        audit_path: audit_path.clone(),
+        allow_copy_to: false,
+        layer1_enforce: true,
+        probe_iterations: 1,
+    };
+    mutate(&mut settings);
+
+    let audit_handle = audit::spawn_writer(&settings.audit_path).await.unwrap();
+    let proxy = mongo::proxy::Proxy::bind(settings, audit_handle)
+        .await
+        .expect("proxy bind (preflight)");
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+
+    TestEnv {
+        _container: container,
+        db_port,
+        proxy_addr,
+        audit_path,
+        _tmp: tmp,
+    }
+}
+
+/// Agent connection through the proxy: no credentials, direct connection
+/// (the proxy presents as a standalone server).
+async fn through_proxy(env: &TestEnv) -> mongodb::Client {
+    let uri = format!(
+        "mongodb://127.0.0.1:{}/app?directConnection=true",
+        env.proxy_addr.port()
+    );
+    mongodb::Client::with_uri_str(&uri).await.unwrap()
+}
+
+async fn read_audit(env: &TestEnv) -> Vec<AuditEvent> {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    std::fs::read_to_string(&env.audit_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Sends one OP_MSG command frame over a fresh raw TCP connection to the
+/// proxy and returns the reply document, bypassing the official driver's
+/// connection pool entirely.
+///
+/// Only `layer2_alone_blocks_writes` needs this. With `layer1_enforce=false`
+/// the classifier — including its "hello is answered locally, never
+/// relayed" special case — is bypassed wholesale (this is a test-only knob;
+/// production always enforces layer 1). A real `mongodb::Client` opens a
+/// second physical connection for the operation itself (distinct from its
+/// background monitor connection); that connection's own legitimate
+/// handshake hello (carrying client metadata, as the protocol requires on a
+/// connection's first hello) then gets relayed upstream instead of
+/// intercepted, landing as the *second* hello on the upstream socket dbshield
+/// already handshook internally during its own lazy dial — which real
+/// MongoDB rejects with error 186 (`ClientMetadataCannotBeMutated`). That
+/// collision is purely an artifact of disabling layer 1's hello interception
+/// for this one test; driving the wire directly sidesteps it while still
+/// exercising the real proxy and real upstream server end-to-end (the
+/// assertion below only ever passes if the upstream SERVER itself refuses
+/// the write).
+async fn raw_command(env: &TestEnv, cmd: mongodb::bson::Document) -> mongodb::bson::Document {
+    use dbshield::mongo::wire::{build_op_msg, parse_op_msg, MessageReader, MessageWriter};
+    let stream = tokio::net::TcpStream::connect(env.proxy_addr)
+        .await
+        .unwrap();
+    let (r, w) = tokio::io::split(stream);
+    let mut reader = MessageReader::new(r);
+    let mut writer = MessageWriter::new(w);
+    writer.write_frame(&build_op_msg(1, 0, &cmd)).await.unwrap();
+    let reply = reader
+        .next_message(dbshield::mongo::wire::DEFAULT_MAX_MESSAGE_LEN)
+        .await
+        .unwrap()
+        .expect("a reply");
+    parse_op_msg(&reply).unwrap().doc
+}
+
+#[tokio::test]
+async fn finds_work_and_writes_are_rejected_by_layer1() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let client = through_proxy(&env).await;
+        let users = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users");
+
+        // Reads, including getMore batching (250 docs > the 101 first batch).
+        let mut cursor = users.find(doc! {}).batch_size(50).await.expect("find");
+        let mut n = 0;
+        use futures_util::StreamExt;
+        while let Some(d) = cursor.next().await {
+            d.expect("cursor doc");
+            n += 1;
+        }
+        assert_eq!(n, 250, "[{tag}] all seeded docs via find+getMore");
+
+        // A write is rejected with the synthetic Unauthorized error.
+        let err = users.insert_one(doc! {"i": -1}).await.unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("dbshield"), "[{tag}] got: {msg}");
+        // (count through the proxy is M2 scope — assert via a direct root
+        // connection that the document never landed.)
+        let root = root_client(env.db_port).await;
+        let direct = root
+            .database("app")
+            .collection::<mongodb::bson::Document>("users");
+        assert_eq!(direct.count_documents(doc! {"i": -1}).await.unwrap(), 0);
+
+        let events = read_audit(&env).await;
+        assert!(events
+            .iter()
+            .any(|e| e.decision.as_deref() == Some("rejected")
+                && e.kind.as_deref() == Some("insert")));
+        assert!(events
+            .iter()
+            .any(|e| e.decision.as_deref() == Some("allowed")
+                && e.kind.as_deref() == Some("find")
+                && e.engine.as_deref() == Some("mongodb")));
+    }
+}
+
+#[tokio::test]
+async fn layer2_alone_blocks_writes() {
+    // The layer1_enforce=false proof: the classifier is bypassed, the write
+    // reaches the server, and the read-role user cannot perform it. Driven
+    // over a raw wire connection (see `raw_command`'s doc comment for why the
+    // official driver can't be used for this specific probe).
+    for tag in TAGS {
+        let env = start_env(tag, |s| s.layer1_enforce = false).await;
+        let reply = raw_command(
+            &env,
+            doc! {"insert": "users", "documents": [{"i": -2}], "$db": "app"},
+        )
+        .await;
+        let ok = reply.get_f64("ok").unwrap_or(1.0);
+        assert_eq!(ok, 0.0, "[{tag}] expected the write to fail, got {reply:?}");
+        let errmsg = reply.get_str("errmsg").unwrap_or("");
+        assert!(
+            errmsg.contains("not authorized") || errmsg.contains("Unauthorized"),
+            "[{tag}] the SERVER must refuse (layer 2), got: {reply:?}"
+        );
+        let root = root_client(env.db_port).await;
+        let direct = root
+            .database("app")
+            .collection::<mongodb::bson::Document>("users");
+        assert_eq!(direct.count_documents(doc! {"i": -2}).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn preflight_refuses_write_capable_upstream_user() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await; // brings up the container
+        let settings = Settings {
+            engine: Engine::MongoDb,
+            upstream: UpstreamConfig {
+                host: "127.0.0.1".into(),
+                port: env.db_port,
+                user: "root".into(),
+                password: "shield".into(),
+                database: "app".into(),
+                auth_database: Some("admin".into()),
+                sslmode: SslMode::Disable,
+            },
+            listen: "127.0.0.1:0".parse().unwrap(),
+            allow_remote: false,
+            max_rows: 1000,
+            timeout: std::time::Duration::from_secs(15),
+            deny_tables: vec![],
+            masks: vec![],
+            audit_path: "/dev/null".into(),
+            allow_copy_to: false,
+            layer1_enforce: true,
+            probe_iterations: 1,
+        };
+        // `.err().unwrap()` rather than `.unwrap_err()`/`.expect_err()`: `Proxy`
+        // (the Ok type) doesn't implement `Debug`, which both require.
+        let err = mongo::proxy::Proxy::bind(settings, audit::AuditHandle::disabled())
+            .await
+            .err()
+            .expect("root must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("read-only"), "[{tag}] got: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn m2_scope_reads_and_js_operators_are_rejected() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let client = through_proxy(&env).await;
+        let db = client.database("app");
+        // aggregate is M2 scope: rejected today, never silently misbehaving.
+        let err = db
+            .run_command(doc! {"aggregate": "users", "pipeline": [], "cursor": {}})
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
+        // $where in an allowed command is rejected by the deny-walk.
+        let err = db
+            .run_command(doc! {"find": "users", "filter": {"$where": "true"}})
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("$where"), "[{tag}]");
+    }
+}

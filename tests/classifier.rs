@@ -14,6 +14,7 @@ fn settings() -> Settings {
             user: "u".into(),
             password: "p".into(),
             database: "db".into(),
+            auth_database: None,
             sslmode: SslMode::Disable,
         },
         listen: "127.0.0.1:0".parse().unwrap(),

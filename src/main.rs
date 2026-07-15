@@ -39,6 +39,7 @@ async fn run(args: RunArgs) -> Result<()> {
     let scheme = match settings.engine {
         config::Engine::Postgres => "postgres",
         config::Engine::MySql => "mysql",
+        config::Engine::MongoDb => "mongodb",
     };
 
     print_banner(&settings);
@@ -56,6 +57,16 @@ async fn run(args: RunArgs) -> Result<()> {
         }
         config::Engine::MySql => {
             let proxy = dbshield::mysql::proxy::Proxy::bind(settings, audit).await?;
+            let addr = proxy.local_addr()?;
+            print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
+            let result = proxy.run_until(shutdown_signal()).await;
+            // Drain buffered audit events to disk before exiting, so a graceful
+            // shutdown never loses the tail of the audit trail.
+            audit_drain.flush().await;
+            result
+        }
+        config::Engine::MongoDb => {
+            let proxy = dbshield::mongo::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             let result = proxy.run_until(shutdown_signal()).await;
@@ -231,6 +242,23 @@ async fn check(args: CheckArgs) -> Result<()> {
                 }
                 None => println!("✓ no transaction pooling detected (best-effort probe)"),
             }
+            println!("all checks passed");
+            Ok(())
+        }
+        config::Engine::MongoDb => {
+            println!(
+                "connecting to {}:{}/{} as {} ...",
+                cfg.host, cfg.port, cfg.database, cfg.user
+            );
+            let snapshot = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+                .await
+                .context("MongoDB preflight failed")?;
+            println!("✓ connected + authenticated (SCRAM)");
+            println!(
+                "✓ server {} (wire version {})",
+                snapshot.version, snapshot.max_wire
+            );
+            println!("✓ upstream user verified read-only (privilege allowlist)");
             println!("all checks passed");
             Ok(())
         }

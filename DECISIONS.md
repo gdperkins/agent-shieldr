@@ -493,6 +493,59 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 
 **MySQL/MariaDB parity project complete (M1–M6).**
 
+## MongoDB engine (M1)
+
+- **Classification is a command-name allowlist over BSON — no parser
+  dependency.** The command is the first key of the OP_MSG kind-0 document;
+  unknown or future command names reject (fail closed). The `bson` crate is
+  the codec (the `postgres-protocol`/`mysql_common` analog — not a client);
+  the data path relays raw frames. (Spec: 2026-07-15 design, Decisions §4.)
+- **The JavaScript deny-walk, transaction-field rejection, and tailable
+  rejection ship in M1**, not M2: `find` is allowed in M1, and `$where` in a
+  find filter is a server-side JavaScript escape hatch — the classifier walks
+  every key at every depth of every command document before allowing it.
+- **M1 allowlist is find/getMore + protocol commands** (hello/isMaster
+  proxy-answered; ping/buildInfo/endSessions relayed). aggregate, count,
+  distinct, listCollections/listIndexes/listDatabases, explain, dbStats,
+  collStats, killCursors arrive with the full allowlist in M2; until then
+  they are rejected (false-restrictive by design).
+- **SCRAM is hand-assembled from RustCrypto primitives** (`hmac`, `pbkdf2`,
+  `md-5` new; `sha1`/`sha2`/`base64`/`stringprep` already in-tree) rather
+  than a scram crate: MongoDB needs both SHA-1 and SHA-256 mechanisms, the
+  SHA-1 variant uses MongoDB's `md5(user:mongo:password)` credential rule no
+  generic crate implements, and the PG engine's SCRAM (postgres-protocol) is
+  PG-flavored. Verified against the RFC 5802/7677 test vectors in unit tests.
+- **`crc32c` validates OP_MSG checksums** before they are stripped;
+  validate-then-strip (not reject) because conforming drivers may send
+  checksums and dbshield rewrites frames in later milestones anyway.
+- **The privilege verifier is an allowlist of action names** (`READ_ACTIONS`),
+  not a write-action blocklist: an action name the list does not know refuses
+  startup, so a future server's new write-capable action fails closed. The
+  cost is false refusals when MongoDB adds benign read actions to the `read`
+  role — the error names the action, and adding it is a deliberate one-line
+  change. `changeStream` is in the allowlist (the built-in `read` role grants
+  it) even though the classifier rejects `$changeStream` — holding the
+  privilege is harmless; exercising it is what's blocked.
+- **Upstream wire-version floor 17** (MongoDB 6.0-era protocol): below it,
+  refuse; 17–20 warn (DocumentDB-class documented-compatible targets);
+  tested targets are 21 (7.0) and 25 (8.0).
+- **Test-only additions**: the official `mongodb` Rust driver as the
+  integration client (the `tokio-postgres`/`mysql_async` analog — never on
+  the data path), testcontainers `GenericImage` `mongo:7.0` + `mongo:8.0`
+  started with root credentials so the image enables `--auth`, exercising
+  SCRAM and the privilege preflight for real. The driver links `rustls`;
+  the existing `ensure_crypto_provider` pattern from the MySQL suite
+  resolves the dual-crypto-backend panic.
+- **CI runs the full four-database matrix** (`postgres:16-alpine` +
+  `mysql:8.0` + `mariadb:10.6` + `mongo:7.0` + `mongo:8.0`): the MongoDB
+  classifier and integration suites are wired into `.github/workflows/ci.yml`
+  (image pre-pull + `cargo test --test classifier_mongo` +
+  `--test integration_mongo`), so the layer-1 allowlist and the real-server
+  two-layer write-block proofs run in the gate, not just under `just test`
+  locally. `mongodb` is a dev-dependency only (it transitively pulls
+  `mongocrypt-sys`, a C `-sys` crate, into the test build; the musl release
+  binary compiles no dev-deps and stays C-toolchain-free).
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded
