@@ -95,6 +95,15 @@ fn javascript_escape_hatches_rejected_at_any_depth() {
     );
     // The walk applies to every command, including proxy-handled ones.
     rejected(doc! {"hello": 1, "weird": {"$where": "true"}});
+    // $where nested inside a JavaScriptCodeWithScope's scope document must
+    // also be caught — the deny-walk has to descend into `scope`, not just
+    // plain Document/Array values.
+    let mut scope = bson::Document::new();
+    scope.insert("$where", "true");
+    rejected(
+        doc! {"find": "u", "filter": {"x": bson::Bson::JavaScriptCodeWithScope(
+        bson::JavaScriptCodeWithScope { code: "f".into(), scope })}, "$db": "app"},
+    );
 }
 
 #[test]
@@ -104,6 +113,12 @@ fn transaction_and_tailable_surfaces_rejected() {
     rejected(doc! {"find": "users", "startTransaction": true, "lsid": {"id": 1}, "$db": "app"});
     rejected(doc! {"find": "oplog.rs", "tailable": true, "$db": "local"});
     rejected(doc! {"find": "oplog.rs", "tailable": true, "awaitData": true, "$db": "local"});
+    // Non-boolean truthy values must reject too — get_bool(...).unwrap_or(false)
+    // would otherwise collapse a type error to "absent" and let this slip past.
+    rejected(doc! {"find": "oplog.rs", "tailable": 1i32, "$db": "local"});
+    rejected(doc! {"find": "oplog.rs", "awaitData": 1i32, "$db": "local"});
+    // An explicit `false` is still just a normal read.
+    relayed(doc! {"find": "users", "tailable": false, "$db": "app"});
     // lsid alone is fine — drivers attach implicit sessions to everything.
     relayed(
         doc! {"find": "users", "lsid": {"id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![0; 16] }}, "$db": "app"},

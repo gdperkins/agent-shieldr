@@ -55,9 +55,7 @@ pub fn classify(doc: &Document) -> Verdict {
         "hello" | "isMaster" | "ismaster" => return Verdict::HandledByProxy { command: "hello" },
         _ => {}
     }
-    if name == "find"
-        && (doc.get_bool("tailable").unwrap_or(false) || doc.get_bool("awaitData").unwrap_or(false))
-    {
+    if name == "find" && (flag_set(doc, "tailable") || flag_set(doc, "awaitData")) {
         return reject(name, "tailable/awaitData cursors are not permitted");
     }
     match RELAY.iter().find(|(n, _)| *n == name) {
@@ -67,6 +65,14 @@ pub fn classify(doc: &Document) -> Verdict {
             format!("command {name:?} is not permitted (M1 allows find/getMore and protocol commands only)"),
         ),
     }
+}
+
+/// True if `key` is present with any value other than boolean `false`.
+/// Deny-by-default: a present-but-non-boolean value (e.g. `tailable: 1`) must
+/// not slip past — `get_bool(...).unwrap_or(false)` would collapse the type
+/// error to "absent". Absent or an explicit `false` is the only non-set case.
+fn flag_set(doc: &Document, key: &str) -> bool {
+    !matches!(doc.get(key), None | Some(Bson::Boolean(false)))
 }
 
 /// Recursive deny-walk over every key at every depth: server-side JavaScript
@@ -88,6 +94,7 @@ fn forbidden_in_value(value: &Bson) -> Option<String> {
     match value {
         Bson::Document(d) => forbidden_operator(d),
         Bson::Array(items) => items.iter().find_map(forbidden_in_value),
+        Bson::JavaScriptCodeWithScope(cws) => forbidden_operator(&cws.scope),
         _ => None,
     }
 }
