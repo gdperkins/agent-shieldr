@@ -196,6 +196,7 @@ pub enum SslMode {
 pub enum Engine {
     Postgres,
     MySql,
+    MongoDb,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +206,9 @@ pub struct UpstreamConfig {
     pub user: String,
     pub password: String,
     pub database: String,
+    /// MongoDB only: the database SCRAM authenticates against (`?authSource=`).
+    /// `None` means the path database. Always `None` for PG/MySQL.
+    pub auth_database: Option<String>,
     pub sslmode: SslMode,
 }
 
@@ -338,8 +342,18 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
 
     let allow_copy_to = args.allow_copy_to || profile.allow_copy_to.unwrap_or(false);
 
-    if engine == Engine::MySql && allow_copy_to {
+    if engine != Engine::Postgres && allow_copy_to {
         bail!("--allow-copy-to is a PostgreSQL-only flag");
+    }
+
+    if engine == Engine::MongoDb {
+        if !masks.is_empty() {
+            bail!("field masking for MongoDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
+        }
+        if !deny_tables.is_empty() {
+            bail!("--deny-table for MongoDB is not implemented yet (spec milestone M2)");
+        }
+        tracing::warn!("MongoDB engine: result caps are not enforced yet (spec milestone M5)");
     }
 
     Ok(Settings {
@@ -491,6 +505,7 @@ pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
         user,
         password,
         database: percent_decode(&database)?,
+        auth_database: None,
         sslmode,
     })
 }
@@ -578,12 +593,107 @@ pub fn parse_mysql_url(url: &str) -> Result<UpstreamConfig> {
         user,
         password,
         database: percent_decode(&database)?,
+        auth_database: None,
+        sslmode,
+    })
+}
+
+/// Parses `mongodb://user[:pass]@host[:port]/db[?tls=...&authSource=...]`.
+pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
+    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+
+    let rest = url
+        .strip_prefix("mongodb://")
+        .ok_or_else(|| invalid("must start with mongodb://"))?;
+
+    let (main, query) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+
+    let (userinfo, hostpart) = match main.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, main),
+    };
+
+    let (hostport, database) = match hostpart.split_once('/') {
+        Some((hp, db)) if !db.is_empty() => (hp, db.to_string()),
+        _ => return Err(invalid("missing database name").into()),
+    };
+
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        // [ipv6]:port
+        let (h, rest) = stripped
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed [ in host"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            None => 27017,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            ),
+            None => (hostport.to_string(), 27017),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("missing host").into());
+    }
+
+    let (user, password) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (percent_decode(u)?, percent_decode(p)?),
+            None => (percent_decode(ui)?, String::new()),
+        },
+        None => (
+            std::env::var("USER").unwrap_or_else(|_| "root".to_string()),
+            String::new(),
+        ),
+    };
+    if user.is_empty() {
+        return Err(invalid("empty user").into());
+    }
+
+    let mut sslmode = SslMode::Disable;
+    let mut auth_database = None;
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key.to_ascii_lowercase().as_str() {
+                "tls" | "ssl" => {
+                    sslmode = match value.to_ascii_lowercase().as_str() {
+                        "true" => SslMode::VerifyFull,
+                        "false" => SslMode::Disable,
+                        other => bail!(DbShieldError::InvalidUrl(format!(
+                            "tls must be true or false, got {other:?}"
+                        ))),
+                    }
+                }
+                "authsource" => auth_database = Some(value.to_string()),
+                other => bail!(DbShieldError::InvalidUrl(format!(
+                    "unsupported mongodb URL parameter {other:?} (dbshield supports tls/ssl and authSource)"
+                ))),
+            }
+        }
+    }
+
+    Ok(UpstreamConfig {
+        host,
+        port,
+        user,
+        password,
+        database: percent_decode(&database)?,
+        auth_database,
         sslmode,
     })
 }
 
 /// Dispatches on URL scheme: `postgres`/`postgresql` → PostgreSQL,
-/// `mysql`/`mariadb` → MySQL/MariaDB.
+/// `mysql`/`mariadb` → MySQL/MariaDB, `mongodb` → MongoDB.
 pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
     let scheme = url
         .split("://")
@@ -593,6 +703,13 @@ pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
     match scheme.as_str() {
         "postgres" | "postgresql" => Ok((Engine::Postgres, parse_pg_url(url)?)),
         "mysql" | "mariadb" => Ok((Engine::MySql, parse_mysql_url(url)?)),
+        "mongodb" => Ok((Engine::MongoDb, parse_mongo_url(url)?)),
+        "mongodb+srv" => bail!(DbShieldError::InvalidUrl(
+            "mongodb+srv:// (DNS seed lists) is not supported; use the standard \
+             mongodb:// connection string (Atlas: Connect → Drivers → \
+             'standard connection string')"
+                .into()
+        )),
         other => bail!(DbShieldError::InvalidUrl(format!(
             "unsupported scheme {other:?} (expected postgres:// or mysql://)"
         ))),
@@ -871,5 +988,67 @@ mod tests {
             err.to_string().contains("PostgreSQL-only"),
             "expected error to mention PostgreSQL-only, got: {err}"
         );
+    }
+
+    #[test]
+    fn mongo_url_basic() {
+        let (engine, cfg) =
+            parse_upstream_url("mongodb://shield:pw@db.internal:27018/app").unwrap();
+        assert_eq!(engine, Engine::MongoDb);
+        assert_eq!(cfg.host, "db.internal");
+        assert_eq!(cfg.port, 27018);
+        assert_eq!(cfg.user, "shield");
+        assert_eq!(cfg.password, "pw");
+        assert_eq!(cfg.database, "app");
+        assert_eq!(cfg.auth_database, None);
+        assert_eq!(cfg.sslmode, SslMode::Disable);
+    }
+
+    #[test]
+    fn mongo_url_default_port_tls_and_auth_source() {
+        let (_, cfg) = parse_upstream_url("mongodb://u:p@h/app?tls=true&authSource=admin").unwrap();
+        assert_eq!(cfg.port, 27017);
+        assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+        assert_eq!(cfg.auth_database.as_deref(), Some("admin"));
+        let (_, cfg) = parse_upstream_url("mongodb://u:p@h/app?ssl=false").unwrap();
+        assert_eq!(cfg.sslmode, SslMode::Disable);
+        assert!(parse_upstream_url("mongodb://u:p@h/app?tls=maybe").is_err());
+    }
+
+    #[test]
+    fn mongo_url_unknown_param_and_srv_rejected() {
+        // deny-by-default: a typo'd option must fail loudly, not silently downgrade
+        assert!(parse_upstream_url("mongodb://u:p@h/app?tlsInsecure=true").is_err());
+        let err = parse_upstream_url("mongodb+srv://u:p@cluster0.x.mongodb.net/app")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("standard mongodb:// connection string"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn mongo_url_requires_database_and_percent_decodes() {
+        assert!(parse_upstream_url("mongodb://u:p@h").is_err());
+        let (_, cfg) = parse_upstream_url("mongodb://u:p%40ss@h/app").unwrap();
+        assert_eq!(cfg.password, "p@ss");
+    }
+
+    #[test]
+    fn mongo_engine_m1_scope_fences() {
+        let base = RunArgs {
+            upstream: Some("mongodb://u:p@h/app".into()),
+            ..RunArgs::default()
+        };
+        let mut with_mask = base.clone();
+        with_mask.mask = vec!["users.email".into()];
+        assert!(resolve(&with_mask).unwrap_err().to_string().contains("M4"));
+        let mut with_deny = base.clone();
+        with_deny.deny_table = vec!["payments".into()];
+        assert!(resolve(&with_deny).unwrap_err().to_string().contains("M2"));
+        let mut with_copy = base;
+        with_copy.allow_copy_to = true;
+        assert!(resolve(&with_copy).is_err());
     }
 }

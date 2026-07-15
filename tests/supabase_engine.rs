@@ -67,6 +67,7 @@ async fn engine_delta_supabase_postgres() {
             user: "postgres".into(),
             password: "postgres".into(),
             database: "postgres".into(),
+            auth_database: None,
             sslmode: SslMode::Prefer,
         },
         listen: "127.0.0.1:0".parse().unwrap(),

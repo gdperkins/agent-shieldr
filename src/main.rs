@@ -39,6 +39,7 @@ async fn run(args: RunArgs) -> Result<()> {
     let scheme = match settings.engine {
         config::Engine::Postgres => "postgres",
         config::Engine::MySql => "mysql",
+        config::Engine::MongoDb => "mongodb",
     };
 
     print_banner(&settings);
@@ -63,6 +64,9 @@ async fn run(args: RunArgs) -> Result<()> {
             // shutdown never loses the tail of the audit trail.
             audit_drain.flush().await;
             result
+        }
+        config::Engine::MongoDb => {
+            anyhow::bail!("mongodb engine wiring lands later in this plan (Task 8)")
         }
     }
 }
@@ -233,6 +237,9 @@ async fn check(args: CheckArgs) -> Result<()> {
             }
             println!("all checks passed");
             Ok(())
+        }
+        config::Engine::MongoDb => {
+            anyhow::bail!("mongodb check lands later in this plan (Task 8)")
         }
     }
 }

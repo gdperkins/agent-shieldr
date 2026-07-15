@@ -186,6 +186,7 @@ mod tests {
             user: "postgres.abcdefghijklmnop".into(),
             password: "pw".into(),
             database: "postgres".into(),
+            auth_database: None,
             sslmode: SslMode::Require,
         }
     }

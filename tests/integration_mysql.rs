@@ -79,6 +79,7 @@ async fn start_env(server: Server, mutate: impl FnOnce(&mut Settings)) -> TestEn
             user: "root".into(),
             password: "shield".into(),
             database: "app".into(),
+            auth_database: None,
             // MySQL: TLS (auto-generated certs) -> caching_sha2 full auth.
             // MariaDB 10.6 container has no TLS -> plaintext native password.
             sslmode: match server {
@@ -820,6 +821,7 @@ async fn scenario_check_preflight_succeeds(server: Server) {
         user: "root".into(),
         password: "shield".into(),
         database: "app".into(),
+        auth_database: None,
         sslmode: match server {
             Server::MySql => dbshield::config::SslMode::Require,
             Server::MariaDb => dbshield::config::SslMode::Prefer,
@@ -1056,6 +1058,7 @@ async fn mysql_caching_sha2_plaintext_cold_cache_fails_actionably() {
                 user: "cold".into(),
                 password: "coldpw".into(),
                 database: "app".into(),
+                auth_database: None,
                 sslmode: SslMode::Disable, // plaintext on purpose
             },
             listen: "127.0.0.1:0".parse().unwrap(),

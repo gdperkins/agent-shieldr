@@ -43,6 +43,7 @@ async fn start_env(mutate: impl FnOnce(&mut Settings)) -> TestEnv {
             user: "postgres".into(),
             password: "postgres".into(),
             database: "postgres".into(),
+            auth_database: None,
             sslmode: SslMode::Prefer,
         },
         listen: "127.0.0.1:0".parse().unwrap(),
