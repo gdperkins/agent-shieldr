@@ -96,8 +96,90 @@ fn writes_ddl_admin_and_unknown_still_rejected() {
     ] {
         rejected(d);
     }
-    // aggregate is not yet stage-checked → still rejected in Task 2, allowed in Task 3.
-    rejected(doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"});
+    // empty-pipeline aggregate: no stage violates the allowlist, so it relays
+    // (Task 3 stage allowlist; see aggregate_stage_allowlist for the real matrix).
+    relayed(doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"});
+}
+
+#[test]
+fn aggregate_stage_allowlist() {
+    // Read-shaped pipelines pass.
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$match": {"country": "US"}},
+        {"$group": {"_id": "$country", "n": {"$sum": 1}}},
+        {"$sort": {"n": -1}},
+        {"$limit": 10i64},
+    ], "cursor": {}, "$db": "app"});
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$project": {"email": 1}},
+        {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "uid", "as": "o"}},
+        {"$unwind": "$o"},
+    ], "cursor": {}, "$db": "app"});
+    // collection-less aggregate with $documents source.
+    relayed(
+        doc! {"aggregate": 1i32, "pipeline": [{"$documents": [{"a": 1}]}], "cursor": {}, "$db": "app"},
+    );
+
+    // Write-capable / out-of-scope stages fail closed.
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$out": "leak"}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$out"), "got: {r}");
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$merge": {"into": "leak"}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$someFutureStage": {}}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
+fn aggregate_nested_pipelines_walked() {
+    // $out smuggled inside $facet.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$facet": {"a": [{"$match": {}}], "b": [{"$out": "leak"}]}}
+    ], "cursor": {}, "$db": "app"});
+    // $merge smuggled inside $lookup.pipeline.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$lookup": {"from": "orders", "pipeline": [{"$merge": {"into": "x"}}], "as": "o"}}
+    ], "cursor": {}, "$db": "app"});
+    // unknown stage inside $unionWith.pipeline.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$unionWith": {"coll": "orders", "pipeline": [{"$evil": {}}]}}
+    ], "cursor": {}, "$db": "app"});
+    // legitimately nested read pipeline passes.
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$facet": {"a": [{"$match": {"x": 1}}, {"$count": "n"}]}}
+    ], "cursor": {}, "$db": "app"});
+    // a pipeline that is not an array is rejected.
+    rejected(doc! {"aggregate": "users", "pipeline": "nope", "cursor": {}, "$db": "app"});
+    // each pipeline element must be a single-key stage document.
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$match": {}, "$sort": {}}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
+fn security_kernel_edge_cases() {
+    // The allowlist is case-sensitive — a case variant must fail closed.
+    rejected(doc! {"Find": "users", "$db": "app"});
+    rejected(doc! {"PING": 1, "$db": "app"});
+    // explain: {explain: {...}} deep-nesting rejects — "explain" is not an
+    // explainable inner command.
+    rejected(doc! {"explain": {"explain": {"find": "u"}}, "$db": "app"});
+    // tailable inside an explained find rejects: the recursive classify call
+    // sees the inner command name as "find", so the same tailable check applies.
+    rejected(doc! {"explain": {"find": "u", "tailable": true}, "$db": "app"});
+    // Now that aggregate has a stage allowlist, explain-wrapped aggregate relays.
+    relayed(
+        doc! {"explain": {"aggregate": "users", "pipeline": [{"$match": {}}], "cursor": {}}, "$db": "app"},
+    );
 }
 
 #[test]

@@ -8,9 +8,11 @@
 //! rejected.
 //!
 //! M2 widens the M1 flat relay list to the full read/metadata/protocol
-//! command surface and adds `explain` inner-command recursion. Deny-tables
-//! (Task 4) and the `aggregate` stage allowlist (Task 3) are not yet wired
-//! here: `aggregate` stays rejected until Task 3 to stay fail-closed.
+//! command surface, adds `explain` inner-command recursion, and adds the
+//! `aggregate` pipeline stage allowlist (walked recursively into
+//! `$facet`/`$lookup.pipeline`/`$unionWith.pipeline` so a write-capable stage
+//! cannot be smuggled at any depth). Deny-tables (Task 4) are not yet wired
+//! here.
 
 use crate::mongo::wire::command_name;
 use crate::rules::DenyTable;
@@ -109,10 +111,15 @@ pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdic
     if name == "explain" {
         return classify_explain(doc, deny, timeout);
     }
-    // aggregate: allowed only after the stage allowlist (Task 3). Until then,
-    // fail closed.
     if name == "aggregate" {
-        return reject(name, "aggregate is not permitted (stage allowlist pending)");
+        let pipeline = match doc.get_array("pipeline") {
+            Ok(p) => p,
+            Err(_) => return reject(name, "aggregate requires a pipeline array"),
+        };
+        if let Some(reason) = pipeline_disallowed(pipeline) {
+            return reject(name, reason);
+        }
+        return allow("aggregate");
     }
     match RELAY.iter().find(|(n, _)| *n == name) {
         Some((_, canonical)) => allow(canonical),
@@ -151,6 +158,88 @@ fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Ve
             format!("explain inner command {other:?} is not an explainable read command"),
         ),
     }
+}
+
+/// Aggregation stages dbshield permits. An ALLOWLIST, not a blocklist — a
+/// future write-capable stage must fail closed. Excluded and rejected:
+/// $out/$merge (writes), $changeStream (non-goal), $currentOp/$listSessions/
+/// $listLocalSessions/$planCacheStats, $collStats/$indexStats (the collStats
+/// command covers the need). Spec: 2026-07-15 design.
+const ALLOWED_STAGES: &[&str] = &[
+    "$match",
+    "$project",
+    "$group",
+    "$sort",
+    "$limit",
+    "$skip",
+    "$lookup",
+    "$graphLookup",
+    "$unionWith",
+    "$unwind",
+    "$facet",
+    "$bucket",
+    "$bucketAuto",
+    "$count",
+    "$addFields",
+    "$set",
+    "$unset",
+    "$replaceRoot",
+    "$replaceWith",
+    "$sample",
+    "$sortByCount",
+    "$redact",
+    "$densify",
+    "$fill",
+    "$setWindowFields",
+    "$geoNear",
+    "$documents",
+];
+
+/// Returns a rejection reason if any stage — at any nesting depth — is not in
+/// the allowlist. Nested pipelines live in $facet (map of name -> pipeline),
+/// $lookup.pipeline, and $unionWith.pipeline.
+fn pipeline_disallowed(pipeline: &[Bson]) -> Option<String> {
+    for element in pipeline {
+        let stage = match element {
+            Bson::Document(d) => d,
+            _ => return Some("aggregate pipeline stage is not a document".into()),
+        };
+        if stage.len() != 1 {
+            return Some(format!(
+                "aggregate pipeline stage must have exactly one key, got {}",
+                stage.len()
+            ));
+        }
+        let (name, body) = stage.iter().next().expect("len checked == 1");
+        if !ALLOWED_STAGES.contains(&name.as_str()) {
+            return Some(format!("aggregate stage {name:?} is not permitted"));
+        }
+        // Walk nested pipelines.
+        match name.as_str() {
+            "$facet" => {
+                if let Bson::Document(facets) = body {
+                    for (_, sub) in facets {
+                        if let Bson::Array(p) = sub {
+                            if let Some(r) = pipeline_disallowed(p) {
+                                return Some(r);
+                            }
+                        }
+                    }
+                }
+            }
+            "$lookup" | "$unionWith" => {
+                if let Bson::Document(d) = body {
+                    if let Ok(p) = d.get_array("pipeline") {
+                        if let Some(r) = pipeline_disallowed(p) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// True if `key` is present with any value other than boolean `false`.
