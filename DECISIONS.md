@@ -518,6 +518,17 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **`crc32c` validates OP_MSG checksums** before they are stripped;
   validate-then-strip (not reject) because conforming drivers may send
   checksums and dbshield rewrites frames in later milestones anyway.
+- **The privilege verifier is an allowlist of action names** (`READ_ACTIONS`),
+  not a write-action blocklist: an action name the list does not know refuses
+  startup, so a future server's new write-capable action fails closed. The
+  cost is false refusals when MongoDB adds benign read actions to the `read`
+  role — the error names the action, and adding it is a deliberate one-line
+  change. `changeStream` is in the allowlist (the built-in `read` role grants
+  it) even though the classifier rejects `$changeStream` — holding the
+  privilege is harmless; exercising it is what's blocked.
+- **Upstream wire-version floor 17** (MongoDB 6.0-era protocol): below it,
+  refuse; 17–20 warn (DocumentDB-class documented-compatible targets);
+  tested targets are 21 (7.0) and 25 (8.0).
 
 ## Roadmap: next database targets (survey, 2026-07-14)
 
