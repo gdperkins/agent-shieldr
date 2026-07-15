@@ -23,8 +23,10 @@ thiserror = "2"
 sha2 = "0.10"
 rand = "0.8"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+bson = "2"
 colored = "2"
 bytes = "1"
+crc32c = "0.6"
 hex = "0.4"
 mysql_common = { version = "0.37", default-features = false }
 # mysql_common has a mandatory (non-optional) dependency on flate2 for its

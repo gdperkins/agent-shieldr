@@ -7,6 +7,7 @@ pub mod audit;
 pub mod config;
 pub mod errors;
 pub mod masking;
+pub mod mongo;
 pub mod mysql;
 pub mod net;
 pub mod pg;
