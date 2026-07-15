@@ -380,12 +380,24 @@ async fn m2_max_time_ms_is_injected() {
             .next()
             .await;
         let events = read_audit(&env).await;
+        let find_event = events
+            .iter()
+            .find(|e| {
+                e.decision.as_deref() == Some("rewritten") && e.kind.as_deref() == Some("find")
+            })
+            .unwrap_or_else(|| {
+                panic!("[{tag}] find must be audited as rewritten (maxTimeMS injected)")
+            });
+        // Prove the *configured* timeout (1234ms) was the value actually
+        // threaded into the injection and forwarded upstream, not just that
+        // some rewrite happened.
+        let forwarded = find_event
+            .sql_forwarded
+            .as_deref()
+            .unwrap_or_else(|| panic!("[{tag}] rewritten find must record sql_forwarded"));
         assert!(
-            events
-                .iter()
-                .any(|e| e.decision.as_deref() == Some("rewritten")
-                    && e.kind.as_deref() == Some("find")),
-            "[{tag}] find must be audited as rewritten (maxTimeMS injected)"
+            forwarded.contains("maxTimeMS") && forwarded.contains("1234"),
+            "[{tag}] sql_forwarded must show the injected maxTimeMS bound (1234), got: {forwarded}"
         );
     }
 }

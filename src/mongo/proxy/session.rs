@@ -33,6 +33,21 @@ pub struct Session {
     lc_cursors: HashMap<i64, String>,
 }
 
+/// Outcome fields for `audit_statement`, bundled to keep its argument count
+/// under the clippy threshold. `forwarded`: the rewritten command actually
+/// sent upstream, when the relay path applied one (maxTimeMS injection) —
+/// populates the audit event's `sql_forwarded` (parity with the PG/MySQL
+/// engines). `None` on the non-rewritten path and for the reply-only
+/// listCollections/getMore filter (that rewrite happens on the response, not
+/// the forwarded request, so `sql` alone already reflects what was sent
+/// upstream).
+struct RelayOutcome<'a> {
+    decision: &'a str,
+    reason: Option<String>,
+    duration_ms: u64,
+    forwarded: Option<&'a bson::Document>,
+}
+
 impl Session {
     pub fn new(stream: BoxedStream, shared: Arc<Shared>, session_id: &str) -> Session {
         let (r, w) = tokio::io::split(stream);
@@ -124,7 +139,17 @@ impl Session {
                 self.writer
                     .write_frame(&build_op_msg(0, msg.request_id, &reply))
                     .await?;
-                self.audit_statement(&command, &db, &parsed.doc, "allowed", None, 0);
+                self.audit_statement(
+                    &command,
+                    &db,
+                    &parsed.doc,
+                    RelayOutcome {
+                        decision: "allowed",
+                        reason: None,
+                        duration_ms: 0,
+                        forwarded: None,
+                    },
+                );
                 Ok(())
             }
             Verdict::AllowRelay {
@@ -224,9 +249,12 @@ impl Session {
                     command,
                     db,
                     doc,
-                    decision,
-                    None,
-                    started.elapsed().as_millis() as u64,
+                    RelayOutcome {
+                        decision,
+                        reason: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        forwarded: rewrite.as_ref(),
+                    },
                 );
                 return Ok(());
             }
@@ -241,9 +269,12 @@ impl Session {
             command,
             db,
             doc,
-            decision,
-            None,
-            started.elapsed().as_millis() as u64,
+            RelayOutcome {
+                decision,
+                reason: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                forwarded: rewrite.as_ref(),
+            },
         );
         Ok(())
     }
@@ -349,17 +380,16 @@ impl Session {
         command: &str,
         db: &str,
         doc: &bson::Document,
-        decision: &str,
-        reason: Option<String>,
-        duration_ms: u64,
+        outcome: RelayOutcome,
     ) {
         let mut ev = AuditEvent::base(&self.session_id, "statement");
         ev.engine = Some("mongodb".into());
         ev.kind = Some(command.to_string());
         ev.sql = Some(render_command(command, db, doc));
-        ev.decision = Some(decision.to_string());
-        ev.reason = reason;
-        ev.duration_ms = Some(duration_ms);
+        ev.sql_forwarded = outcome.forwarded.map(|d| render_command(command, db, d));
+        ev.decision = Some(outcome.decision.to_string());
+        ev.reason = outcome.reason;
+        ev.duration_ms = Some(outcome.duration_ms);
         self.shared.audit.emit(ev);
     }
 
