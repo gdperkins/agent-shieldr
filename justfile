@@ -18,6 +18,7 @@ test-integration:
     cargo test --test pooler -- --test-threads=1
     cargo test --test supabase_engine -- --test-threads=1
     cargo test --test integration_mysql -- --test-threads=1
+    cargo test --test integration_mongo -- --test-threads=1
 
 # Formatting + linting gate (matches CI).
 lint:

@@ -529,6 +529,13 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **Upstream wire-version floor 17** (MongoDB 6.0-era protocol): below it,
   refuse; 17–20 warn (DocumentDB-class documented-compatible targets);
   tested targets are 21 (7.0) and 25 (8.0).
+- **Test-only additions**: the official `mongodb` Rust driver as the
+  integration client (the `tokio-postgres`/`mysql_async` analog — never on
+  the data path), testcontainers `GenericImage` `mongo:7.0` + `mongo:8.0`
+  started with root credentials so the image enables `--auth`, exercising
+  SCRAM and the privilege preflight for real. The driver links `rustls`;
+  the existing `ensure_crypto_provider` pattern from the MySQL suite
+  resolves the dual-crypto-backend panic.
 
 ## Roadmap: next database targets (survey, 2026-07-14)
 
