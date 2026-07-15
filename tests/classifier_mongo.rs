@@ -166,6 +166,31 @@ fn aggregate_nested_pipelines_walked() {
 }
 
 #[test]
+fn nested_pipeline_present_but_non_array_tightening() {
+    // $facet value present-but-non-array rejects (deny-by-default tightening).
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$facet": {"a": "notarray"}}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$facet"), "got: {r}");
+
+    // $lookup.pipeline present-but-non-array rejects.
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$lookup": {"from": "orders", "pipeline": {"$out": "x"}, "as": "o"}}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$lookup"), "got: {r}");
+
+    // absent $lookup.pipeline still relays (pipeline is optional).
+    relayed(
+        doc! {"aggregate": "users", "pipeline": [{"$lookup": {"from": "orders", "localField": "a", "foreignField": "b", "as": "o"}}], "cursor": {}, "$db": "app"},
+    );
+
+    // $unionWith string body (no pipeline) still relays.
+    relayed(
+        doc! {"aggregate": "users", "pipeline": [{"$unionWith": "orders"}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
 fn security_kernel_edge_cases() {
     // The allowlist is case-sensitive — a case variant must fail closed.
     rejected(doc! {"Find": "users", "$db": "app"});

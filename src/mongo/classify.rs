@@ -219,19 +219,32 @@ fn pipeline_disallowed(pipeline: &[Bson]) -> Option<String> {
             "$facet" => {
                 if let Bson::Document(facets) = body {
                     for (_, sub) in facets {
-                        if let Bson::Array(p) = sub {
-                            if let Some(r) = pipeline_disallowed(p) {
-                                return Some(r);
+                        match sub {
+                            Bson::Array(p) => {
+                                if let Some(r) = pipeline_disallowed(p) {
+                                    return Some(r);
+                                }
                             }
+                            _ => return Some("$facet value is not a pipeline array".into()),
                         }
                     }
+                } else {
+                    return Some("$facet body is not a document".into());
                 }
             }
             "$lookup" | "$unionWith" => {
                 if let Bson::Document(d) = body {
-                    if let Ok(p) = d.get_array("pipeline") {
-                        if let Some(r) = pipeline_disallowed(p) {
-                            return Some(r);
+                    match d.get("pipeline") {
+                        None => {} // pipeline is optional; absent is fine
+                        Some(Bson::Array(p)) => {
+                            if let Some(r) = pipeline_disallowed(p) {
+                                return Some(r);
+                            }
+                        }
+                        Some(_) => {
+                            return Some(
+                                "aggregate $lookup/$unionWith pipeline is not an array".into(),
+                            )
                         }
                     }
                 }
