@@ -19,6 +19,10 @@ pub struct Shared {
     /// message-size cap. The preflight also verified the upstream user is
     /// read-only (layer 2) — Proxy::bind fails otherwise.
     pub snapshot: upstream::ServerSnapshot,
+    /// Deny-collection rules parsed once from settings.deny_tables. Matched
+    /// against each command's (db, collection); reused from the shared
+    /// rules::DenyTable (schema = database, name = collection).
+    pub deny: Vec<crate::rules::DenyTable>,
 }
 
 pub struct Proxy {
@@ -34,10 +38,16 @@ impl Proxy {
         let listener = TcpListener::bind(settings.listen)
             .await
             .with_context(|| format!("binding {}", settings.listen))?;
+        let deny = settings
+            .deny_tables
+            .iter()
+            .map(|e| crate::rules::DenyTable::parse(e))
+            .collect();
         let shared = Arc::new(Shared {
             settings,
             audit,
             snapshot,
+            deny,
         });
         Ok(Proxy { listener, shared })
     }

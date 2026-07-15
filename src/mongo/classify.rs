@@ -1,13 +1,25 @@
-//! Layer-1 command classification for the MongoDB engine (M1: minimal
-//! allowlist). No parser dependency: the command is the first key of the
-//! OP_MSG kind-0 document, matched against an allowlist; unknown or future
-//! command names fail closed. Three walks apply to every command even in M1:
-//! server-side-JavaScript operators ($where/$function/$accumulator) are
-//! rejected at any nesting depth, transaction fields (txnNumber/
-//! startTransaction) are rejected, and tailable cursors are rejected.
+//! Layer-1 command classification for the MongoDB engine. No parser
+//! dependency: the command is the first key of the OP_MSG kind-0 document,
+//! matched against an allowlist; unknown or future command names fail
+//! closed. Three walks apply to every command regardless of allowlist
+//! membership: server-side-JavaScript operators ($where/$function/
+//! $accumulator) are rejected at any nesting depth, transaction fields
+//! (txnNumber/startTransaction) are rejected, and tailable cursors are
+//! rejected.
+//!
+//! M2 widens the M1 flat relay list to the full read/metadata/protocol
+//! command surface, adds `explain` inner-command recursion, adds the
+//! `aggregate` pipeline stage allowlist (walked recursively into
+//! `$facet`/`$lookup.pipeline`/`$unionWith.pipeline` so a write-capable stage
+//! cannot be smuggled at any depth), and rejects deny-listed collections —
+//! both command targets and `$lookup.from`/`$graphLookup.from`/
+//! `$unionWith.coll` join references at any pipeline depth. The reference
+//! database is always the command's own `$db`.
 
 use crate::mongo::wire::command_name;
+use crate::rules::DenyTable;
 use bson::{Bson, Document};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Verdict {
@@ -17,6 +29,9 @@ pub enum Verdict {
     },
     AllowRelay {
         command: &'static str,
+        /// Some(d): forward `d` re-encoded (maxTimeMS injected) instead of the
+        /// original frame. None: forward the original frame verbatim.
+        rewrite: Option<Document>,
     },
     Reject {
         command: String,
@@ -31,17 +46,83 @@ fn reject(command: &str, reason: impl Into<String>) -> Verdict {
     }
 }
 
-/// M1 relay allowlist. M2 widens this to the spec's full command surface.
+/// Injects/clamps maxTimeMS for a time-bounded command. Returns Some(new_doc)
+/// when a rewrite is needed (no client value, or a client value above the
+/// bound), None when the command already carries a value at or under the
+/// bound (forward verbatim). The command name is preserved as the first key.
+fn inject_max_time_ms(doc: &Document, canonical: &str, timeout: Duration) -> Option<Document> {
+    if !MAX_TIME_MS_COMMANDS.contains(&canonical) {
+        return None;
+    }
+    let bound = timeout.as_millis().min(i64::MAX as u128) as i64;
+    let client = doc
+        .get_i64("maxTimeMS")
+        .ok()
+        .or_else(|| doc.get_i32("maxTimeMS").ok().map(|v| v as i64));
+    match client {
+        Some(v) if v > 0 && v <= bound => None, // already bounded; forward as-is
+        _ => {
+            let mut new = doc.clone();
+            new.insert("maxTimeMS", bound);
+            Some(new)
+        }
+    }
+}
+
+/// Allow with maxTimeMS injection applied.
+fn allow_bounded(doc: &Document, canonical: &'static str, timeout: Duration) -> Verdict {
+    Verdict::AllowRelay {
+        command: canonical,
+        rewrite: inject_max_time_ms(doc, canonical, timeout),
+    }
+}
+
+/// (wire name, canonical name). Case-sensitive match on the wire name — a
+/// case variant fails closed (rejected). Aggregate is handled separately
+/// (stage allowlist, Task 3). hello/isMaster are HandledByProxy, not here.
 const RELAY: &[(&str, &str)] = &[
     ("ping", "ping"),
     ("buildInfo", "buildInfo"),
     ("buildinfo", "buildInfo"),
+    ("endSessions", "endSessions"),
     ("find", "find"),
     ("getMore", "getMore"),
-    ("endSessions", "endSessions"),
+    ("killCursors", "killCursors"),
+    ("count", "count"),
+    ("distinct", "distinct"),
+    ("listCollections", "listCollections"),
+    ("listIndexes", "listIndexes"),
+    ("listDatabases", "listDatabases"),
+    ("dbStats", "dbStats"),
+    ("collStats", "collStats"),
 ];
 
-pub fn classify(doc: &Document) -> Verdict {
+/// Canonical names of relayed commands that accept a server-side time bound.
+/// Task 5 injects maxTimeMS into exactly these. ping/buildInfo/endSessions/
+/// killCursors are excluded (instantaneous or don't accept it). `getMore` is
+/// also excluded: the server only accepts maxTimeMS on a getMore against an
+/// awaitData (tailable) cursor and rejects it with `BadValue: cannot set
+/// maxTimeMS on getMore command for a non-awaitData cursor` otherwise; this
+/// engine rejects all tailable/awaitData cursors (see the module doc above),
+/// so every cursor reaching getMore is non-awaitData and injection would
+/// break every multi-batch read.
+pub const MAX_TIME_MS_COMMANDS: &[&str] = &[
+    "find",
+    "aggregate",
+    "count",
+    "distinct",
+    "listCollections",
+    "listIndexes",
+    "listDatabases",
+    "dbStats",
+    "collStats",
+    "explain",
+];
+
+pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+    // `timeout` is consumed by classify_explain's recursion and by maxTimeMS
+    // injection (Task 5); `deny` gates target/join-ref rejection below and is
+    // also threaded into classify_explain's recursive call.
     let Some(name) = command_name(doc) else {
         return reject("(empty)", "empty command document");
     };
@@ -58,12 +139,210 @@ pub fn classify(doc: &Document) -> Verdict {
     if name == "find" && (flag_set(doc, "tailable") || flag_set(doc, "awaitData")) {
         return reject(name, "tailable/awaitData cursors are not permitted");
     }
+    // Deny-collections: reject a denied target collection. The reference db is
+    // the command's own $db (drivers attach it to every command).
+    let db = doc.get_str("$db").unwrap_or("");
+    if let Some(reason) = denied_target(name, doc, db, deny) {
+        return reject(name, reason);
+    }
+    if name == "explain" {
+        return classify_explain(doc, deny, timeout);
+    }
+    if name == "aggregate" {
+        let pipeline = match doc.get_array("pipeline") {
+            Ok(p) => p,
+            Err(_) => return reject(name, "aggregate requires a pipeline array"),
+        };
+        if let Some(reason) = pipeline_disallowed(pipeline, db, deny) {
+            return reject(name, reason);
+        }
+        return allow_bounded(doc, "aggregate", timeout);
+    }
     match RELAY.iter().find(|(n, _)| *n == name) {
-        Some((_, canonical)) => Verdict::AllowRelay { command: canonical },
+        Some((_, canonical)) => allow_bounded(doc, canonical, timeout),
         None => reject(
             name,
-            format!("command {name:?} is not permitted (M1 allows find/getMore and protocol commands only)"),
+            format!("command {name:?} is not permitted (read/metadata commands only)"),
         ),
+    }
+}
+
+/// explain wraps an inner command document. The inner command must itself be a
+/// read command (find/count/distinct/aggregate); its target and pipeline are
+/// classified as if top-level. explain never executes a write, but a
+/// deny-listed target or a write inner command is rejected for defense +
+/// information-hiding parity with the SQL engines' plain-EXPLAIN policy.
+fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+    let Some(inner) = doc.get_document("explain").ok() else {
+        return reject("explain", "explain requires an inner command document");
+    };
+    let Some(inner_name) = command_name(inner) else {
+        return reject("explain", "explain inner command is empty");
+    };
+    match inner_name {
+        "find" | "count" | "distinct" | "aggregate" => match classify(inner, deny, timeout) {
+            Verdict::AllowRelay { .. } => allow_bounded(doc, "explain", timeout),
+            Verdict::Reject { reason, .. } => reject(
+                "explain",
+                format!("explain inner command rejected: {reason}"),
+            ),
+            Verdict::HandledByProxy { .. } => {
+                reject("explain", "explain inner command not explainable")
+            }
+        },
+        other => reject(
+            "explain",
+            format!("explain inner command {other:?} is not an explainable read command"),
+        ),
+    }
+}
+
+/// If `name` is a collection-targeting read command and its target is denied,
+/// return a reason. count/distinct/listIndexes/collStats/find/aggregate all
+/// carry the collection as the command's string value.
+fn denied_target(name: &str, doc: &Document, db: &str, deny: &[DenyTable]) -> Option<String> {
+    if deny.is_empty() {
+        return None;
+    }
+    const TARGETED: &[&str] = &[
+        "find",
+        "aggregate",
+        "count",
+        "distinct",
+        "listIndexes",
+        "collStats",
+    ];
+    if !TARGETED.contains(&name) {
+        return None;
+    }
+    let coll = doc.get_str(name).ok()?; // aggregate: 1 (numeric) has no target
+    if deny.iter().any(|d| d.matches(db, coll)) {
+        return Some(format!("collection {db}.{coll} is deny-listed"));
+    }
+    None
+}
+
+/// Aggregation stages dbshield permits. An ALLOWLIST, not a blocklist — a
+/// future write-capable stage must fail closed. Excluded and rejected:
+/// $out/$merge (writes), $changeStream (non-goal), $currentOp/$listSessions/
+/// $listLocalSessions/$planCacheStats, $collStats/$indexStats (the collStats
+/// command covers the need). Spec: 2026-07-15 design.
+const ALLOWED_STAGES: &[&str] = &[
+    "$match",
+    "$project",
+    "$group",
+    "$sort",
+    "$limit",
+    "$skip",
+    "$lookup",
+    "$graphLookup",
+    "$unionWith",
+    "$unwind",
+    "$facet",
+    "$bucket",
+    "$bucketAuto",
+    "$count",
+    "$addFields",
+    "$set",
+    "$unset",
+    "$replaceRoot",
+    "$replaceWith",
+    "$sample",
+    "$sortByCount",
+    "$redact",
+    "$densify",
+    "$fill",
+    "$setWindowFields",
+    "$geoNear",
+    "$documents",
+];
+
+/// Returns a rejection reason if any stage — at any nesting depth — is not in
+/// the allowlist, or references a deny-listed collection ($lookup.from /
+/// $graphLookup.from / $unionWith.coll). Nested pipelines live in $facet (map
+/// of name -> pipeline), $lookup.pipeline, and $unionWith.pipeline.
+fn pipeline_disallowed(pipeline: &[Bson], db: &str, deny: &[DenyTable]) -> Option<String> {
+    for element in pipeline {
+        let stage = match element {
+            Bson::Document(d) => d,
+            _ => return Some("aggregate pipeline stage is not a document".into()),
+        };
+        if stage.len() != 1 {
+            return Some(format!(
+                "aggregate pipeline stage must have exactly one key, got {}",
+                stage.len()
+            ));
+        }
+        let (name, body) = stage.iter().next().expect("len checked == 1");
+        if !ALLOWED_STAGES.contains(&name.as_str()) {
+            return Some(format!("aggregate stage {name:?} is not permitted"));
+        }
+        // Deny-listed join references.
+        if let Some(reason) = denied_join_ref(name, body, db, deny) {
+            return Some(reason);
+        }
+        // Walk nested pipelines.
+        match name.as_str() {
+            "$facet" => {
+                if let Bson::Document(facets) = body {
+                    for (_, sub) in facets {
+                        match sub {
+                            Bson::Array(p) => {
+                                if let Some(r) = pipeline_disallowed(p, db, deny) {
+                                    return Some(r);
+                                }
+                            }
+                            _ => return Some("$facet value is not a pipeline array".into()),
+                        }
+                    }
+                } else {
+                    return Some("$facet body is not a document".into());
+                }
+            }
+            "$lookup" | "$unionWith" => {
+                if let Bson::Document(d) = body {
+                    match d.get("pipeline") {
+                        None => {} // pipeline is optional; absent is fine
+                        Some(Bson::Array(p)) => {
+                            if let Some(r) = pipeline_disallowed(p, db, deny) {
+                                return Some(r);
+                            }
+                        }
+                        Some(_) => {
+                            return Some(
+                                "aggregate $lookup/$unionWith pipeline is not an array".into(),
+                            )
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// $lookup.from / $graphLookup.from / $unionWith.coll reference other
+/// collections in the same db; reject a denied one.
+fn denied_join_ref(stage: &str, body: &Bson, db: &str, deny: &[DenyTable]) -> Option<String> {
+    if deny.is_empty() {
+        return None;
+    }
+    let refd = match stage {
+        "$lookup" | "$graphLookup" => body.as_document()?.get_str("from").ok()?,
+        "$unionWith" => match body {
+            Bson::String(s) => s.as_str(),                // {$unionWith: "coll"}
+            Bson::Document(d) => d.get_str("coll").ok()?, // {$unionWith: {coll: ...}}
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if deny.iter().any(|d| d.matches(db, refd)) {
+        Some(format!(
+            "collection {db}.{refd} (join reference) is deny-listed"
+        ))
+    } else {
+        None
     }
 }
 

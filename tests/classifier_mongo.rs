@@ -3,23 +3,29 @@
 
 use bson::doc;
 use dbshield::mongo::classify::{classify, Verdict};
+use dbshield::rules::DenyTable;
+use std::time::Duration;
+
+fn classify_t(d: &bson::Document) -> Verdict {
+    classify(d, &[], Duration::from_secs(15))
+}
 
 fn relayed(d: bson::Document) {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::AllowRelay { .. } => {}
         other => panic!("expected relay for {d:?}, got {other:?}"),
     }
 }
 
 fn proxy_handled(d: bson::Document) {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::HandledByProxy { .. } => {}
         other => panic!("expected proxy-handled for {d:?}, got {other:?}"),
     }
 }
 
 fn rejected(d: bson::Document) -> String {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::Reject { reason, .. } => reason,
         other => panic!("expected reject for {d:?}, got {other:?}"),
     }
@@ -39,7 +45,38 @@ fn m1_allowlist() {
 }
 
 #[test]
-fn writes_ddl_admin_and_unknown_rejected() {
+fn m2_read_and_metadata_commands_allowed() {
+    relayed(doc! {"count": "users", "$db": "app"});
+    relayed(doc! {"distinct": "users", "key": "country", "$db": "app"});
+    relayed(doc! {"killCursors": "users", "cursors": [42i64], "$db": "app"});
+    relayed(doc! {"listCollections": 1, "$db": "app"});
+    relayed(doc! {"listIndexes": "users", "$db": "app"});
+    relayed(doc! {"listDatabases": 1, "$db": "admin"});
+    relayed(doc! {"dbStats": 1, "$db": "app"});
+    relayed(doc! {"collStats": "users", "$db": "app"});
+    // still from M1:
+    relayed(doc! {"find": "users", "filter": {"a": 1}, "$db": "app"});
+    relayed(doc! {"getMore": 42i64, "collection": "users", "$db": "app"});
+}
+
+#[test]
+fn explain_inner_command_classified() {
+    relayed(doc! {"explain": {"find": "users", "filter": {"a": 1}}, "$db": "app"});
+    relayed(doc! {"explain": {"count": "users"}, "$db": "app"});
+    relayed(doc! {"explain": {"distinct": "users", "key": "a"}, "$db": "app"});
+    // explain of a write/DDL/unknown inner command is rejected.
+    let r = rejected(doc! {"explain": {"insert": "users"}, "$db": "app"});
+    assert!(r.contains("explain"), "got: {r}");
+    rejected(doc! {"explain": {"dropDatabase": 1}, "$db": "app"});
+    rejected(doc! {"explain": {"mapReduce": "users"}, "$db": "app"});
+    // $where inside an explained find is still caught by the deny-walk.
+    rejected(doc! {"explain": {"find": "u", "filter": {"$where": "1"}}, "$db": "app"});
+    // explain with no inner command document is rejected.
+    rejected(doc! {"explain": 1, "$db": "app"});
+}
+
+#[test]
+fn writes_ddl_admin_and_unknown_still_rejected() {
     for d in [
         doc! {"insert": "users", "$db": "app"},
         doc! {"update": "users", "$db": "app"},
@@ -51,35 +88,124 @@ fn writes_ddl_admin_and_unknown_rejected() {
         doc! {"createIndexes": "users", "$db": "app"},
         doc! {"renameCollection": "app.a", "$db": "admin"},
         doc! {"mapReduce": "users", "$db": "app"},
-        doc! {"killOp": 1, "op": 1234, "$db": "admin"},
-        doc! {"shutdown": 1, "$db": "admin"},
         doc! {"createUser": "eve", "$db": "admin"},
         doc! {"setParameter": 1, "$db": "admin"},
-        doc! {"saslStart": 1, "$db": "admin"}, // client auth never reaches upstream
-        doc! {"someFutureCommand": 1},         // unknown → fail closed
-        doc! {},                               // empty → fail closed
+        doc! {"saslStart": 1, "$db": "admin"},
+        doc! {"currentOp": 1, "$db": "admin"},
+        doc! {"someFutureCommand": 1},
+        doc! {},
     ] {
         rejected(d);
     }
+    // empty-pipeline aggregate: no stage violates the allowlist, so it relays
+    // (Task 3 stage allowlist; see aggregate_stage_allowlist for the real matrix).
+    relayed(doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"});
 }
 
 #[test]
-fn m2_scope_commands_rejected_for_now() {
-    // Legitimate reads M2 will allow — M1 rejects (fail closed).
-    for d in [
-        doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"},
-        doc! {"count": "users", "$db": "app"},
-        doc! {"distinct": "users", "key": "a", "$db": "app"},
-        doc! {"listCollections": 1, "$db": "app"},
-        doc! {"listIndexes": "users", "$db": "app"},
-        doc! {"listDatabases": 1, "$db": "admin"},
-        doc! {"explain": {"find": "users"}, "$db": "app"},
-        doc! {"dbStats": 1, "$db": "app"},
-        doc! {"collStats": "users", "$db": "app"},
-        doc! {"killCursors": "users", "cursors": [42i64], "$db": "app"},
-    ] {
-        rejected(d);
-    }
+fn aggregate_stage_allowlist() {
+    // Read-shaped pipelines pass.
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$match": {"country": "US"}},
+        {"$group": {"_id": "$country", "n": {"$sum": 1}}},
+        {"$sort": {"n": -1}},
+        {"$limit": 10i64},
+    ], "cursor": {}, "$db": "app"});
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$project": {"email": 1}},
+        {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "uid", "as": "o"}},
+        {"$unwind": "$o"},
+    ], "cursor": {}, "$db": "app"});
+    // collection-less aggregate with $documents source.
+    relayed(
+        doc! {"aggregate": 1i32, "pipeline": [{"$documents": [{"a": 1}]}], "cursor": {}, "$db": "app"},
+    );
+
+    // Write-capable / out-of-scope stages fail closed.
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$out": "leak"}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$out"), "got: {r}");
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$merge": {"into": "leak"}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "app"},
+    );
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$someFutureStage": {}}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
+fn aggregate_nested_pipelines_walked() {
+    // $out smuggled inside $facet.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$facet": {"a": [{"$match": {}}], "b": [{"$out": "leak"}]}}
+    ], "cursor": {}, "$db": "app"});
+    // $merge smuggled inside $lookup.pipeline.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$lookup": {"from": "orders", "pipeline": [{"$merge": {"into": "x"}}], "as": "o"}}
+    ], "cursor": {}, "$db": "app"});
+    // unknown stage inside $unionWith.pipeline.
+    rejected(doc! {"aggregate": "users", "pipeline": [
+        {"$unionWith": {"coll": "orders", "pipeline": [{"$evil": {}}]}}
+    ], "cursor": {}, "$db": "app"});
+    // legitimately nested read pipeline passes.
+    relayed(doc! {"aggregate": "users", "pipeline": [
+        {"$facet": {"a": [{"$match": {"x": 1}}, {"$count": "n"}]}}
+    ], "cursor": {}, "$db": "app"});
+    // a pipeline that is not an array is rejected.
+    rejected(doc! {"aggregate": "users", "pipeline": "nope", "cursor": {}, "$db": "app"});
+    // each pipeline element must be a single-key stage document.
+    rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$match": {}, "$sort": {}}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
+fn nested_pipeline_present_but_non_array_tightening() {
+    // $facet value present-but-non-array rejects (deny-by-default tightening).
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$facet": {"a": "notarray"}}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$facet"), "got: {r}");
+
+    // $lookup.pipeline present-but-non-array rejects.
+    let r = rejected(
+        doc! {"aggregate": "users", "pipeline": [{"$lookup": {"from": "orders", "pipeline": {"$out": "x"}, "as": "o"}}], "cursor": {}, "$db": "app"},
+    );
+    assert!(r.contains("$lookup"), "got: {r}");
+
+    // absent $lookup.pipeline still relays (pipeline is optional).
+    relayed(
+        doc! {"aggregate": "users", "pipeline": [{"$lookup": {"from": "orders", "localField": "a", "foreignField": "b", "as": "o"}}], "cursor": {}, "$db": "app"},
+    );
+
+    // $unionWith string body (no pipeline) still relays.
+    relayed(
+        doc! {"aggregate": "users", "pipeline": [{"$unionWith": "orders"}], "cursor": {}, "$db": "app"},
+    );
+}
+
+#[test]
+fn security_kernel_edge_cases() {
+    // The allowlist is case-sensitive — a case variant must fail closed.
+    rejected(doc! {"Find": "users", "$db": "app"});
+    rejected(doc! {"PING": 1, "$db": "app"});
+    // explain: {explain: {...}} deep-nesting rejects — "explain" is not an
+    // explainable inner command.
+    rejected(doc! {"explain": {"explain": {"find": "u"}}, "$db": "app"});
+    // tailable inside an explained find rejects: the recursive classify call
+    // sees the inner command name as "find", so the same tailable check applies.
+    rejected(doc! {"explain": {"find": "u", "tailable": true}, "$db": "app"});
+    // Now that aggregate has a stage allowlist, explain-wrapped aggregate relays.
+    relayed(
+        doc! {"explain": {"aggregate": "users", "pipeline": [{"$match": {}}], "cursor": {}}, "$db": "app"},
+    );
 }
 
 #[test]
@@ -106,6 +232,78 @@ fn javascript_escape_hatches_rejected_at_any_depth() {
     );
 }
 
+fn classify_deny(d: &bson::Document, deny: &[DenyTable]) -> Verdict {
+    classify(d, deny, std::time::Duration::from_secs(15))
+}
+fn relayed_deny(d: bson::Document, deny: &[DenyTable]) {
+    match classify_deny(&d, deny) {
+        Verdict::AllowRelay { .. } => {}
+        other => panic!("expected relay for {d:?}, got {other:?}"),
+    }
+}
+fn rejected_deny(d: bson::Document, deny: &[DenyTable]) -> String {
+    match classify_deny(&d, deny) {
+        Verdict::Reject { reason, .. } => reason,
+        other => panic!("expected reject for {d:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn deny_collection_command_targets() {
+    let deny = vec![DenyTable::parse("payments")];
+    // Direct targets rejected.
+    for d in [
+        doc! {"find": "payments", "$db": "app"},
+        doc! {"aggregate": "payments", "pipeline": [], "cursor": {}, "$db": "app"},
+        doc! {"count": "payments", "$db": "app"},
+        doc! {"distinct": "payments", "key": "amt", "$db": "app"},
+        doc! {"listIndexes": "payments", "$db": "app"},
+        doc! {"collStats": "payments", "$db": "app"},
+        doc! {"explain": {"find": "payments"}, "$db": "app"},
+    ] {
+        let r = rejected_deny(d, &deny);
+        assert!(r.contains("payments") || r.contains("deny"), "got: {r}");
+    }
+    // Other collections still allowed.
+    relayed_deny(doc! {"find": "users", "$db": "app"}, &deny);
+}
+
+#[test]
+fn deny_collection_qualified_and_pipeline_refs() {
+    // Qualified rule fires only in its database.
+    let deny = vec![DenyTable::parse("secret.payments")];
+    rejected_deny(doc! {"find": "payments", "$db": "secret"}, &deny);
+    relayed_deny(doc! {"find": "payments", "$db": "app"}, &deny);
+
+    // Pipeline join references at any depth.
+    let deny = vec![DenyTable::parse("payments")];
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$lookup": {"from": "payments", "as": "p"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$graphLookup": {"from": "payments", "startWith": "$x", "connectFromField": "a", "connectToField": "b", "as": "p"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$unionWith": {"coll": "payments"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    // nested inside $facet.
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$facet": {"a": [{"$lookup": {"from": "payments", "as": "p"}}]}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+}
+
 #[test]
 fn transaction_and_tailable_surfaces_rejected() {
     let r = rejected(doc! {"find": "users", "txnNumber": 1i64, "$db": "app"});
@@ -123,4 +321,180 @@ fn transaction_and_tailable_surfaces_rejected() {
     relayed(
         doc! {"find": "users", "lsid": {"id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![0; 16] }}, "$db": "app"},
     );
+}
+
+fn allow_rewrite(d: &bson::Document, timeout_ms: i64) -> Option<bson::Document> {
+    match classify(d, &[], std::time::Duration::from_millis(timeout_ms as u64)) {
+        Verdict::AllowRelay { rewrite, .. } => rewrite,
+        other => panic!("expected allow for {d:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn max_time_ms_injected_on_reads() {
+    // No client maxTimeMS → injected at the configured timeout.
+    let rw = allow_rewrite(&doc! {"find": "users", "$db": "app"}, 15000).expect("rewrite");
+    assert_eq!(
+        rw.get_i64("maxTimeMS")
+            .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+            .unwrap(),
+        15000
+    );
+    assert_eq!(
+        rw.keys().next().unwrap(),
+        "find",
+        "command name stays first"
+    );
+
+    // aggregate too.
+    let rw = allow_rewrite(
+        &doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite");
+    assert!(rw.contains_key("maxTimeMS"));
+
+    // A larger client value is clamped down to the configured bound.
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "maxTimeMS": 999999i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite");
+    let got = rw
+        .get_i64("maxTimeMS")
+        .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+        .unwrap();
+    assert_eq!(got, 15000, "client value above the bound must be clamped");
+
+    // A smaller client value is left alone (no rewrite needed → may be None or unchanged).
+    match classify(
+        &doc! {"find": "users", "maxTimeMS": 500i64, "$db": "app"},
+        &[],
+        std::time::Duration::from_millis(15000),
+    ) {
+        Verdict::AllowRelay { rewrite, .. } => {
+            if let Some(rw) = rewrite {
+                let got = rw
+                    .get_i64("maxTimeMS")
+                    .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+                    .unwrap();
+                assert_eq!(got, 500, "a smaller client value stays");
+            }
+        }
+        other => panic!("expected allow, got {other:?}"),
+    }
+}
+
+#[test]
+fn max_time_ms_not_injected_where_unsupported() {
+    // ping/buildInfo/endSessions/killCursors don't accept maxTimeMS → rewrite None.
+    // getMore doesn't either: the server rejects maxTimeMS on a getMore for a
+    // non-awaitData cursor, and every cursor here is non-awaitData (tailable
+    // cursors are rejected outright).
+    for d in [
+        doc! {"ping": 1, "$db": "app"},
+        doc! {"buildInfo": 1, "$db": "app"},
+        doc! {"endSessions": [], "$db": "admin"},
+        doc! {"killCursors": "users", "cursors": [1i64], "$db": "app"},
+        doc! {"getMore": 42i64, "collection": "users", "$db": "app"},
+    ] {
+        match classify(&d, &[], std::time::Duration::from_millis(15000)) {
+            Verdict::AllowRelay { rewrite, .. } => {
+                assert!(rewrite.is_none(), "{d:?} must not be rewritten")
+            }
+            other => panic!("expected allow for {d:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn list_collections_filter_drops_denied() {
+    use dbshield::mongo::documents::filter_collections_batch;
+    let reply = doc! {
+        "cursor": {
+            "id": 0i64,
+            "ns": "app.$cmd.listCollections",
+            "firstBatch": [
+                {"name": "users", "type": "collection"},
+                {"name": "payments", "type": "collection"},
+                {"name": "orders", "type": "collection"},
+            ],
+        },
+        "ok": 1.0,
+    };
+    let deny = vec![DenyTable::parse("payments")];
+    let filtered = filter_collections_batch(&reply, "app", &deny).expect("payments removed");
+    let batch = filtered
+        .get_document("cursor")
+        .unwrap()
+        .get_array("firstBatch")
+        .unwrap();
+    let names: Vec<&str> = batch
+        .iter()
+        .filter_map(|b| b.as_document()?.get_str("name").ok())
+        .collect();
+    assert_eq!(names, vec!["users", "orders"]);
+
+    // Nothing denied → None (forward verbatim).
+    assert!(filter_collections_batch(&reply, "app", &[]).is_none());
+    // A qualified rule in another db does not filter here.
+    let deny_other = vec![DenyTable::parse("other.payments")];
+    assert!(filter_collections_batch(&reply, "app", &deny_other).is_none());
+}
+
+#[test]
+fn list_collections_filter_drops_denied_from_next_batch() {
+    // Mirrors the firstBatch case above, but for a getMore reply's
+    // cursor.nextBatch (a continuation of a listCollections cursor).
+    use dbshield::mongo::documents::filter_collections_batch;
+    let reply = doc! {
+        "cursor": {
+            "id": 777i64,
+            "ns": "app.$cmd.listCollections",
+            "nextBatch": [
+                {"name": "users", "type": "collection"},
+                {"name": "payments", "type": "collection"},
+                {"name": "orders", "type": "collection"},
+            ],
+        },
+        "ok": 1.0,
+    };
+    let deny = vec![DenyTable::parse("payments")];
+    let filtered = filter_collections_batch(&reply, "app", &deny).expect("payments removed");
+    let batch = filtered
+        .get_document("cursor")
+        .unwrap()
+        .get_array("nextBatch")
+        .unwrap();
+    let names: Vec<&str> = batch
+        .iter()
+        .filter_map(|b| b.as_document()?.get_str("name").ok())
+        .collect();
+    assert_eq!(names, vec!["users", "orders"]);
+
+    // Nothing denied → None (forward verbatim).
+    assert!(filter_collections_batch(&reply, "app", &[]).is_none());
+    // A qualified rule in another db does not filter here.
+    let deny_other = vec![DenyTable::parse("other.payments")];
+    assert!(filter_collections_batch(&reply, "app", &deny_other).is_none());
+}
+
+#[test]
+fn reply_cursor_id_reads_the_cursor_id() {
+    use dbshield::mongo::documents::reply_cursor_id;
+
+    let non_zero = doc! {
+        "cursor": {"id": 4321i64, "ns": "app.$cmd.listCollections", "nextBatch": []},
+        "ok": 1.0,
+    };
+    assert_eq!(reply_cursor_id(&non_zero), 4321);
+
+    let exhausted = doc! {
+        "cursor": {"id": 0i64, "ns": "app.$cmd.listCollections", "firstBatch": []},
+        "ok": 1.0,
+    };
+    assert_eq!(reply_cursor_id(&exhausted), 0);
+
+    let absent = doc! {"ok": 1.0};
+    assert_eq!(reply_cursor_id(&absent), 0);
 }

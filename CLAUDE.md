@@ -64,9 +64,14 @@ USE/SET/transactions, function blocklist, deny-tables), `columns.rs`
 ColumnDefinition41 → mask resolution + view catalog, `resultset.rs` text +
 binary row rewrite, `proxy/` upstream auth + client handshake + session relay.
 `src/mongo/` is command-based (no SQL): `wire.rs` OP_MSG framing,
-`classify.rs` command allowlist + JS deny-walk, `scram.rs` upstream auth
-core, `proxy/` preflight (privilege-verified read-only upstream user — the
-layer-2 analog) + hello-terminating session relay.
+`classify.rs` command allowlist (full read/metadata surface) + aggregate
+stage allowlist + deny-collections + maxTimeMS injection + JS deny-walk,
+`documents.rs` stateless reply-side filter helpers (listCollections
+deny-filtering), `scram.rs` upstream auth core, `proxy/` preflight
+(privilege-verified read-only upstream user — the layer-2 analog) +
+hello-terminating session relay, with the per-session `lc_cursors` cursor
+registry (tracks listCollections cursors across getMore batches) on
+`Session` in `proxy/session.rs`.
 Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
 connector + stream types; `src/masking.rs` mask strategies + rule
 parsing/matching (both engines); `src/rules.rs` deny-table rules; `src/audit/`
