@@ -102,10 +102,11 @@ impl Session {
         // layer1_enforce=false is the test-only proof that layer 2 (the
         // read-only upstream user) blocks writes alone — the PG/MySQL pattern.
         let verdict = if self.shared.settings.layer1_enforce {
-            classify(&parsed.doc)
+            classify(&parsed.doc, &self.shared.deny, self.shared.settings.timeout)
         } else {
             Verdict::AllowRelay {
                 command: "unclassified",
+                rewrite: None,
             }
         };
         match verdict {
@@ -118,9 +119,10 @@ impl Session {
                 self.audit_statement(&command, &db, &parsed.doc, "allowed", None, 0);
                 Ok(())
             }
-            Verdict::AllowRelay { command: canonical } => {
-                self.relay(&msg, canonical, &db, &parsed.doc).await
-            }
+            Verdict::AllowRelay {
+                command: canonical,
+                rewrite,
+            } => self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await,
             Verdict::Reject { reason, .. } => {
                 let reason_owned = reason.clone();
                 self.reject(&msg, &command, &db, &reason_owned).await
@@ -134,6 +136,7 @@ impl Session {
         command: &str,
         db: &str,
         doc: &bson::Document,
+        rewrite: Option<bson::Document>,
     ) -> Result<()> {
         let started = Instant::now();
         if self.upstream.is_none() {
@@ -172,8 +175,19 @@ impl Session {
             }
         }
         let up = self.upstream.as_mut().expect("just dialed");
-        let clean = sanitize_for_upstream(msg)?;
-        up.writer.forward(&clean).await?;
+        let decision;
+        if let Some(new_doc) = &rewrite {
+            // Re-encode the (policy-modified) command into a fresh request frame,
+            // preserving the client's request_id so the reply's responseTo still
+            // correlates. The command name stays first (bson preserves order).
+            let frame = build_op_msg(msg.request_id, 0, new_doc);
+            up.writer.write_frame(&frame).await?;
+            decision = "rewritten";
+        } else {
+            let clean = sanitize_for_upstream(msg)?;
+            up.writer.forward(&clean).await?;
+            decision = "allowed";
+        }
         let reply = match up.reader.next_message(up.max_message_len()).await? {
             Some(r) => r,
             None => bail!("upstream closed mid-command"),
@@ -194,7 +208,7 @@ impl Session {
             command,
             db,
             doc,
-            "allowed",
+            decision,
             None,
             started.elapsed().as_millis() as u64,
         );

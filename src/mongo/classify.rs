@@ -1,13 +1,21 @@
-//! Layer-1 command classification for the MongoDB engine (M1: minimal
-//! allowlist). No parser dependency: the command is the first key of the
-//! OP_MSG kind-0 document, matched against an allowlist; unknown or future
-//! command names fail closed. Three walks apply to every command even in M1:
-//! server-side-JavaScript operators ($where/$function/$accumulator) are
-//! rejected at any nesting depth, transaction fields (txnNumber/
-//! startTransaction) are rejected, and tailable cursors are rejected.
+//! Layer-1 command classification for the MongoDB engine. No parser
+//! dependency: the command is the first key of the OP_MSG kind-0 document,
+//! matched against an allowlist; unknown or future command names fail
+//! closed. Three walks apply to every command regardless of allowlist
+//! membership: server-side-JavaScript operators ($where/$function/
+//! $accumulator) are rejected at any nesting depth, transaction fields
+//! (txnNumber/startTransaction) are rejected, and tailable cursors are
+//! rejected.
+//!
+//! M2 widens the M1 flat relay list to the full read/metadata/protocol
+//! command surface and adds `explain` inner-command recursion. Deny-tables
+//! (Task 4) and the `aggregate` stage allowlist (Task 3) are not yet wired
+//! here: `aggregate` stays rejected until Task 3 to stay fail-closed.
 
 use crate::mongo::wire::command_name;
+use crate::rules::DenyTable;
 use bson::{Bson, Document};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Verdict {
@@ -17,6 +25,9 @@ pub enum Verdict {
     },
     AllowRelay {
         command: &'static str,
+        /// Some(d): forward `d` re-encoded (maxTimeMS injected) instead of the
+        /// original frame. None: forward the original frame verbatim.
+        rewrite: Option<Document>,
     },
     Reject {
         command: String,
@@ -31,17 +42,54 @@ fn reject(command: &str, reason: impl Into<String>) -> Verdict {
     }
 }
 
-/// M1 relay allowlist. M2 widens this to the spec's full command surface.
+fn allow(command: &'static str) -> Verdict {
+    Verdict::AllowRelay {
+        command,
+        rewrite: None,
+    }
+}
+
+/// (wire name, canonical name). Case-sensitive match on the wire name — a
+/// case variant fails closed (rejected). Aggregate is handled separately
+/// (stage allowlist, Task 3). hello/isMaster are HandledByProxy, not here.
 const RELAY: &[(&str, &str)] = &[
     ("ping", "ping"),
     ("buildInfo", "buildInfo"),
     ("buildinfo", "buildInfo"),
+    ("endSessions", "endSessions"),
     ("find", "find"),
     ("getMore", "getMore"),
-    ("endSessions", "endSessions"),
+    ("killCursors", "killCursors"),
+    ("count", "count"),
+    ("distinct", "distinct"),
+    ("listCollections", "listCollections"),
+    ("listIndexes", "listIndexes"),
+    ("listDatabases", "listDatabases"),
+    ("dbStats", "dbStats"),
+    ("collStats", "collStats"),
 ];
 
-pub fn classify(doc: &Document) -> Verdict {
+/// Canonical names of relayed commands that accept a server-side time bound.
+/// Task 5 injects maxTimeMS into exactly these. ping/buildInfo/endSessions/
+/// killCursors are excluded (instantaneous or don't accept it).
+pub const MAX_TIME_MS_COMMANDS: &[&str] = &[
+    "find",
+    "aggregate",
+    "count",
+    "distinct",
+    "getMore",
+    "listCollections",
+    "listIndexes",
+    "listDatabases",
+    "dbStats",
+    "collStats",
+    "explain",
+];
+
+pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+    // `deny` and `timeout` are consumed by classify_explain's recursion here in
+    // Task 2, and by the deny-target check (Task 4) and maxTimeMS injection
+    // (Task 5). No unused-param warning: both reach classify_explain below.
     let Some(name) = command_name(doc) else {
         return reject("(empty)", "empty command document");
     };
@@ -58,11 +106,49 @@ pub fn classify(doc: &Document) -> Verdict {
     if name == "find" && (flag_set(doc, "tailable") || flag_set(doc, "awaitData")) {
         return reject(name, "tailable/awaitData cursors are not permitted");
     }
+    if name == "explain" {
+        return classify_explain(doc, deny, timeout);
+    }
+    // aggregate: allowed only after the stage allowlist (Task 3). Until then,
+    // fail closed.
+    if name == "aggregate" {
+        return reject(name, "aggregate is not permitted (stage allowlist pending)");
+    }
     match RELAY.iter().find(|(n, _)| *n == name) {
-        Some((_, canonical)) => Verdict::AllowRelay { command: canonical },
+        Some((_, canonical)) => allow(canonical),
         None => reject(
             name,
-            format!("command {name:?} is not permitted (M1 allows find/getMore and protocol commands only)"),
+            format!("command {name:?} is not permitted (read/metadata commands only)"),
+        ),
+    }
+}
+
+/// explain wraps an inner command document. The inner command must itself be a
+/// read command (find/count/distinct/aggregate); its target and pipeline are
+/// classified as if top-level. explain never executes a write, but a
+/// deny-listed target or a write inner command is rejected for defense +
+/// information-hiding parity with the SQL engines' plain-EXPLAIN policy.
+fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+    let Some(inner) = doc.get_document("explain").ok() else {
+        return reject("explain", "explain requires an inner command document");
+    };
+    let Some(inner_name) = command_name(inner) else {
+        return reject("explain", "explain inner command is empty");
+    };
+    match inner_name {
+        "find" | "count" | "distinct" | "aggregate" => match classify(inner, deny, timeout) {
+            Verdict::AllowRelay { .. } => allow("explain"),
+            Verdict::Reject { reason, .. } => reject(
+                "explain",
+                format!("explain inner command rejected: {reason}"),
+            ),
+            Verdict::HandledByProxy { .. } => {
+                reject("explain", "explain inner command not explainable")
+            }
+        },
+        other => reject(
+            "explain",
+            format!("explain inner command {other:?} is not an explainable read command"),
         ),
     }
 }

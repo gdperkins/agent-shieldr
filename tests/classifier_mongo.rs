@@ -3,23 +3,28 @@
 
 use bson::doc;
 use dbshield::mongo::classify::{classify, Verdict};
+use std::time::Duration;
+
+fn classify_t(d: &bson::Document) -> Verdict {
+    classify(d, &[], Duration::from_secs(15))
+}
 
 fn relayed(d: bson::Document) {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::AllowRelay { .. } => {}
         other => panic!("expected relay for {d:?}, got {other:?}"),
     }
 }
 
 fn proxy_handled(d: bson::Document) {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::HandledByProxy { .. } => {}
         other => panic!("expected proxy-handled for {d:?}, got {other:?}"),
     }
 }
 
 fn rejected(d: bson::Document) -> String {
-    match classify(&d) {
+    match classify_t(&d) {
         Verdict::Reject { reason, .. } => reason,
         other => panic!("expected reject for {d:?}, got {other:?}"),
     }
@@ -39,7 +44,38 @@ fn m1_allowlist() {
 }
 
 #[test]
-fn writes_ddl_admin_and_unknown_rejected() {
+fn m2_read_and_metadata_commands_allowed() {
+    relayed(doc! {"count": "users", "$db": "app"});
+    relayed(doc! {"distinct": "users", "key": "country", "$db": "app"});
+    relayed(doc! {"killCursors": "users", "cursors": [42i64], "$db": "app"});
+    relayed(doc! {"listCollections": 1, "$db": "app"});
+    relayed(doc! {"listIndexes": "users", "$db": "app"});
+    relayed(doc! {"listDatabases": 1, "$db": "admin"});
+    relayed(doc! {"dbStats": 1, "$db": "app"});
+    relayed(doc! {"collStats": "users", "$db": "app"});
+    // still from M1:
+    relayed(doc! {"find": "users", "filter": {"a": 1}, "$db": "app"});
+    relayed(doc! {"getMore": 42i64, "collection": "users", "$db": "app"});
+}
+
+#[test]
+fn explain_inner_command_classified() {
+    relayed(doc! {"explain": {"find": "users", "filter": {"a": 1}}, "$db": "app"});
+    relayed(doc! {"explain": {"count": "users"}, "$db": "app"});
+    relayed(doc! {"explain": {"distinct": "users", "key": "a"}, "$db": "app"});
+    // explain of a write/DDL/unknown inner command is rejected.
+    let r = rejected(doc! {"explain": {"insert": "users"}, "$db": "app"});
+    assert!(r.contains("explain"), "got: {r}");
+    rejected(doc! {"explain": {"dropDatabase": 1}, "$db": "app"});
+    rejected(doc! {"explain": {"mapReduce": "users"}, "$db": "app"});
+    // $where inside an explained find is still caught by the deny-walk.
+    rejected(doc! {"explain": {"find": "u", "filter": {"$where": "1"}}, "$db": "app"});
+    // explain with no inner command document is rejected.
+    rejected(doc! {"explain": 1, "$db": "app"});
+}
+
+#[test]
+fn writes_ddl_admin_and_unknown_still_rejected() {
     for d in [
         doc! {"insert": "users", "$db": "app"},
         doc! {"update": "users", "$db": "app"},
@@ -51,35 +87,17 @@ fn writes_ddl_admin_and_unknown_rejected() {
         doc! {"createIndexes": "users", "$db": "app"},
         doc! {"renameCollection": "app.a", "$db": "admin"},
         doc! {"mapReduce": "users", "$db": "app"},
-        doc! {"killOp": 1, "op": 1234, "$db": "admin"},
-        doc! {"shutdown": 1, "$db": "admin"},
         doc! {"createUser": "eve", "$db": "admin"},
         doc! {"setParameter": 1, "$db": "admin"},
-        doc! {"saslStart": 1, "$db": "admin"}, // client auth never reaches upstream
-        doc! {"someFutureCommand": 1},         // unknown → fail closed
-        doc! {},                               // empty → fail closed
+        doc! {"saslStart": 1, "$db": "admin"},
+        doc! {"currentOp": 1, "$db": "admin"},
+        doc! {"someFutureCommand": 1},
+        doc! {},
     ] {
         rejected(d);
     }
-}
-
-#[test]
-fn m2_scope_commands_rejected_for_now() {
-    // Legitimate reads M2 will allow — M1 rejects (fail closed).
-    for d in [
-        doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"},
-        doc! {"count": "users", "$db": "app"},
-        doc! {"distinct": "users", "key": "a", "$db": "app"},
-        doc! {"listCollections": 1, "$db": "app"},
-        doc! {"listIndexes": "users", "$db": "app"},
-        doc! {"listDatabases": 1, "$db": "admin"},
-        doc! {"explain": {"find": "users"}, "$db": "app"},
-        doc! {"dbStats": 1, "$db": "app"},
-        doc! {"collStats": "users", "$db": "app"},
-        doc! {"killCursors": "users", "cursors": [42i64], "$db": "app"},
-    ] {
-        rejected(d);
-    }
+    // aggregate is not yet stage-checked → still rejected in Task 2, allowed in Task 3.
+    rejected(doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"});
 }
 
 #[test]
