@@ -6,4 +6,5 @@
 //! registry yet — those are refused or rejected, never silently skipped.
 
 pub mod classify;
+pub mod scram;
 pub mod wire;

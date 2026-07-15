@@ -36,6 +36,12 @@ mysql_common = { version = "0.37", default-features = false }
 # the flate2 instance mysql_common pulls in.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 sqlparser = { version = "0.62", features = ["visitor"] }
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false }
+md-5 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
+stringprep = "0.1"
 
 [dev-dependencies]
 tokio-postgres = "0.7"

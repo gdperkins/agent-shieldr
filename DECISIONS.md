@@ -509,6 +509,15 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   distinct, listCollections/listIndexes/listDatabases, explain, dbStats,
   collStats, killCursors arrive with the full allowlist in M2; until then
   they are rejected (false-restrictive by design).
+- **SCRAM is hand-assembled from RustCrypto primitives** (`hmac`, `pbkdf2`,
+  `md-5` new; `sha1`/`sha2`/`base64`/`stringprep` already in-tree) rather
+  than a scram crate: MongoDB needs both SHA-1 and SHA-256 mechanisms, the
+  SHA-1 variant uses MongoDB's `md5(user:mongo:password)` credential rule no
+  generic crate implements, and the PG engine's SCRAM (postgres-protocol) is
+  PG-flavored. Verified against the RFC 5802/7677 test vectors in unit tests.
+- **`crc32c` validates OP_MSG checksums** before they are stripped;
+  validate-then-strip (not reject) because conforming drivers may send
+  checksums and dbshield rewrites frames in later milestones anyway.
 
 ## Roadmap: next database targets (survey, 2026-07-14)
 
