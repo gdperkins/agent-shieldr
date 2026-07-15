@@ -405,7 +405,7 @@ fn max_time_ms_not_injected_where_unsupported() {
 
 #[test]
 fn list_collections_filter_drops_denied() {
-    use dbshield::mongo::documents::filter_list_collections;
+    use dbshield::mongo::documents::filter_collections_batch;
     let reply = doc! {
         "cursor": {
             "id": 0i64,
@@ -419,7 +419,7 @@ fn list_collections_filter_drops_denied() {
         "ok": 1.0,
     };
     let deny = vec![DenyTable::parse("payments")];
-    let filtered = filter_list_collections(&reply, "app", &deny).expect("payments removed");
+    let filtered = filter_collections_batch(&reply, "app", &deny).expect("payments removed");
     let batch = filtered
         .get_document("cursor")
         .unwrap()
@@ -432,8 +432,65 @@ fn list_collections_filter_drops_denied() {
     assert_eq!(names, vec!["users", "orders"]);
 
     // Nothing denied → None (forward verbatim).
-    assert!(filter_list_collections(&reply, "app", &[]).is_none());
+    assert!(filter_collections_batch(&reply, "app", &[]).is_none());
     // A qualified rule in another db does not filter here.
     let deny_other = vec![DenyTable::parse("other.payments")];
-    assert!(filter_list_collections(&reply, "app", &deny_other).is_none());
+    assert!(filter_collections_batch(&reply, "app", &deny_other).is_none());
+}
+
+#[test]
+fn list_collections_filter_drops_denied_from_next_batch() {
+    // Mirrors the firstBatch case above, but for a getMore reply's
+    // cursor.nextBatch (a continuation of a listCollections cursor).
+    use dbshield::mongo::documents::filter_collections_batch;
+    let reply = doc! {
+        "cursor": {
+            "id": 777i64,
+            "ns": "app.$cmd.listCollections",
+            "nextBatch": [
+                {"name": "users", "type": "collection"},
+                {"name": "payments", "type": "collection"},
+                {"name": "orders", "type": "collection"},
+            ],
+        },
+        "ok": 1.0,
+    };
+    let deny = vec![DenyTable::parse("payments")];
+    let filtered = filter_collections_batch(&reply, "app", &deny).expect("payments removed");
+    let batch = filtered
+        .get_document("cursor")
+        .unwrap()
+        .get_array("nextBatch")
+        .unwrap();
+    let names: Vec<&str> = batch
+        .iter()
+        .filter_map(|b| b.as_document()?.get_str("name").ok())
+        .collect();
+    assert_eq!(names, vec!["users", "orders"]);
+
+    // Nothing denied → None (forward verbatim).
+    assert!(filter_collections_batch(&reply, "app", &[]).is_none());
+    // A qualified rule in another db does not filter here.
+    let deny_other = vec![DenyTable::parse("other.payments")];
+    assert!(filter_collections_batch(&reply, "app", &deny_other).is_none());
+}
+
+#[test]
+fn reply_cursor_id_reads_the_cursor_id() {
+    use dbshield::mongo::documents::reply_cursor_id;
+
+    let non_zero = doc! {
+        "cursor": {"id": 4321i64, "ns": "app.$cmd.listCollections", "nextBatch": []},
+        "ok": 1.0,
+    };
+    assert_eq!(reply_cursor_id(&non_zero), 4321);
+
+    let exhausted = doc! {
+        "cursor": {"id": 0i64, "ns": "app.$cmd.listCollections", "firstBatch": []},
+        "ok": 1.0,
+    };
+    assert_eq!(reply_cursor_id(&exhausted), 0);
+
+    let absent = doc! {"ok": 1.0};
+    assert_eq!(reply_cursor_id(&absent), 0);
 }

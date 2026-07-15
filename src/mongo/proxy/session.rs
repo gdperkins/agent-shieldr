@@ -8,7 +8,7 @@ use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mongo::classify::{classify, Verdict};
-use crate::mongo::documents::filter_list_collections;
+use crate::mongo::documents;
 use crate::mongo::wire::{
     build_error_doc, build_op_msg, build_op_reply, parse_op_msg, parse_op_query_handshake,
     sanitize_for_upstream, Message, MessageReader, MessageWriter, FLAG_MORE_TO_COME, OP_MSG,
@@ -16,6 +16,7 @@ use crate::mongo::wire::{
 };
 use crate::net::BoxedStream;
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,6 +26,11 @@ pub struct Session {
     upstream: Option<Upstream>,
     shared: Arc<Shared>,
     session_id: String,
+    /// listCollections cursor id -> the db it was issued against. Task 6b:
+    /// the M3 cursor registry pulled forward, scoped to filtering a tracked
+    /// listCollections cursor's getMore reply batches (M3 will generalize
+    /// this to getMore/killCursors known-id policy + lsid handling).
+    lc_cursors: HashMap<i64, String>,
 }
 
 impl Session {
@@ -36,6 +42,7 @@ impl Session {
             upstream: None,
             shared,
             session_id: session_id.to_string(),
+            lc_cursors: HashMap::new(),
         }
     }
 
@@ -205,22 +212,13 @@ impl Session {
             bail!("upstream reply with moreToCome");
         }
         // Deny-collections: hide denied collections from listCollections
-        // output. A separate reply-side rewrite from the request-side
-        // maxTimeMS injection above — both may apply to one command.
-        if command == "listCollections" && !self.shared.deny.is_empty() {
-            let parsed_reply = match parse_op_msg(&reply) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.audit_violation(&format!(
-                        "listCollections reply parse failed with deny-collections active: {e}"
-                    ));
-                    bail!("listCollections reply parse failed (fail closed): {e}");
-                }
-            };
-            if let Some(filtered) =
-                filter_list_collections(&parsed_reply.doc, db, &self.shared.deny)
-            {
-                let frame = build_op_msg(0, msg.request_id, &filtered);
+        // output — including subsequent getMore batches of a tracked
+        // listCollections cursor. A separate reply-side rewrite from the
+        // request-side maxTimeMS injection above — both may apply to one
+        // command. Fail closed on parse failure while a deny-list is active;
+        // never forward an unparsed reply in that case.
+        match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
+            Ok(Some(frame)) => {
                 self.writer.write_frame(&frame).await?;
                 self.audit_statement(
                     command,
@@ -231,6 +229,11 @@ impl Session {
                     started.elapsed().as_millis() as u64,
                 );
                 return Ok(());
+            }
+            Ok(None) => {} // forward the reply verbatim below
+            Err(e) => {
+                self.audit_violation(&e.to_string());
+                bail!("{e}");
             }
         }
         self.writer.forward(&reply).await?;
@@ -243,6 +246,87 @@ impl Session {
             started.elapsed().as_millis() as u64,
         );
         Ok(())
+    }
+
+    /// Decides the outbound reply frame for deny-collections filtering,
+    /// fail-closed. `Ok(Some(frame))`: send this rewritten frame instead of
+    /// the upstream reply. `Ok(None)`: forward the reply verbatim (no
+    /// deny-list active, command untracked, or nothing was filtered).
+    /// `Err`: the reply could not be trusted while a deny-list is active —
+    /// the caller must audit the violation and tear the session down rather
+    /// than forward it.
+    ///
+    /// listCollections: registers a non-zero `cursor.id` against `db` (a
+    /// later getMore batch from the same cursor may hold denied names the
+    /// first batch never saw — see `lc_cursors`) and filters
+    /// `cursor.firstBatch`. getMore: if the request's cursor id is a tracked
+    /// listCollections cursor, filters `cursor.nextBatch` against the db it
+    /// was registered under (the registry, not the getMore command's `$db`,
+    /// is authoritative — they should always match) and unregisters once the
+    /// cursor is exhausted (`cursor.id == 0`). killCursors: drops killed ids
+    /// from the registry — best-effort hygiene; the map is dropped at
+    /// session end regardless.
+    fn filtered_reply_frame(
+        &mut self,
+        command: &str,
+        db: &str,
+        doc: &bson::Document,
+        request_id: i32,
+        reply: &Message,
+    ) -> Result<Option<bytes::Bytes>> {
+        if self.shared.deny.is_empty() {
+            return Ok(None);
+        }
+        match command {
+            "listCollections" => {
+                let parsed_reply = parse_op_msg(reply).map_err(|e| {
+                    anyhow::anyhow!(
+                        "listCollections reply parse failed with deny-collections active: {e}"
+                    )
+                })?;
+                let cid = documents::reply_cursor_id(&parsed_reply.doc);
+                if cid != 0 {
+                    self.lc_cursors.insert(cid, db.to_string());
+                }
+                Ok(
+                    documents::filter_collections_batch(&parsed_reply.doc, db, &self.shared.deny)
+                        .map(|filtered| build_op_msg(0, request_id, &filtered)),
+                )
+            }
+            "getMore" => {
+                let Some(cid) = doc.get_i64("getMore").ok() else {
+                    return Ok(None);
+                };
+                let Some(reg_db) = self.lc_cursors.get(&cid).cloned() else {
+                    return Ok(None);
+                };
+                let parsed_reply = parse_op_msg(reply).map_err(|e| {
+                    anyhow::anyhow!(
+                        "tracked listCollections getMore reply parse failed with deny-collections active: {e}"
+                    )
+                })?;
+                if documents::reply_cursor_id(&parsed_reply.doc) == 0 {
+                    self.lc_cursors.remove(&cid);
+                }
+                Ok(documents::filter_collections_batch(
+                    &parsed_reply.doc,
+                    &reg_db,
+                    &self.shared.deny,
+                )
+                .map(|filtered| build_op_msg(0, request_id, &filtered)))
+            }
+            "killCursors" => {
+                if let Ok(ids) = doc.get_array("cursors") {
+                    for id in ids {
+                        if let Some(v) = id.as_i64() {
+                            self.lc_cursors.remove(&v);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn reject(&mut self, msg: &Message, command: &str, db: &str, reason: &str) -> Result<()> {
