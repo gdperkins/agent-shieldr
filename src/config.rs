@@ -350,9 +350,6 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         if !masks.is_empty() {
             bail!("field masking for MongoDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
         }
-        if !deny_tables.is_empty() {
-            bail!("--deny-table for MongoDB is not implemented yet (spec milestone M2)");
-        }
         tracing::warn!("MongoDB engine: result caps are not enforced yet (spec milestone M5)");
     }
 
@@ -1050,5 +1047,26 @@ mod tests {
         let mut with_copy = base;
         with_copy.allow_copy_to = true;
         assert!(resolve(&with_copy).is_err());
+    }
+
+    #[test]
+    fn mongo_deny_table_is_now_accepted() {
+        // M1 fenced --deny-table off for MongoDB; M2 accepts it.
+        let mut args = RunArgs {
+            upstream: Some("mongodb://u:p@h/app".into()),
+            ..RunArgs::default()
+        };
+        args.deny_table = vec!["payments".into()];
+        let settings = resolve(&args).expect("deny-table must be accepted for mongodb in M2");
+        assert_eq!(settings.engine, Engine::MongoDb);
+        assert_eq!(settings.deny_tables, vec!["payments".to_string()]);
+
+        // masking is still fenced (M4).
+        let mut masked = RunArgs {
+            upstream: Some("mongodb://u:p@h/app".into()),
+            ..RunArgs::default()
+        };
+        masked.mask = vec!["users.email".into()];
+        assert!(resolve(&masked).unwrap_err().to_string().contains("M4"));
     }
 }

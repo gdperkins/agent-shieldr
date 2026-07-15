@@ -316,6 +316,7 @@ mod tests {
                 logical_session_timeout_minutes: Some(30),
                 sasl_mechanisms: vec![],
             },
+            deny: vec![],
         })
     }
 
