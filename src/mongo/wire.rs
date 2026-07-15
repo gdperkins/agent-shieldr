@@ -205,6 +205,12 @@ pub fn sanitize_for_upstream(m: &Message) -> Result<Message> {
     } else {
         0
     };
+    // Defense-in-depth: the session always parses (which rejects a frame this
+    // short) before sanitizing, but this is a pub fn — guard the rebuild so the
+    // flags write below cannot index out of bounds on a hostile short frame.
+    if m.frame.len() < HEADER_LEN + 4 + strip {
+        bail!("OP_MSG frame too short to sanitize");
+    }
     let mut frame = BytesMut::from(&m.frame[..m.frame.len() - strip]);
     let new_len = frame.len() as i32;
     frame[..4].copy_from_slice(&new_len.to_le_bytes());
@@ -443,6 +449,21 @@ mod tests {
         // Untouched message passes through byte-identical.
         let plain = msg(raw_op_msg(7, 0, &doc! {"find": "users"}, false));
         assert_eq!(sanitize_for_upstream(&plain).unwrap().frame, plain.frame);
+    }
+
+    #[test]
+    fn sanitize_rejects_short_checksum_frame_without_panicking() {
+        // A hostile frame that sets CHECKSUM_PRESENT but is too short to carry
+        // both 4 flag bytes and a 4-byte checksum after the header: body is
+        // exactly the 4 flag bytes (frame len 20). Stripping the "checksum"
+        // would leave a 16-byte frame, so the flags rewrite at [16..20] would
+        // index out of bounds — the guard must reject it, not panic.
+        let mut frame = 20i32.to_le_bytes().to_vec(); // messageLength = 20
+        frame.extend_from_slice(&9i32.to_le_bytes()); // requestID
+        frame.extend_from_slice(&0i32.to_le_bytes()); // responseTo
+        frame.extend_from_slice(&OP_MSG.to_le_bytes());
+        frame.extend_from_slice(&FLAG_CHECKSUM_PRESENT.to_le_bytes()); // 4-byte body
+        assert!(sanitize_for_upstream(&msg(frame)).is_err());
     }
 
     #[test]

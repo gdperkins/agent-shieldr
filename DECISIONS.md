@@ -536,6 +536,15 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   SCRAM and the privilege preflight for real. The driver links `rustls`;
   the existing `ensure_crypto_provider` pattern from the MySQL suite
   resolves the dual-crypto-backend panic.
+- **CI runs the full four-database matrix** (`postgres:16-alpine` +
+  `mysql:8.0` + `mariadb:10.6` + `mongo:7.0` + `mongo:8.0`): the MongoDB
+  classifier and integration suites are wired into `.github/workflows/ci.yml`
+  (image pre-pull + `cargo test --test classifier_mongo` +
+  `--test integration_mongo`), so the layer-1 allowlist and the real-server
+  two-layer write-block proofs run in the gate, not just under `just test`
+  locally. `mongodb` is a dev-dependency only (it transitively pulls
+  `mongocrypt-sys`, a C `-sys` crate, into the test build; the musl release
+  binary compiles no dev-deps and stays C-toolchain-free).
 
 ## Roadmap: next database targets (survey, 2026-07-14)
 
