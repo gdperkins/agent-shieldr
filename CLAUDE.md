@@ -54,14 +54,19 @@ tokio-postgres client (it uses the extended protocol natively).
 
 ## Layout
 
-Per-engine stacks under `src/pg/` (PostgreSQL) and `src/mysql/` (MySQL/MariaDB),
-selected by the upstream URL scheme in `main.rs`. `src/pg/proxy/` connection
+Per-engine stacks under `src/pg/` (PostgreSQL), `src/mysql/` (MySQL/MariaDB),
+and `src/mongo/` (MongoDB), selected by the upstream URL scheme in `main.rs`.
+`src/pg/proxy/` connection
 lifecycle + session state machine; `src/pg/policy/` classify + rewrite (pg_query);
 `src/pg/masking/` rules, catalog OID map, DataRow rewrite. `src/mysql/` mirrors it:
 `packets.rs` framing, `classify.rs` (sqlparser allowlist: SELECT/SHOW/EXPLAIN/
 USE/SET/transactions, function blocklist, deny-tables), `columns.rs`
 ColumnDefinition41 → mask resolution + view catalog, `resultset.rs` text +
 binary row rewrite, `proxy/` upstream auth + client handshake + session relay.
+`src/mongo/` is command-based (no SQL): `wire.rs` OP_MSG framing,
+`classify.rs` command allowlist + JS deny-walk, `scram.rs` upstream auth
+core, `proxy/` preflight (privilege-verified read-only upstream user — the
+layer-2 analog) + hello-terminating session relay.
 Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
 connector + stream types; `src/masking.rs` mask strategies + rule
 parsing/matching (both engines); `src/rules.rs` deny-table rules; `src/audit/`
