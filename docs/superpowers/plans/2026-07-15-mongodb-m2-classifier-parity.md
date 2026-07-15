@@ -963,6 +963,8 @@ git commit -m "feat: MongoDB maxTimeMS injection on time-bounded reads (per-comm
 
 Deny-collections rejects *access*; this hides *existence*. `listCollections` returns a cursor whose `firstBatch` lists collection metadata; drop denied entries before forwarding. This is the engine's first reply-side rewrite (M4's masking generalizes it).
 
+> **Amendment (Task 6b, user-approved):** the first-batch filter leaks denied names via `getMore` when a database has more collections than one batch holds (`cursor.id != 0`). Rather than document this as an M2 limitation, the M3 cursor registry was pulled forward — a per-session `lc_cursors` map tracks a listCollections cursor's id so its `getMore` `nextBatch` replies are filtered too, and a parse failure on any tracked reply (deny active) fails closed. `filter_list_collections` was generalized to `filter_collections_batch` (firstBatch OR nextBatch). See `.superpowers/sdd/task-6b-brief.md` and the M3 note below.
+
 **Files:**
 - Modify: `src/mongo/proxy/session.rs`, `tests/classifier_mongo.rs` (a pure-function test for the filter) — the reply-path wiring is integration-tested in Task 7.
 - Create: `src/mongo/documents.rs` (the reply-filter helper, so the session file stays focused; M4 grows this file)
@@ -1255,6 +1257,6 @@ git commit -m "test: MongoDB M2 integration suite (aggregate, deny-collections, 
 - Task order is strict: 1 (config/Shared.deny) → 2 (allowlist + signature) → 3 (aggregate) → 4 (deny) → 5 (maxTimeMS) → 6 (listCollections filter) → 7 (integration). Each keeps `cargo test --lib mongo:: && cargo test --test classifier_mongo` green.
 - **Carried M1 lesson:** the JS deny-walk already recurses into `Bson::JavaScriptCodeWithScope.scope`, and `tailable`/`awaitData` use `flag_set` (reject any present non-`false` value). Do not regress either when editing `classify.rs`.
 - Scope note vs the spec: deny-collections `listCollections` filtering IS in M2 (Task 6), matching the approved spec. If Task 6 balloons, it can split without blocking Tasks 1-5's classifier gate — but the plan keeps it in M2.
-- M3 (cursor & session surface: cursor registry, getMore/killCursors known-id policy, lsid relay + endSessions hardening) starts only after the M2 gate passes.
+- M3 (cursor & session surface: cursor registry, getMore/killCursors known-id policy, lsid relay + endSessions hardening) starts only after the M2 gate passes. **Note:** M2 pulled a *narrow* slice of the cursor registry forward (Task 6b) — a per-session `lc_cursors` map used only to filter listCollections `getMore` batches for deny-collections. M3 generalizes this into the full registry: known-id *policy* (reject getMore/killCursors on unregistered ids), all cursor kinds (not just listCollections), and lsid/endSessions handling. M3 should build on `lc_cursors`, not duplicate it.
 
 
