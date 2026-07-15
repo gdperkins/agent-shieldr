@@ -214,8 +214,18 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
         .await
         .map_err(|e| DbShieldError::UpstreamAuth(format!("saslContinue: {e:#}")))?;
     scram.verify_server_final(&sasl_payload(&reply)?)?;
-    // Some servers need one empty saslContinue to mark the conversation done.
+    // verify_server_final already settled authenticity; this only drains the
+    // conversation to `done`. Cap it: a conformant server needs zero or one
+    // extra empty-payload round. Anything more is a misbehaving (though
+    // already-verified) peer — fail closed rather than spin.
+    let mut rounds = 0;
     while !reply.get_bool("done").unwrap_or(false) {
+        rounds += 1;
+        if rounds > 3 {
+            bail!(DbShieldError::UpstreamAuth(
+                "SCRAM conversation did not complete within the expected number of rounds".into()
+            ));
+        }
         reply = up
             .run_command(
                 &auth_db,
