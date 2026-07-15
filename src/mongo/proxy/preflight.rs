@@ -10,7 +10,7 @@ use super::upstream::{self, ServerSnapshot};
 use crate::config::UpstreamConfig;
 use crate::errors::DbShieldError;
 use anyhow::{bail, Context, Result};
-use bson::{doc, Document};
+use bson::{doc, Bson, Document};
 use std::time::Duration;
 
 /// Actions a read-only user may hold. The built-in `read` role grants a
@@ -52,17 +52,26 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
             bail!("malformed privilege entry {privilege:?}");
         };
         let resource = p.get_document("resource").cloned().unwrap_or_default();
-        let actions = p.get_array("actions").cloned().unwrap_or_default();
-        for action in &actions {
-            let name = action.as_str().unwrap_or("(non-string action)");
-            if !READ_ACTIONS.contains(&name) {
-                bail!(
-                    "upstream user holds the {name:?} action on {resource:?} — dbshield \
-                     requires a read-only upstream user and refuses to start otherwise \
-                     (no opt-out). Create one:\n  use admin\n  db.createUser({{user: \
-                     \"dbshield\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
-                );
+        // Fail closed: present-but-non-array actions must refuse.
+        // Absent actions passes (entry grants nothing, not a write risk).
+        match p.get("actions") {
+            None => {
+                // Absent actions is fine; proceed to next privilege.
             }
+            Some(Bson::Array(actions)) => {
+                for action in actions {
+                    let name = action.as_str().unwrap_or("(non-string action)");
+                    if !READ_ACTIONS.contains(&name) {
+                        bail!(
+                            "upstream user holds the {name:?} action on {resource:?} — dbshield \
+                             requires a read-only upstream user and refuses to start otherwise \
+                             (no opt-out). Create one:\n  use admin\n  db.createUser({{user: \
+                             \"dbshield\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
+                        );
+                    }
+                }
+            }
+            Some(_) => bail!("malformed privilege entry: 'actions' is not an array in {p:?}"),
         }
     }
     Ok(())
@@ -163,5 +172,40 @@ mod tests {
         assert!(verify_privileges(&s).is_err());
         // Authenticated with zero privileges: pass (can't write with nothing).
         verify_privileges(&status(vec![])).unwrap();
+    }
+
+    #[test]
+    fn non_string_action_refuses() {
+        // Fail closed: actions array with a non-string element must refuse.
+        let s = status(vec![doc! {
+            "resource": {"db": "app", "collection": ""},
+            "actions": ["find", 42i32],
+        }]);
+        assert!(verify_privileges(&s).is_err());
+    }
+
+    #[test]
+    fn authenticated_but_privileges_key_absent_refuses() {
+        // Fail closed: non-empty authenticatedUsers but missing
+        // authenticatedUserPrivileges key must refuse.
+        let s = doc! {
+            "authInfo": {
+                "authenticatedUsers": [{"user": "shield", "db": "admin"}],
+                "authenticatedUserRoles": [{"role": "read", "db": "app"}],
+                // Intentionally no authenticatedUserPrivileges key
+            },
+            "ok": 1.0,
+        };
+        assert!(verify_privileges(&s).is_err());
+    }
+
+    #[test]
+    fn actions_string_not_array_refuses() {
+        // Fail closed: actions field that is a string (not an array) must refuse.
+        let s = status(vec![doc! {
+            "resource": {"db": "app", "collection": ""},
+            "actions": "find",  // string instead of array
+        }]);
+        assert!(verify_privileges(&s).is_err());
     }
 }
