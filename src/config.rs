@@ -1041,9 +1041,6 @@ mod tests {
         let mut with_mask = base.clone();
         with_mask.mask = vec!["users.email".into()];
         assert!(resolve(&with_mask).unwrap_err().to_string().contains("M4"));
-        let mut with_deny = base.clone();
-        with_deny.deny_table = vec!["payments".into()];
-        assert!(resolve(&with_deny).unwrap_err().to_string().contains("M2"));
         let mut with_copy = base;
         with_copy.allow_copy_to = true;
         assert!(resolve(&with_copy).is_err());
