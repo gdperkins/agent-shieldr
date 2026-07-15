@@ -493,6 +493,23 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 
 **MySQL/MariaDB parity project complete (M1–M6).**
 
+## MongoDB engine (M1)
+
+- **Classification is a command-name allowlist over BSON — no parser
+  dependency.** The command is the first key of the OP_MSG kind-0 document;
+  unknown or future command names reject (fail closed). The `bson` crate is
+  the codec (the `postgres-protocol`/`mysql_common` analog — not a client);
+  the data path relays raw frames. (Spec: 2026-07-15 design, Decisions §4.)
+- **The JavaScript deny-walk, transaction-field rejection, and tailable
+  rejection ship in M1**, not M2: `find` is allowed in M1, and `$where` in a
+  find filter is a server-side JavaScript escape hatch — the classifier walks
+  every key at every depth of every command document before allowing it.
+- **M1 allowlist is find/getMore + protocol commands** (hello/isMaster
+  proxy-answered; ping/buildInfo/endSessions relayed). aggregate, count,
+  distinct, listCollections/listIndexes/listDatabases, explain, dbStats,
+  collStats, killCursors arrive with the full allowlist in M2; until then
+  they are rejected (false-restrictive by design).
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

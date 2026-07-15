@@ -5,4 +5,5 @@
 //! read-only upstream user. No masking/deny-collections/result caps/cursor
 //! registry yet — those are refused or rejected, never silently skipped.
 
+pub mod classify;
 pub mod wire;
