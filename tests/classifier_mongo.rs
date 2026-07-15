@@ -3,6 +3,7 @@
 
 use bson::doc;
 use dbshield::mongo::classify::{classify, Verdict};
+use dbshield::rules::DenyTable;
 use std::time::Duration;
 
 fn classify_t(d: &bson::Document) -> Verdict {
@@ -228,6 +229,78 @@ fn javascript_escape_hatches_rejected_at_any_depth() {
     rejected(
         doc! {"find": "u", "filter": {"x": bson::Bson::JavaScriptCodeWithScope(
         bson::JavaScriptCodeWithScope { code: "f".into(), scope })}, "$db": "app"},
+    );
+}
+
+fn classify_deny(d: &bson::Document, deny: &[DenyTable]) -> Verdict {
+    classify(d, deny, std::time::Duration::from_secs(15))
+}
+fn relayed_deny(d: bson::Document, deny: &[DenyTable]) {
+    match classify_deny(&d, deny) {
+        Verdict::AllowRelay { .. } => {}
+        other => panic!("expected relay for {d:?}, got {other:?}"),
+    }
+}
+fn rejected_deny(d: bson::Document, deny: &[DenyTable]) -> String {
+    match classify_deny(&d, deny) {
+        Verdict::Reject { reason, .. } => reason,
+        other => panic!("expected reject for {d:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn deny_collection_command_targets() {
+    let deny = vec![DenyTable::parse("payments")];
+    // Direct targets rejected.
+    for d in [
+        doc! {"find": "payments", "$db": "app"},
+        doc! {"aggregate": "payments", "pipeline": [], "cursor": {}, "$db": "app"},
+        doc! {"count": "payments", "$db": "app"},
+        doc! {"distinct": "payments", "key": "amt", "$db": "app"},
+        doc! {"listIndexes": "payments", "$db": "app"},
+        doc! {"collStats": "payments", "$db": "app"},
+        doc! {"explain": {"find": "payments"}, "$db": "app"},
+    ] {
+        let r = rejected_deny(d, &deny);
+        assert!(r.contains("payments") || r.contains("deny"), "got: {r}");
+    }
+    // Other collections still allowed.
+    relayed_deny(doc! {"find": "users", "$db": "app"}, &deny);
+}
+
+#[test]
+fn deny_collection_qualified_and_pipeline_refs() {
+    // Qualified rule fires only in its database.
+    let deny = vec![DenyTable::parse("secret.payments")];
+    rejected_deny(doc! {"find": "payments", "$db": "secret"}, &deny);
+    relayed_deny(doc! {"find": "payments", "$db": "app"}, &deny);
+
+    // Pipeline join references at any depth.
+    let deny = vec![DenyTable::parse("payments")];
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$lookup": {"from": "payments", "as": "p"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$graphLookup": {"from": "payments", "startWith": "$x", "connectFromField": "a", "connectToField": "b", "as": "p"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$unionWith": {"coll": "payments"}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
+    );
+    // nested inside $facet.
+    rejected_deny(
+        doc! {"aggregate": "users", "pipeline": [
+            {"$facet": {"a": [{"$lookup": {"from": "payments", "as": "p"}}]}}
+        ], "cursor": {}, "$db": "app"},
+        &deny,
     );
 }
 
