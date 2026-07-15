@@ -1,20 +1,23 @@
 # dbshield
 
-A single-binary read-only **PostgreSQL and MySQL/MariaDB** proxy for AI coding
-agents. Point it at your real database and hand the agent a `localhost`
-connection string. The agent never sees your credentials and **physically
-cannot write** to the database — writes are blocked by three independent
-layers, sensitive columns are masked in-flight, result sizes are capped, and
-every statement the agent attempts is written to a structured audit log.
+A single-binary read-only **PostgreSQL, MySQL/MariaDB, and MongoDB** proxy for
+AI coding agents. Point it at your real database and hand the agent a
+`localhost` connection string. The agent never sees your credentials and
+**physically cannot write** to the database — writes are blocked by
+independent layers, sensitive columns are masked in-flight (PostgreSQL/
+MySQL), result sizes are capped, and every statement the agent attempts is
+written to a structured audit log.
 
 ```
 agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real PostgreSQL
 agent ──mysql wire,    plaintext, 127.0.0.1──▶ dbshield ──TLS, caching_sha2──▶ your real MySQL/MariaDB
+agent ──mongodb wire,  plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real MongoDB
 ```
 
 The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
-`mysql://` (or `mariadb://`) for MySQL/MariaDB. Everything below applies to
-both unless noted; see [MySQL / MariaDB](#mysql--mariadb) for the specifics.
+`mysql://` (or `mariadb://`) for MySQL/MariaDB, `mongodb://` for MongoDB.
+Everything below applies to all engines unless noted; see
+[MySQL / MariaDB](#mysql--mariadb) and [MongoDB](#mongodb) for the specifics.
 
 Zero infrastructure changes: no database extensions, no gateway to deploy, no
 accounts, **no telemetry, ever**.
@@ -228,6 +231,57 @@ it only for `VERIFY_IDENTITY` (see `DECISIONS.md`).
 `dbshield check "mysql://…"` runs the MySQL preflight (connectivity, auth,
 guard verification, multiplexing-pooler probe) standalone.
 
+## MongoDB
+
+Point dbshield at a `mongodb://` upstream and it serves a read-only, audited
+view over the MongoDB wire protocol (`OP_MSG`):
+
+```
+dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" \
+  --deny-table payments
+```
+
+Supported servers: **MongoDB 7.0+** (wire version 17+; below that, refused at
+startup — 8.0 is also tested). Three independent layers apply:
+
+1. **Command classification** — an allowlist over BSON command names, no
+   parser dependency: the full read/metadata surface (`find`, `getMore`,
+   `killCursors`, `count`, `distinct`, `aggregate`, `listCollections`,
+   `listIndexes`, `listDatabases`, `dbStats`, `collStats`, `explain`); `ping`/
+   `buildInfo`/`endSessions` are relayed and `hello`/`isMaster` are answered by
+   the proxy directly. `aggregate` pipelines are themselves an allowlist of
+   stages (walked into `$facet`/`$lookup`/`$unionWith` sub-pipelines);
+   write-capable stages (`$out`, `$merge`) and admin/JS stages
+   (`$changeStream`, `$currentOp`, …) are rejected. `explain` classifies its
+   inner command (find/count/distinct/aggregate) as if top-level. Everything
+   else — inserts/updates/deletes, DDL, `mapReduce`, multi-document
+   transactions — is rejected, as is server-side JavaScript (`$where`/
+   `$function`/`$accumulator`, rejected at any nesting depth) and
+   tailable/awaitData cursors.
+2. **Mandatory privilege-verified upstream user** — unlike the PG/MySQL
+   "optional restricted role" pattern, dbshield refuses to start unless the
+   configured upstream user's roles resolve to read-only actions (an
+   allowlist of action names; an unrecognized action name fails closed).
+3. **Deny-collections** — `--deny-table` rejects a denied collection as a
+   command target or aggregate join reference (`$lookup`/`$graphLookup`/
+   `$unionWith`) at any pipeline depth, *and* filters it out of
+   `listCollections` output (existence-hiding, including `getMore`
+   continuations of a listCollections cursor) — matched against each
+   command's own `$db`.
+
+**`maxTimeMS`** is injected or clamped on every time-bounded read (find,
+aggregate, count, distinct, list*/`*Stats`, explain) — the per-command analog
+of the SQL engines' `statement_timeout`, since MongoDB has no session-level
+timeout; a client value already at or under the configured `--timeout` is
+left untouched. `getMore` is excluded: the server rejects `maxTimeMS` on a
+getMore for a non-awaitData cursor, and every cursor here is non-awaitData
+(tailable cursors are rejected outright).
+
+Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
+"mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
+verification) standalone. Column masking and the row-cap/cursor-accounting
+layer are not implemented yet (planned; see `DECISIONS.md`).
+
 ## Development
 
 ```sh
@@ -256,16 +310,19 @@ cancel.
 
 ## Limitations (v1)
 
-- PostgreSQL and MySQL/MariaDB are both supported. The MySQL X Protocol
-  (`mysqlx`, port 33060) is out of scope — dbshield speaks the classic protocol
-  only — and `caching_sha2_password` *full* authentication requires TLS
-  (fast-path cached auth works on any channel).
+- PostgreSQL, MySQL/MariaDB, and MongoDB are all supported. The MySQL X
+  Protocol (`mysqlx`, port 33060) is out of scope — dbshield speaks the
+  classic protocol only — and `caching_sha2_password` *full* authentication
+  requires TLS (fast-path cached auth works on any channel).
 - Read-only only — no write approval workflow.
 - Deny-tables match statement-visible relations; a view whose *base* table is
   deny-listed is **not** blocked unless the view itself is listed (masking, by
   contrast, does resolve through views). See `DECISIONS.md`.
 - Masking is not applied inside binary `COPY` streams — `COPY` is blocked while
   masking is configured.
+- MongoDB has no column masking or row-cap/cursor-accounting layer yet
+  (deny-collections and maxTimeMS injection are implemented; see
+  [MongoDB](#mongodb)).
 - One upstream connection per client connection (no pooling).
 
 ## License

@@ -215,9 +215,11 @@ async fn finds_work_and_writes_are_rejected_by_layer1() {
             .iter()
             .any(|e| e.decision.as_deref() == Some("rejected")
                 && e.kind.as_deref() == Some("insert")));
+        // "rewritten", not "allowed": the client sends no maxTimeMS, so M2's
+        // injection (Task 5) always rewrites this find before relaying it.
         assert!(events
             .iter()
-            .any(|e| e.decision.as_deref() == Some("allowed")
+            .any(|e| e.decision.as_deref() == Some("rewritten")
                 && e.kind.as_deref() == Some("find")
                 && e.engine.as_deref() == Some("mongodb")));
     }
@@ -289,22 +291,101 @@ async fn preflight_refuses_write_capable_upstream_user() {
 }
 
 #[tokio::test]
-async fn m2_scope_reads_and_js_operators_are_rejected() {
+async fn js_operators_are_rejected_in_allowed_commands() {
     for tag in TAGS {
         let env = start_env(tag, |_| {}).await;
         let client = through_proxy(&env).await;
         let db = client.database("app");
-        // aggregate is M2 scope: rejected today, never silently misbehaving.
-        let err = db
-            .run_command(doc! {"aggregate": "users", "pipeline": [], "cursor": {}})
-            .await
-            .unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
         // $where in an allowed command is rejected by the deny-walk.
         let err = db
             .run_command(doc! {"find": "users", "filter": {"$where": "true"}})
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("$where"), "[{tag}]");
+    }
+}
+
+#[tokio::test]
+async fn m2_aggregate_and_metadata_reads_work() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let client = through_proxy(&env).await;
+        let db = client.database("app");
+        // aggregate through the proxy returns grouped results.
+        let mut cursor = db
+            .collection::<mongodb::bson::Document>("users")
+            .aggregate(vec![doc! {"$group": {"_id": null, "n": {"$sum": 1}}}])
+            .await
+            .expect("aggregate");
+        use futures_util::StreamExt;
+        let first = cursor.next().await.expect("a row").expect("doc");
+        assert_eq!(first.get_i32("n").unwrap_or(0), 250);
+        // listCollections works.
+        let names = db.list_collection_names().await.expect("listCollections");
+        assert!(names.iter().any(|n| n == "users"), "[{tag}]");
+        // $out is rejected (write-capable stage).
+        let err = db
+            .run_command(doc! {"aggregate": "users", "pipeline": [{"$out": "leak"}], "cursor": {}})
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
+    }
+}
+
+#[tokio::test]
+async fn m2_deny_collection_blocks_access_and_hides_it() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| s.deny_tables = vec!["payments".into()]).await;
+        // seed a payments collection directly (root).
+        let root = root_client(env.db_port).await;
+        root.database("app")
+            .collection::<mongodb::bson::Document>("payments")
+            .insert_one(doc! {"amt": 100})
+            .await
+            .unwrap();
+        let client = through_proxy(&env).await;
+        let db = client.database("app");
+        // find on the denied collection is rejected.
+        let err = db
+            .run_command(doc! {"find": "payments", "filter": {}})
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("dbshield"), "[{tag}] denied find");
+        // payments is hidden from listCollections.
+        let names = db.list_collection_names().await.expect("listCollections");
+        assert!(
+            !names.iter().any(|n| n == "payments"),
+            "[{tag}] payments hidden"
+        );
+        assert!(
+            names.iter().any(|n| n == "users"),
+            "[{tag}] users still listed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m2_max_time_ms_is_injected() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| s.timeout = std::time::Duration::from_millis(1234)).await;
+        let client = through_proxy(&env).await;
+        // A find succeeds (bound is generous); assert the audit shows a rewrite.
+        use futures_util::StreamExt;
+        let _ = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .find(doc! {})
+            .await
+            .unwrap()
+            .next()
+            .await;
+        let events = read_audit(&env).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision.as_deref() == Some("rewritten")
+                    && e.kind.as_deref() == Some("find")),
+            "[{tag}] find must be audited as rewritten (maxTimeMS injected)"
+        );
     }
 }

@@ -546,6 +546,54 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `mongocrypt-sys`, a C `-sys` crate, into the test build; the musl release
   binary compiles no dev-deps and stays C-toolchain-free).
 
+## MongoDB engine (M2)
+
+- **Deny-collections match `(db, collection)` off each command's own `$db`.**
+  MongoDB drivers attach `$db` to every command, so — unlike the MySQL
+  engine's `USE`/session-tracked current database — there is no state to
+  track: the reference database is always in the command. `rules::DenyTable`
+  is reused (schema = database); its case-insensitive matcher is strictly
+  more-denying than MongoDB's case-sensitive names (deny-by-default).
+- **The aggregate stage list is an allowlist**, walked through `$facet`,
+  `$lookup.pipeline`, and `$unionWith.pipeline`. `$out`/`$merge` (writes),
+  `$changeStream`, `$currentOp`/`$listSessions`/`$listLocalSessions`/
+  `$planCacheStats`, and the `$collStats`/`$indexStats` stages are rejected;
+  an unknown stage fails closed. A pipeline element that is not a
+  single-key document is rejected.
+- **`maxTimeMS` is injected/clamped on time-bounded reads** (find, aggregate,
+  count, distinct, list*/*Stats, explain) — the per-command statement-timeout
+  analog, since MongoDB has no session-level timeout. A client value at or
+  under the bound is forwarded unchanged; a larger value or absence triggers
+  a rewrite (audited `rewritten`). This is the engine's first request
+  re-encode; result-set frames still stream verbatim. `getMore` is
+  deliberately excluded — the server only accepts `maxTimeMS` on a getMore
+  against an awaitData (tailable) cursor and rejects it with `BadValue:
+  cannot set maxTimeMS on getMore command for a non-awaitData cursor`
+  otherwise, and this engine rejects all tailable/awaitData cursors, so
+  injecting it would break every multi-batch read.
+- **`explain` classifies its inner command** (find/count/distinct/aggregate
+  only) as if top-level — deny-collections and the stage allowlist apply to
+  the inner command, and plain explain of a write/DDL/unknown inner command
+  is rejected (information-hiding parity with the SQL engines' plain-EXPLAIN
+  policy).
+- **`listCollections` replies are filtered** to drop deny-listed collections
+  (existence-hiding on top of access-denial) — the engine's first reply-side
+  rewrite; M4's masking generalizes the mechanism.
+- **listCollections deny-filtering covers all batches via a per-session
+  cursor registry (`lc_cursors`) pulled forward from M3** — a listCollections
+  cursor is tracked so its getMore `nextBatch` replies are filtered too; an
+  unparseable tracked reply fails closed. M3 generalizes this into the full
+  cursor registry (known-id policy, all cursor kinds).
+- **Integration proof**: `tests/integration_mongo.rs` exercises the full M2
+  surface against both `mongo:7.0` and `mongo:8.0` — an aggregate pipeline
+  returns real grouped results and `listCollections` works
+  (`m2_aggregate_and_metadata_reads_work`, which also proves `$out` is
+  rejected with the synthetic `dbshield` error), a deny-listed collection's
+  `find` is rejected and the collection is absent from `listCollections`
+  (`m2_deny_collection_blocks_access_and_hides_it`), and a `find` under a
+  short configured timeout is audited `decision == "rewritten"`
+  (`m2_max_time_ms_is_injected`, proving maxTimeMS injection end-to-end).
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded
