@@ -208,22 +208,29 @@ impl Session {
         // output. A separate reply-side rewrite from the request-side
         // maxTimeMS injection above — both may apply to one command.
         if command == "listCollections" && !self.shared.deny.is_empty() {
-            if let Ok(parsed_reply) = parse_op_msg(&reply) {
-                if let Some(filtered) =
-                    filter_list_collections(&parsed_reply.doc, db, &self.shared.deny)
-                {
-                    let frame = build_op_msg(0, msg.request_id, &filtered);
-                    self.writer.write_frame(&frame).await?;
-                    self.audit_statement(
-                        command,
-                        db,
-                        doc,
-                        decision,
-                        None,
-                        started.elapsed().as_millis() as u64,
-                    );
-                    return Ok(());
+            let parsed_reply = match parse_op_msg(&reply) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.audit_violation(&format!(
+                        "listCollections reply parse failed with deny-collections active: {e}"
+                    ));
+                    bail!("listCollections reply parse failed (fail closed): {e}");
                 }
+            };
+            if let Some(filtered) =
+                filter_list_collections(&parsed_reply.doc, db, &self.shared.deny)
+            {
+                let frame = build_op_msg(0, msg.request_id, &filtered);
+                self.writer.write_frame(&frame).await?;
+                self.audit_statement(
+                    command,
+                    db,
+                    doc,
+                    decision,
+                    None,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Ok(());
             }
         }
         self.writer.forward(&reply).await?;
