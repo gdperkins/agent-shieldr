@@ -99,13 +99,18 @@ const RELAY: &[(&str, &str)] = &[
 
 /// Canonical names of relayed commands that accept a server-side time bound.
 /// Task 5 injects maxTimeMS into exactly these. ping/buildInfo/endSessions/
-/// killCursors are excluded (instantaneous or don't accept it).
+/// killCursors are excluded (instantaneous or don't accept it). `getMore` is
+/// also excluded: the server only accepts maxTimeMS on a getMore against an
+/// awaitData (tailable) cursor and rejects it with `BadValue: cannot set
+/// maxTimeMS on getMore command for a non-awaitData cursor` otherwise; this
+/// engine rejects all tailable/awaitData cursors (see the module doc above),
+/// so every cursor reaching getMore is non-awaitData and injection would
+/// break every multi-batch read.
 pub const MAX_TIME_MS_COMMANDS: &[&str] = &[
     "find",
     "aggregate",
     "count",
     "distinct",
-    "getMore",
     "listCollections",
     "listIndexes",
     "listDatabases",

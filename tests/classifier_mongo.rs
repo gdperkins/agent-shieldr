@@ -388,11 +388,15 @@ fn max_time_ms_injected_on_reads() {
 #[test]
 fn max_time_ms_not_injected_where_unsupported() {
     // ping/buildInfo/endSessions/killCursors don't accept maxTimeMS → rewrite None.
+    // getMore doesn't either: the server rejects maxTimeMS on a getMore for a
+    // non-awaitData cursor, and every cursor here is non-awaitData (tailable
+    // cursors are rejected outright).
     for d in [
         doc! {"ping": 1, "$db": "app"},
         doc! {"buildInfo": 1, "$db": "app"},
         doc! {"endSessions": [], "$db": "admin"},
         doc! {"killCursors": "users", "cursors": [1i64], "$db": "app"},
+        doc! {"getMore": 42i64, "collection": "users", "$db": "app"},
     ] {
         match classify(&d, &[], std::time::Duration::from_millis(15000)) {
             Verdict::AllowRelay { rewrite, .. } => {
