@@ -46,10 +46,34 @@ fn reject(command: &str, reason: impl Into<String>) -> Verdict {
     }
 }
 
-fn allow(command: &'static str) -> Verdict {
+/// Injects/clamps maxTimeMS for a time-bounded command. Returns Some(new_doc)
+/// when a rewrite is needed (no client value, or a client value above the
+/// bound), None when the command already carries a value at or under the
+/// bound (forward verbatim). The command name is preserved as the first key.
+fn inject_max_time_ms(doc: &Document, canonical: &str, timeout: Duration) -> Option<Document> {
+    if !MAX_TIME_MS_COMMANDS.contains(&canonical) {
+        return None;
+    }
+    let bound = timeout.as_millis().min(i64::MAX as u128) as i64;
+    let client = doc
+        .get_i64("maxTimeMS")
+        .ok()
+        .or_else(|| doc.get_i32("maxTimeMS").ok().map(|v| v as i64));
+    match client {
+        Some(v) if v > 0 && v <= bound => None, // already bounded; forward as-is
+        _ => {
+            let mut new = doc.clone();
+            new.insert("maxTimeMS", bound);
+            Some(new)
+        }
+    }
+}
+
+/// Allow with maxTimeMS injection applied.
+fn allow_bounded(doc: &Document, canonical: &'static str, timeout: Duration) -> Verdict {
     Verdict::AllowRelay {
-        command,
-        rewrite: None,
+        command: canonical,
+        rewrite: inject_max_time_ms(doc, canonical, timeout),
     }
 }
 
@@ -127,10 +151,10 @@ pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdic
         if let Some(reason) = pipeline_disallowed(pipeline, db, deny) {
             return reject(name, reason);
         }
-        return allow("aggregate");
+        return allow_bounded(doc, "aggregate", timeout);
     }
     match RELAY.iter().find(|(n, _)| *n == name) {
-        Some((_, canonical)) => allow(canonical),
+        Some((_, canonical)) => allow_bounded(doc, canonical, timeout),
         None => reject(
             name,
             format!("command {name:?} is not permitted (read/metadata commands only)"),
@@ -152,7 +176,7 @@ fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Ve
     };
     match inner_name {
         "find" | "count" | "distinct" | "aggregate" => match classify(inner, deny, timeout) {
-            Verdict::AllowRelay { .. } => allow("explain"),
+            Verdict::AllowRelay { .. } => allow_bounded(doc, "explain", timeout),
             Verdict::Reject { reason, .. } => reject(
                 "explain",
                 format!("explain inner command rejected: {reason}"),

@@ -322,3 +322,83 @@ fn transaction_and_tailable_surfaces_rejected() {
         doc! {"find": "users", "lsid": {"id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![0; 16] }}, "$db": "app"},
     );
 }
+
+fn allow_rewrite(d: &bson::Document, timeout_ms: i64) -> Option<bson::Document> {
+    match classify(d, &[], std::time::Duration::from_millis(timeout_ms as u64)) {
+        Verdict::AllowRelay { rewrite, .. } => rewrite,
+        other => panic!("expected allow for {d:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn max_time_ms_injected_on_reads() {
+    // No client maxTimeMS → injected at the configured timeout.
+    let rw = allow_rewrite(&doc! {"find": "users", "$db": "app"}, 15000).expect("rewrite");
+    assert_eq!(
+        rw.get_i64("maxTimeMS")
+            .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+            .unwrap(),
+        15000
+    );
+    assert_eq!(
+        rw.keys().next().unwrap(),
+        "find",
+        "command name stays first"
+    );
+
+    // aggregate too.
+    let rw = allow_rewrite(
+        &doc! {"aggregate": "users", "pipeline": [], "cursor": {}, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite");
+    assert!(rw.contains_key("maxTimeMS"));
+
+    // A larger client value is clamped down to the configured bound.
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "maxTimeMS": 999999i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite");
+    let got = rw
+        .get_i64("maxTimeMS")
+        .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+        .unwrap();
+    assert_eq!(got, 15000, "client value above the bound must be clamped");
+
+    // A smaller client value is left alone (no rewrite needed → may be None or unchanged).
+    match classify(
+        &doc! {"find": "users", "maxTimeMS": 500i64, "$db": "app"},
+        &[],
+        std::time::Duration::from_millis(15000),
+    ) {
+        Verdict::AllowRelay { rewrite, .. } => {
+            if let Some(rw) = rewrite {
+                let got = rw
+                    .get_i64("maxTimeMS")
+                    .or_else(|_| rw.get_i32("maxTimeMS").map(|v| v as i64))
+                    .unwrap();
+                assert_eq!(got, 500, "a smaller client value stays");
+            }
+        }
+        other => panic!("expected allow, got {other:?}"),
+    }
+}
+
+#[test]
+fn max_time_ms_not_injected_where_unsupported() {
+    // ping/buildInfo/endSessions/killCursors don't accept maxTimeMS → rewrite None.
+    for d in [
+        doc! {"ping": 1, "$db": "app"},
+        doc! {"buildInfo": 1, "$db": "app"},
+        doc! {"endSessions": [], "$db": "admin"},
+        doc! {"killCursors": "users", "cursors": [1i64], "$db": "app"},
+    ] {
+        match classify(&d, &[], std::time::Duration::from_millis(15000)) {
+            Verdict::AllowRelay { rewrite, .. } => {
+                assert!(rewrite.is_none(), "{d:?} must not be rewritten")
+            }
+            other => panic!("expected allow for {d:?}, got {other:?}"),
+        }
+    }
+}
