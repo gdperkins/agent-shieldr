@@ -24,6 +24,17 @@ pub struct CursorEntry {
     pub kind: CursorKind,
 }
 
+/// The cursor kind a cursor-creating command produces, or None if the command
+/// returns results inline (count/distinct/dbStats/collStats/listDatabases) or
+/// merely continues one (getMore).
+pub fn cursor_kind_for(command: &str) -> Option<CursorKind> {
+    match command {
+        "find" | "aggregate" | "listIndexes" => Some(CursorKind::Data),
+        "listCollections" => Some(CursorKind::ListCollections),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CursorRegistry {
     cursors: HashMap<i64, CursorEntry>,
@@ -93,6 +104,21 @@ mod tests {
         );
         assert!(!r.contains(0));
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn cursor_kind_mapping() {
+        assert_eq!(cursor_kind_for("find"), Some(CursorKind::Data));
+        assert_eq!(cursor_kind_for("aggregate"), Some(CursorKind::Data));
+        assert_eq!(cursor_kind_for("listIndexes"), Some(CursorKind::Data));
+        assert_eq!(
+            cursor_kind_for("listCollections"),
+            Some(CursorKind::ListCollections)
+        );
+        assert_eq!(cursor_kind_for("count"), None);
+        assert_eq!(cursor_kind_for("distinct"), None);
+        assert_eq!(cursor_kind_for("getMore"), None);
+        assert_eq!(cursor_kind_for("listDatabases"), None);
     }
 
     #[test]

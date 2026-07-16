@@ -8,7 +8,7 @@ use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mongo::classify::{classify, Verdict};
-use crate::mongo::cursors::{CursorEntry, CursorKind, CursorRegistry};
+use crate::mongo::cursors::{cursor_kind_for, CursorEntry, CursorKind, CursorRegistry};
 use crate::mongo::documents;
 use crate::mongo::wire::{
     build_error_doc, build_op_msg, build_op_reply, parse_op_msg, parse_op_query_handshake,
@@ -26,9 +26,10 @@ pub struct Session {
     upstream: Option<Upstream>,
     shared: Arc<Shared>,
     session_id: String,
-    /// The cursor registry: tracks live cursor ids (currently listCollections
-    /// only) against the db they were issued under, for reply-side
-    /// deny-filtering and known-id policy. M3 fills it with all cursor kinds.
+    /// Per-session cursor registry: tracks every live cursor id created by a
+    /// cursor-creating reply (find/aggregate/listIndexes/listCollections)
+    /// against the db it was issued under and its kind, for reply-side
+    /// deny-filtering and the getMore known-id policy.
     cursors: CursorRegistry,
 }
 
@@ -235,6 +236,11 @@ impl Session {
             self.audit_violation("upstream reply with moreToCome (exhaust never negotiated)");
             bail!("upstream reply with moreToCome");
         }
+        // Cursor accounting (always-on, streaming-safe): register a
+        // cursor-creating reply's cursor id so the getMore known-id policy (and
+        // M4 masking / M5 caps) can find it later. Reads only cursor.id via
+        // RawDocument — the result batch is never buffered.
+        self.account_cursor(command, db, &reply);
         // Deny-collections: hide denied collections from listCollections
         // output — including subsequent getMore batches of a tracked
         // listCollections cursor. A separate reply-side rewrite from the
@@ -276,6 +282,25 @@ impl Session {
             },
         );
         Ok(())
+    }
+
+    /// Registers a cursor-creating reply's cursor id in the registry, always
+    /// (independent of deny-collections) so the getMore known-id policy can find
+    /// it. Uses the zero-copy extractor — a find/aggregate result batch is never
+    /// materialized here. getMore/killCursors lifecycle is handled at their call
+    /// sites (Tasks 3-4); other commands create no cursor.
+    fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
+        if let Some(kind) = cursor_kind_for(command) {
+            if let Some(cid) = documents::extract_cursor_id(reply) {
+                self.cursors.register(
+                    cid,
+                    CursorEntry {
+                        db: db.to_string(),
+                        kind,
+                    },
+                );
+            }
+        }
     }
 
     /// Decides the outbound reply frame for deny-collections filtering,
