@@ -288,8 +288,29 @@ impl Session {
         // request-side maxTimeMS injection above — both may apply to one
         // command. Fail closed on parse failure while a deny-list is active;
         // never forward an unparsed reply in that case.
-        match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
-            Ok(Some(frame)) => {
+        //
+        // Field masking (M4): tried second, only when the deny-filter
+        // produced no rewrite. The two are mutually exclusive by command
+        // (listCollections vs. find/aggregate/listIndexes/getMore), so at
+        // most one ever applies to a given reply. A parse failure in either
+        // stage fails closed identically: audit the violation and tear the
+        // session down rather than forward an unparsed reply.
+        let outbound = match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
+            Ok(Some(f)) => Some(f), // listCollections deny-filter applied
+            Ok(None) => match self.masked_reply_frame(command, db, doc, msg.request_id, &reply) {
+                Ok(m) => m, // Some(masked) | None(verbatim)
+                Err(e) => {
+                    self.audit_violation(&e.to_string());
+                    bail!("{e}");
+                }
+            },
+            Err(e) => {
+                self.audit_violation(&e.to_string());
+                bail!("{e}");
+            }
+        };
+        match outbound {
+            Some(frame) => {
                 self.writer.write_frame(&frame).await?;
                 self.audit_statement(
                     command,
@@ -303,7 +324,7 @@ impl Session {
                     },
                 );
             }
-            Ok(None) => {
+            None => {
                 self.writer.forward(&reply).await?;
                 self.audit_statement(
                     command,
@@ -316,10 +337,6 @@ impl Session {
                         forwarded: rewrite.as_ref(),
                     },
                 );
-            }
-            Err(e) => {
-                self.audit_violation(&e.to_string());
-                bail!("{e}");
             }
         }
         if let Some(id) = exhausted_getmore_id {
@@ -334,14 +351,33 @@ impl Session {
     /// materialized here. getMore exhaustion-unregister and killCursors
     /// removal both happen in `relay`, from the reply; other commands create
     /// no cursor.
+    ///
+    /// M4: a Data cursor also gets its masking plan resolved here (from the
+    /// reply's `cursor.ns`, streaming-safe) and stored on the entry, so a
+    /// later getMore reuses it in `masked_reply_frame` rather than
+    /// re-resolving the namespace from each continuation reply.
     fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
         if let Some(kind) = cursor_kind_for(command) {
             if let Some(cid) = documents::extract_cursor_id(reply) {
+                let mask = if kind == CursorKind::Data && !self.shared.settings.masks.is_empty() {
+                    documents::extract_ns(reply)
+                        .map(|(ns_db, coll)| {
+                            documents::plan_for_collection(
+                                &self.shared.settings.masks,
+                                &ns_db,
+                                &coll,
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    documents::MaskPlan::default()
+                };
                 self.cursors.register(
                     cid,
                     CursorEntry {
                         db: db.to_string(),
                         kind,
+                        mask,
                     },
                 );
             }
@@ -417,6 +453,7 @@ impl Session {
                     CursorEntry {
                         db: db.to_string(),
                         kind: CursorKind::ListCollections,
+                        mask: documents::MaskPlan::default(),
                     },
                 );
                 Ok(
@@ -452,6 +489,101 @@ impl Session {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Decides the outbound frame for field masking of a Data-cursor reply,
+    /// fail-closed and streaming-gated. `Ok(Some(frame))`: send this masked
+    /// frame. `Ok(None)`: forward the reply verbatim (no masks configured, no
+    /// applicable rule, or the command produces no maskable batch). `Err`:
+    /// the reply had an applicable mask plan but could not be parsed — the
+    /// caller must fail closed.
+    ///
+    /// The namespace is read streaming-safe (RawDocument) BEFORE any full
+    /// parse, so a Data reply with no applicable rule is never materialized.
+    fn masked_reply_frame(
+        &mut self,
+        command: &str,
+        _db: &str,
+        doc: &bson::Document,
+        request_id: i32,
+        reply: &Message,
+    ) -> Result<Option<bytes::Bytes>> {
+        if self.shared.settings.masks.is_empty() {
+            return Ok(None);
+        }
+        // Determine the plan for this reply. find/aggregate/listIndexes: resolve
+        // from the reply's own ns. getMore: reuse the cursor's stored plan.
+        let plan = match command {
+            "find" | "aggregate" | "listIndexes" => {
+                let Some((ns_db, coll)) = documents::extract_ns(reply) else {
+                    return Ok(None); // inline / no cursor ns → nothing to mask
+                };
+                documents::plan_for_collection(&self.shared.settings.masks, &ns_db, &coll)
+            }
+            "getMore" => {
+                let Ok(cid) = doc.get_i64("getMore") else {
+                    return Ok(None);
+                };
+                match self.cursors.get(cid) {
+                    Some(entry) if !entry.mask.is_empty() => entry.mask.clone(),
+                    _ => return Ok(None), // untracked, or a cursor with no masking
+                }
+            }
+            _ => return Ok(None),
+        };
+        if plan.is_empty() {
+            return Ok(None); // gated: no full parse for an unmasked Data reply
+        }
+        // Applicable rules exist → the documented streaming exception: parse +
+        // mask + re-encode. A parse failure with masking active fails closed.
+        let parsed = parse_op_msg(reply).map_err(|e| {
+            anyhow::anyhow!("masked reply parse failed with mask rules active: {e}")
+        })?;
+        let mut new_doc = parsed.doc;
+        let mut counts = documents::MaskCounts::default();
+        // Mask whichever batch is present.
+        if let Ok(cursor) = new_doc.get_document_mut("cursor") {
+            for key in ["firstBatch", "nextBatch"] {
+                if let Ok(batch) = cursor.get_array_mut(key) {
+                    for item in batch.iter_mut() {
+                        if let bson::Bson::Document(d) = item {
+                            documents::mask_document(d, &plan, &mut counts);
+                        }
+                    }
+                }
+            }
+        }
+        self.emit_mask_audit(command, &counts);
+        Ok(Some(build_op_msg(0, request_id, &new_doc)))
+    }
+
+    /// Emits a SEPARATE `masked` statement event carrying the per-field
+    /// counts as `AuditEvent.masked`, in addition to `relay`'s own
+    /// `audit_statement` event for the command itself. Intentional double
+    /// emission for this milestone; a later milestone reconciles the audit
+    /// shape into a single event.
+    fn emit_mask_audit(&self, command: &str, counts: &documents::MaskCounts) {
+        if counts.0.is_empty() {
+            return;
+        }
+        let masked: Vec<crate::audit::MaskedColumn> = counts
+            .0
+            .iter()
+            .map(|(field, c)| crate::audit::MaskedColumn {
+                column: field.clone(),
+                strategy: if c.degraded > 0 && c.masked == 0 {
+                    format!("{} (degraded_to_null: non-string)", c.strategy)
+                } else {
+                    c.strategy.to_string()
+                },
+                fields: c.masked + c.degraded,
+            })
+            .collect();
+        let mut ev = AuditEvent::base(&self.session_id, "statement");
+        ev.engine = Some("mongodb".into());
+        ev.kind = Some(command.to_string());
+        ev.masked = Some(masked);
+        self.shared.audit.emit(ev);
     }
 
     async fn reject(&mut self, msg: &Message, command: &str, db: &str, reason: &str) -> Result<()> {
@@ -645,6 +777,51 @@ mod tests {
         })
     }
 
+    /// `test_shared`, but with a field-masking rule list parsed the same way
+    /// `Proxy::bind` builds `Shared`'s masks from `settings.masks` strings.
+    fn test_shared_with_masks(audit: crate::audit::AuditHandle, masks: Vec<String>) -> Arc<Shared> {
+        let parsed_masks = masks
+            .iter()
+            .map(|m| crate::masking::MaskRule::parse(m).unwrap())
+            .collect();
+        Arc::new(Shared {
+            settings: Settings {
+                engine: Engine::MongoDb,
+                upstream: UpstreamConfig {
+                    host: "127.0.0.1".into(),
+                    port: 1, // never dialed in these tests
+                    user: "u".into(),
+                    password: "p".into(),
+                    database: "app".into(),
+                    auth_database: None,
+                    sslmode: SslMode::Disable,
+                },
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_remote: false,
+                max_rows: 1000,
+                timeout: std::time::Duration::from_secs(15),
+                deny_tables: vec![],
+                masks: parsed_masks,
+                audit_path: "/dev/null".into(),
+                allow_copy_to: false,
+                layer1_enforce: true,
+                probe_iterations: 1,
+            },
+            audit,
+            snapshot: ServerSnapshot {
+                version: "8.0-test".into(),
+                max_wire: 25,
+                min_wire: 0,
+                max_bson_object_size: 16777216,
+                max_message_size_bytes: 48000000,
+                max_write_batch_size: 100000,
+                logical_session_timeout_minutes: Some(30),
+                sasl_mechanisms: vec![],
+            },
+            deny: vec![],
+        })
+    }
+
     /// Wraps a raw frame in a `Message`, reading the header fields the same
     /// way the real reader does — the same pattern as
     /// `documents::tests::msg`. Used to hand `filtered_reply_frame` /
@@ -768,6 +945,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         // A getMore reply whose nextBatch has a doc named "payments".
@@ -806,6 +984,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         session.cursors.register(
@@ -813,6 +992,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         // The client asked to kill both 10 and 20, but the server's reply
@@ -853,6 +1033,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         let reply_doc = doc! { "cursorsKilled": [10i64], "ok": 1.0 };
@@ -864,5 +1045,61 @@ mod tests {
         // And it must not have reconciled the registry either — that's
         // relay's job now, not filtered_reply_frame's.
         assert!(session.cursors.contains(10));
+    }
+
+    #[test]
+    fn data_reply_is_masked_when_a_rule_matches() {
+        // find on app.users with a users.email:redact rule → firstBatch masked.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-mask",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [{"_id": 1i32, "email": "a@b.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        let out = session
+            .masked_reply_frame("find", "app", &doc! {"find":"users"}, 7, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn data_reply_streams_verbatim_when_no_rule_matches() {
+        // find on app.logs with a users.email rule → no applicable rule → None (verbatim).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-nomask",
+        );
+        let reply_doc = doc! {"cursor": {"id": 0i64, "ns": "app.logs",
+        "firstBatch": [{"email": "a@b.com"}]}, "ok": 1.0};
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        assert!(
+            session
+                .masked_reply_frame("find", "app", &doc! {"find":"logs"}, 7, &reply)
+                .unwrap()
+                .is_none(),
+            "no applicable rule → verbatim"
+        );
     }
 }
