@@ -95,13 +95,18 @@ async fn run(args: RunArgs) -> Result<()> {
             proxy.run_until(db_shutdown).await
         }
     };
-    // Drain buffered audit events to disk before exiting, so a graceful
-    // shutdown never loses the tail of the audit trail.
-    audit_drain.flush().await;
 
+    // Wait for the co-launched broker's accept loop to observe the shared
+    // shutdown and return before we drain, so its in-flight audit rows are
+    // emitted first. Flush must be the LAST awaited step on every exit path
+    // (DB-only and co-launch alike) or the audit tail can be lost.
     if let Some(t) = broker_task {
         let _ = t.await;
     }
+
+    // Drain buffered audit events to disk before exiting, so a graceful
+    // shutdown never loses the tail of the audit trail (DB proxy and broker).
+    audit_drain.flush().await;
 
     result
 }
