@@ -461,6 +461,22 @@ async fn m3_getmore_on_forged_cursor_is_refused() {
                 || msg.contains("not recognized"),
             "[{tag}] forged getMore must be refused, got: {msg}"
         );
+        // Belt and suspenders: real MongoDB also returns CursorNotFound for
+        // any unknown cursor id, so the error message alone doesn't prove
+        // the PROXY refused locally without contacting the upstream. Assert
+        // against the audit log instead — refuse_unknown_cursor (in
+        // src/mongo/proxy/session.rs) is the only path that audits this
+        // exact decision/reason pair; a relay-then-upstream-denied path
+        // would audit `decision == "allowed"` instead.
+        let events = read_audit(&env).await;
+        assert!(
+            events.iter().any(|e| e.event == "statement"
+                && e.kind.as_deref() == Some("getMore")
+                && e.decision.as_deref() == Some("rejected")
+                && e.reason.as_deref() == Some("unknown cursor id")),
+            "[{tag}] forged getMore must be audited as rejected by the proxy \
+             (unknown cursor id), got: {events:?}"
+        );
     }
 }
 

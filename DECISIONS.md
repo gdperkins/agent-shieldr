@@ -616,20 +616,16 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   and exhaustion tracking do not buffer result batches (the no-buffering
   rule). Full `parse_op_msg` is used only for the small id-array `killCursors`
   reply and the deny-active listCollections *metadata* batches.
-- **`killCursors` reconciles from the reply, not the request** — the registry
-  drops the ids the server reports in `cursorsKilled`, not the ids the client
-  asked to kill, so a client cannot make dbshield forget a cursor the server
-  kept alive. killCursors is relayed (killing returns no data and only affects
-  the proxy's own connection); it is not subjected to the getMore known-id
-  refusal.
-- **killCursors is relayed and the registry reconciled from its reply's
-  `cursorsKilled`, rather than refused for unknown ids** (the spec's stricter
-  "proxy-known only" reading). Sound because killCursors carries no result
-  batch (no data-exposure channel) and the registry is per-session-private
-  (no cross-session corruption); the load-bearing strict known-id refusal is
-  applied to `getMore`, the data-read vector. Residual is a bounded,
-  non-exploitable DoS requiring a foreign high-entropy cursor id dbshield
-  never surfaces.
+- **`killCursors` is relayed and the registry reconciled from the reply's
+  `cursorsKilled`, not the request, and not refused for unknown ids** (the
+  spec's stricter "proxy-known only" reading) — the registry drops the ids
+  the server reports in `cursorsKilled`, not the ids the client asked to
+  kill, so a client cannot make dbshield forget a cursor the server kept
+  alive. Sound because killCursors carries no result batch (no data-exposure
+  channel) and the registry is per-session-private (no cross-session
+  corruption); the load-bearing strict known-id refusal stays on `getMore`,
+  the data-read vector. Residual is a bounded, non-exploitable DoS requiring
+  a foreign high-entropy cursor id dbshield never surfaces.
 - **Deny-collections getMore filtering is kind-gated** to `ListCollections`
   cursors only — a find/aggregate cursor's `getMore` result documents are
   never dropped even if a field value coincides with a denied collection name
