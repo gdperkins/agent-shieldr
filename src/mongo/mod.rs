@@ -11,6 +11,7 @@
 //! refused or rejected, never silently skipped.
 
 pub mod classify;
+pub mod cursors;
 pub mod documents;
 pub mod proxy;
 pub mod scram;

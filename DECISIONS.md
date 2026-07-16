@@ -594,6 +594,62 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   short configured timeout is audited `decision == "rewritten"`
   (`m2_max_time_ms_is_injected`, proving maxTimeMS injection end-to-end).
 
+## MongoDB engine (M3)
+
+- **Per-session cursor registry** (`src/mongo/cursors.rs`): every
+  cursor-creating reply's nonzero `cursor.id` is registered with its `db` and
+  `kind` (`Data` for find/aggregate/listIndexes, `ListCollections` for
+  listCollections). Registration is always-on (independent of
+  deny-collections) because the known-id policy applies to every session.
+  One upstream connection serves one client, so ids are connection-scoped and
+  the registry is authoritative. M4 adds a mask-context field; M5 adds a
+  per-cursor row counter.
+- **`getMore` known-id policy (load-bearing).** A `getMore` whose cursor id is
+  not in the registry is refused with a synthetic `{ok:0, code:43,
+  codeName:"CursorNotFound"}` **without contacting the upstream** — the proxy
+  never fetches data from a cursor it did not create through an approved
+  command (a forged/replayed/other-session id, or a cursor from a rejected
+  query, cannot be continued). A known getMore is relayed; its cursor is
+  unregistered when the reply reports exhaustion (`cursor.id: 0`).
+- **`cursor.id` is read streaming-safe via `bson::RawDocument`** — a zero-copy
+  lazy scan that never materializes `firstBatch`/`nextBatch`, so registration
+  and exhaustion tracking do not buffer result batches (the no-buffering
+  rule). Full `parse_op_msg` is used only for the small id-array `killCursors`
+  reply and the deny-active listCollections *metadata* batches.
+- **`killCursors` is relayed and the registry reconciled from the reply's
+  `cursorsKilled`, not the request, and not refused for unknown ids** (the
+  spec's stricter "proxy-known only" reading) — the registry drops the ids
+  the server reports in `cursorsKilled`, not the ids the client asked to
+  kill, so a client cannot make dbshield forget a cursor the server kept
+  alive. Sound because killCursors carries no result batch (no data-exposure
+  channel) and the registry is per-session-private (no cross-session
+  corruption); the load-bearing strict known-id refusal stays on `getMore`,
+  the data-read vector. Residual is a bounded, non-exploitable DoS requiring
+  a foreign high-entropy cursor id dbshield never surfaces.
+- **Deny-collections getMore filtering is kind-gated** to `ListCollections`
+  cursors only — a find/aggregate cursor's `getMore` result documents are
+  never dropped even if a field value coincides with a denied collection name
+  (fixes the M2 over-filter edge, now impossible since Task 2 registers those
+  cursors as `Data`).
+- **`explain` propagates the outer `$db` into its inner command** before
+  deny-matching, fixing an M2 over-denial where a qualified deny rule
+  (`app.payments`) wrongly fired for `explain{find: payments}` in *any*
+  database.
+- **All fail-closed teardowns are audited** — the lazy-dial failure/timeout
+  and upstream-closed-mid-command paths now emit a `protocol_violation` before
+  tearing down, so no silent teardown remains (carried M1 minor).
+- **Integration proof**: `tests/integration_mongo.rs` proves the full M3
+  surface against both `mongo:7.0` and `mongo:8.0` — a `find` and an
+  `aggregate` cursor each page through several registry-tracked `getMore`
+  round-trips to return all 250 seeded docs
+  (`m3_multi_batch_reads_work_through_cursor_registry`), a raw `getMore` for a
+  cursor id the proxy never issued is refused
+  (`m3_getmore_on_forged_cursor_is_refused`), and with a `payments` deny-rule
+  active, a `find` cursor's `getMore` batches are not deny-filtered even
+  though one seeded document's `name` field equals `"payments"` — proving the
+  kind-gate applies to `Data` cursors, not just the command's own target
+  collection (`m3_deny_getmore_filters_only_listcollections_not_data`).
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

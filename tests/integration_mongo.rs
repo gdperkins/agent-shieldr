@@ -401,3 +401,123 @@ async fn m2_max_time_ms_is_injected() {
         );
     }
 }
+
+#[tokio::test]
+async fn m3_multi_batch_reads_work_through_cursor_registry() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let client = through_proxy(&env).await;
+        let coll = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users");
+        // 250 seeded docs; batch_size 50 forces ≥4 getMore round-trips, each a
+        // registry hit. If the known-id policy or registration were wrong, the
+        // second batch's getMore would be refused with CursorNotFound.
+        use futures_util::StreamExt;
+        let mut cursor = coll.find(doc! {}).batch_size(50).await.expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            d.expect("doc");
+            n += 1;
+        }
+        assert_eq!(
+            n, 250,
+            "[{tag}] all docs via find + registry-tracked getMore"
+        );
+
+        // An aggregate cursor paginates too.
+        let mut agg = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .aggregate(vec![doc! {"$match": {}}])
+            .batch_size(40)
+            .await
+            .expect("aggregate");
+        let mut m = 0;
+        while let Some(d) = agg.next().await {
+            d.expect("doc");
+            m += 1;
+        }
+        assert_eq!(m, 250, "[{tag}] all docs via aggregate + getMore");
+    }
+}
+
+#[tokio::test]
+async fn m3_getmore_on_forged_cursor_is_refused() {
+    for tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let client = through_proxy(&env).await;
+        // A raw getMore for a cursor id the proxy never issued → CursorNotFound,
+        // and (by construction) the proxy never asks the upstream.
+        let err = client
+            .database("app")
+            .run_command(doc! {"getMore": 123456789i64, "collection": "users"})
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("dbshield")
+                || msg.contains("CursorNotFound")
+                || msg.contains("not recognized"),
+            "[{tag}] forged getMore must be refused, got: {msg}"
+        );
+        // Belt and suspenders: real MongoDB also returns CursorNotFound for
+        // any unknown cursor id, so the error message alone doesn't prove
+        // the PROXY refused locally without contacting the upstream. Assert
+        // against the audit log instead — refuse_unknown_cursor (in
+        // src/mongo/proxy/session.rs) is the only path that audits this
+        // exact decision/reason pair; a relay-then-upstream-denied path
+        // would audit `decision == "allowed"` instead.
+        let events = read_audit(&env).await;
+        assert!(
+            events.iter().any(|e| e.event == "statement"
+                && e.kind.as_deref() == Some("getMore")
+                && e.decision.as_deref() == Some("rejected")
+                && e.reason.as_deref() == Some("unknown cursor id")),
+            "[{tag}] forged getMore must be audited as rejected by the proxy \
+             (unknown cursor id), got: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m3_deny_getmore_filters_only_listcollections_not_data() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| s.deny_tables = vec!["payments".into()]).await;
+        // Seed many docs, one of which has a field literally named like a
+        // denied collection, to prove Data cursor getMore batches are NOT
+        // deny-filtered (the M2 over-filter edge stays fixed).
+        let root = root_client(env.db_port).await;
+        let docs: Vec<_> = (0..250)
+            .map(|i| doc! {"i": i, "name": if i == 200 { "payments" } else { "ok" }})
+            .collect();
+        root.database("app")
+            .collection::<mongodb::bson::Document>("things")
+            .insert_many(docs)
+            .await
+            .unwrap();
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("things")
+            .find(doc! {})
+            .batch_size(50)
+            .await
+            .expect("find");
+        let mut n = 0;
+        let mut saw_named_payments = false;
+        while let Some(d) = cursor.next().await {
+            let d = d.expect("doc");
+            if d.get_str("name").ok() == Some("payments") {
+                saw_named_payments = true;
+            }
+            n += 1;
+        }
+        assert_eq!(n, 250, "[{tag}] no Data doc dropped by deny-filtering");
+        assert!(
+            saw_named_payments,
+            "[{tag}] the doc with name='payments' must survive (Data, not listCollections)"
+        );
+    }
+}

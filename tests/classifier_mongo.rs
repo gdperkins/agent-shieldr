@@ -480,6 +480,33 @@ fn list_collections_filter_drops_denied_from_next_batch() {
 }
 
 #[test]
+fn lsid_and_endsessions_relay() {
+    // lsid is attached to every driver command; it must not be rejected.
+    relayed(doc! {
+        "find": "users",
+        "lsid": {"id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![0u8; 16] }},
+        "$db": "app",
+    });
+    relayed(
+        doc! {"endSessions": [ {"id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: vec![0u8; 16] }} ], "$db": "admin"},
+    );
+}
+
+#[test]
+fn explain_inner_uses_outer_db_for_deny() {
+    use dbshield::rules::DenyTable;
+    // A qualified rule app.payments must fire for explain{find: payments} $db: app.
+    let deny = vec![DenyTable::parse("app.payments")];
+    let r = rejected_deny(doc! {"explain": {"find": "payments"}, "$db": "app"}, &deny);
+    assert!(r.contains("payments") || r.contains("deny"), "got: {r}");
+    // …and must NOT fire in a different db.
+    relayed_deny(
+        doc! {"explain": {"find": "payments"}, "$db": "other"},
+        &deny,
+    );
+}
+
+#[test]
 fn reply_cursor_id_reads_the_cursor_id() {
     use dbshield::mongo::documents::reply_cursor_id;
 

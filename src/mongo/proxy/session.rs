@@ -8,6 +8,7 @@ use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mongo::classify::{classify, Verdict};
+use crate::mongo::cursors::{cursor_kind_for, CursorEntry, CursorKind, CursorRegistry};
 use crate::mongo::documents;
 use crate::mongo::wire::{
     build_error_doc, build_op_msg, build_op_reply, parse_op_msg, parse_op_query_handshake,
@@ -16,7 +17,6 @@ use crate::mongo::wire::{
 };
 use crate::net::BoxedStream;
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,11 +26,11 @@ pub struct Session {
     upstream: Option<Upstream>,
     shared: Arc<Shared>,
     session_id: String,
-    /// listCollections cursor id -> the db it was issued against. Task 6b:
-    /// the M3 cursor registry pulled forward, scoped to filtering a tracked
-    /// listCollections cursor's getMore reply batches (M3 will generalize
-    /// this to getMore/killCursors known-id policy + lsid handling).
-    lc_cursors: HashMap<i64, String>,
+    /// Per-session cursor registry: tracks every live cursor id created by a
+    /// cursor-creating reply (find/aggregate/listIndexes/listCollections)
+    /// against the db it was issued under and its kind, for reply-side
+    /// deny-filtering and the getMore known-id policy.
+    cursors: CursorRegistry,
 }
 
 /// Outcome fields for `audit_statement`, bundled to keep its argument count
@@ -57,7 +57,7 @@ impl Session {
             upstream: None,
             shared,
             session_id: session_id.to_string(),
-            lc_cursors: HashMap::new(),
+            cursors: CursorRegistry::default(),
         }
     }
 
@@ -155,7 +155,23 @@ impl Session {
             Verdict::AllowRelay {
                 command: canonical,
                 rewrite,
-            } => self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await,
+            } => {
+                // Known-id policy: a getMore for a cursor the proxy never
+                // registered is refused here, before any upstream contact —
+                // the proxy never fetches data from a cursor it didn't create
+                // through an approved command.
+                if canonical == "getMore" {
+                    let known = parsed
+                        .doc
+                        .get_i64("getMore")
+                        .map(|id| self.cursors.contains(id))
+                        .unwrap_or(false);
+                    if !known {
+                        return self.refuse_unknown_cursor(&msg, &command, &db).await;
+                    }
+                }
+                self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await
+            }
             Verdict::Reject { reason, .. } => {
                 let reason_owned = reason.clone();
                 self.reject(&msg, &command, &db, &reason_owned).await
@@ -184,6 +200,7 @@ impl Session {
             {
                 Ok(Ok(up)) => self.upstream = Some(up),
                 Ok(Err(e)) => {
+                    self.audit_violation(&format!("upstream connection failed: {e:#}"));
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
@@ -195,6 +212,7 @@ impl Session {
                     bail!(e.context("lazy upstream dial"));
                 }
                 Err(_elapsed) => {
+                    self.audit_violation("upstream connection timed out");
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
@@ -223,7 +241,10 @@ impl Session {
         }
         let reply = match up.reader.next_message(up.max_message_len()).await? {
             Some(r) => r,
-            None => bail!("upstream closed mid-command"),
+            None => {
+                self.audit_violation("upstream closed mid-command");
+                bail!("upstream closed mid-command");
+            }
         };
         // Exhaust was never negotiated (exhaustAllowed stripped): a
         // moreToCome reply is a protocol violation — fail closed.
@@ -235,6 +256,31 @@ impl Session {
         if reply.op_code == OP_MSG && reply_flags & FLAG_MORE_TO_COME != 0 {
             self.audit_violation("upstream reply with moreToCome (exhaust never negotiated)");
             bail!("upstream reply with moreToCome");
+        }
+        // Cursor accounting (always-on, streaming-safe): register a
+        // cursor-creating reply's cursor id so the getMore known-id policy (and
+        // M4 masking / M5 caps) can find it later. Reads only cursor.id via
+        // RawDocument — the result batch is never buffered.
+        self.account_cursor(command, db, &reply);
+        // Determine (streaming-safe, via extract_cursor_id — never
+        // parse_op_msg on a getMore reply, whose nextBatch is the result set
+        // and must not be buffered) whether this getMore just exhausted its
+        // cursor. Do NOT remove yet: filtered_reply_frame below still needs
+        // the entry present to decide listCollections filtering. Removed
+        // after the reply is sent, so this single site covers every getMore
+        // exit path uniformly (Data and ListCollections cursors alike).
+        let exhausted_getmore_id: Option<i64> =
+            if command == "getMore" && documents::extract_cursor_id(&reply) == Some(0) {
+                doc.get_i64("getMore").ok()
+            } else {
+                None
+            };
+        // killCursors registry reconciliation: drop the ids the SERVER reports
+        // as actually killed (cursorsKilled), not the ids the client asked to
+        // kill — a client can't force us to forget a cursor the server kept
+        // alive.
+        if command == "killCursors" {
+            self.reconcile_killed_cursors(&reply);
         }
         // Deny-collections: hide denied collections from listCollections
         // output — including subsequent getMore batches of a tracked
@@ -256,27 +302,75 @@ impl Session {
                         forwarded: rewrite.as_ref(),
                     },
                 );
-                return Ok(());
             }
-            Ok(None) => {} // forward the reply verbatim below
+            Ok(None) => {
+                self.writer.forward(&reply).await?;
+                self.audit_statement(
+                    command,
+                    db,
+                    doc,
+                    RelayOutcome {
+                        decision,
+                        reason: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        forwarded: rewrite.as_ref(),
+                    },
+                );
+            }
             Err(e) => {
                 self.audit_violation(&e.to_string());
                 bail!("{e}");
             }
         }
-        self.writer.forward(&reply).await?;
-        self.audit_statement(
-            command,
-            db,
-            doc,
-            RelayOutcome {
-                decision,
-                reason: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-                forwarded: rewrite.as_ref(),
-            },
-        );
+        if let Some(id) = exhausted_getmore_id {
+            self.cursors.remove(id);
+        }
         Ok(())
+    }
+
+    /// Registers a cursor-creating reply's cursor id in the registry, always
+    /// (independent of deny-collections) so the getMore known-id policy can find
+    /// it. Uses the zero-copy extractor — a find/aggregate result batch is never
+    /// materialized here. getMore exhaustion-unregister and killCursors
+    /// removal both happen in `relay`, from the reply; other commands create
+    /// no cursor.
+    fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
+        if let Some(kind) = cursor_kind_for(command) {
+            if let Some(cid) = documents::extract_cursor_id(reply) {
+                self.cursors.register(
+                    cid,
+                    CursorEntry {
+                        db: db.to_string(),
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Reconciles the cursor registry against a killCursors reply's
+    /// `cursorsKilled` array — the SERVER's account of which ids it actually
+    /// killed, not the ids the client's request asked to kill. A client
+    /// can't force dbshield to forget a cursor the server kept alive (e.g. an
+    /// unknown id, or one it declines to kill for any reason), so the
+    /// registry only drops what `cursorsKilled` confirms. The reply is a
+    /// small id-array document (`{cursorsKilled, cursorsNotFound,
+    /// cursorsAlive, ok}`, no result batch), so a full parse is fine here;
+    /// a parse failure is not fatal — it just means no ids are reconciled
+    /// this round (best-effort hygiene; the registry is dropped wholesale at
+    /// session end regardless).
+    fn reconcile_killed_cursors(&mut self, reply: &Message) {
+        let Ok(parsed) = parse_op_msg(reply) else {
+            return;
+        };
+        let Ok(killed) = parsed.doc.get_array("cursorsKilled") else {
+            return;
+        };
+        for id in killed {
+            if let Some(v) = id.as_i64() {
+                self.cursors.remove(v);
+            }
+        }
     }
 
     /// Decides the outbound reply frame for deny-collections filtering,
@@ -289,14 +383,16 @@ impl Session {
     ///
     /// listCollections: registers a non-zero `cursor.id` against `db` (a
     /// later getMore batch from the same cursor may hold denied names the
-    /// first batch never saw — see `lc_cursors`) and filters
+    /// first batch never saw — see `cursors`) and filters
     /// `cursor.firstBatch`. getMore: if the request's cursor id is a tracked
     /// listCollections cursor, filters `cursor.nextBatch` against the db it
     /// was registered under (the registry, not the getMore command's `$db`,
-    /// is authoritative — they should always match) and unregisters once the
-    /// cursor is exhausted (`cursor.id == 0`). killCursors: drops killed ids
-    /// from the registry — best-effort hygiene; the map is dropped at
-    /// session end regardless.
+    /// is authoritative — they should always match); exhaustion-unregister is
+    /// NOT done here — `relay`'s reply tail does it once, uniformly, for
+    /// every getMore (Data and ListCollections cursors alike), streaming-safe
+    /// via `extract_cursor_id`. killCursors is not deny-filtered (falls to
+    /// `_ => Ok(None)`); its registry reconciliation happens in `relay`, from
+    /// the reply's `cursorsKilled` array, not here.
     fn filtered_reply_frame(
         &mut self,
         command: &str,
@@ -316,9 +412,13 @@ impl Session {
                     )
                 })?;
                 let cid = documents::reply_cursor_id(&parsed_reply.doc);
-                if cid != 0 {
-                    self.lc_cursors.insert(cid, db.to_string());
-                }
+                self.cursors.register(
+                    cid,
+                    CursorEntry {
+                        db: db.to_string(),
+                        kind: CursorKind::ListCollections,
+                    },
+                );
                 Ok(
                     documents::filter_collections_batch(&parsed_reply.doc, db, &self.shared.deny)
                         .map(|filtered| build_op_msg(0, request_id, &filtered)),
@@ -328,33 +428,27 @@ impl Session {
                 let Some(cid) = doc.get_i64("getMore").ok() else {
                     return Ok(None);
                 };
-                let Some(reg_db) = self.lc_cursors.get(&cid).cloned() else {
+                let Some(entry) = self.cursors.get(cid) else {
                     return Ok(None);
                 };
+                if entry.kind != CursorKind::ListCollections {
+                    return Ok(None);
+                }
+                let reg_db = entry.db.clone();
                 let parsed_reply = parse_op_msg(reply).map_err(|e| {
                     anyhow::anyhow!(
                         "tracked listCollections getMore reply parse failed with deny-collections active: {e}"
                     )
                 })?;
-                if documents::reply_cursor_id(&parsed_reply.doc) == 0 {
-                    self.lc_cursors.remove(&cid);
-                }
+                // Exhaustion-unregister lives solely in `relay` now (streaming-
+                // safe via extract_cursor_id, covers Data cursors too) — not
+                // here.
                 Ok(documents::filter_collections_batch(
                     &parsed_reply.doc,
                     &reg_db,
                     &self.shared.deny,
                 )
                 .map(|filtered| build_op_msg(0, request_id, &filtered)))
-            }
-            "killCursors" => {
-                if let Ok(ids) = doc.get_array("cursors") {
-                    for id in ids {
-                        if let Some(v) = id.as_i64() {
-                            self.lc_cursors.remove(&v);
-                        }
-                    }
-                }
-                Ok(None)
             }
             _ => Ok(None),
         }
@@ -371,6 +465,34 @@ impl Session {
         ev.sql = Some(format!("{command} {db}"));
         ev.decision = Some("rejected".into());
         ev.reason = Some(reason.to_string());
+        self.shared.audit.emit(ev);
+        Ok(())
+    }
+
+    /// Synthesizes a CursorNotFound (43) reply for a getMore on a cursor the
+    /// proxy never registered. No upstream contact — the proxy never fetches
+    /// data from a cursor it didn't create through an approved command.
+    /// Audited as a rejected statement so the attempt is on the record.
+    async fn refuse_unknown_cursor(
+        &mut self,
+        msg: &Message,
+        command: &str,
+        db: &str,
+    ) -> Result<()> {
+        let err = build_error_doc(
+            43,
+            "CursorNotFound",
+            "dbshield: cursor id not recognized (unknown to this session)",
+        );
+        self.writer
+            .write_frame(&build_op_msg(0, msg.request_id, &err))
+            .await?;
+        let mut ev = AuditEvent::base(&self.session_id, "statement");
+        ev.engine = Some("mongodb".into());
+        ev.kind = Some(command.to_string());
+        ev.sql = Some(format!("{command} {db}"));
+        ev.decision = Some("rejected".into());
+        ev.reason = Some("unknown cursor id".into());
         self.shared.audit.emit(ev);
         Ok(())
     }
@@ -478,6 +600,64 @@ mod tests {
         })
     }
 
+    /// `test_shared`, but with a deny-collections list built the same way
+    /// `Proxy::bind` builds `Shared::deny` from `settings.deny_tables`.
+    fn test_shared_with_deny(audit: crate::audit::AuditHandle, deny: Vec<String>) -> Arc<Shared> {
+        let parsed_deny = deny
+            .iter()
+            .map(|e| crate::rules::DenyTable::parse(e))
+            .collect();
+        Arc::new(Shared {
+            settings: Settings {
+                engine: Engine::MongoDb,
+                upstream: UpstreamConfig {
+                    host: "127.0.0.1".into(),
+                    port: 1, // never dialed in these tests
+                    user: "u".into(),
+                    password: "p".into(),
+                    database: "app".into(),
+                    auth_database: None,
+                    sslmode: SslMode::Disable,
+                },
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_remote: false,
+                max_rows: 1000,
+                timeout: std::time::Duration::from_secs(15),
+                deny_tables: deny,
+                masks: vec![],
+                audit_path: "/dev/null".into(),
+                allow_copy_to: false,
+                layer1_enforce: true,
+                probe_iterations: 1,
+            },
+            audit,
+            snapshot: ServerSnapshot {
+                version: "8.0-test".into(),
+                max_wire: 25,
+                min_wire: 0,
+                max_bson_object_size: 16777216,
+                max_message_size_bytes: 48000000,
+                max_write_batch_size: 100000,
+                logical_session_timeout_minutes: Some(30),
+                sasl_mechanisms: vec![],
+            },
+            deny: parsed_deny,
+        })
+    }
+
+    /// Wraps a raw frame in a `Message`, reading the header fields the same
+    /// way the real reader does — the same pattern as
+    /// `documents::tests::msg`. Used to hand `filtered_reply_frame` /
+    /// `reconcile_killed_cursors` a reply directly, without a live upstream.
+    fn message_from(frame: bytes::Bytes) -> Message {
+        Message {
+            request_id: i32::from_le_bytes(frame[4..8].try_into().unwrap()),
+            response_to: i32::from_le_bytes(frame[8..12].try_into().unwrap()),
+            op_code: i32::from_le_bytes(frame[12..16].try_into().unwrap()),
+            frame,
+        }
+    }
+
     /// Drives one client frame through a session; returns the reply doc.
     async fn one_exchange(frame: bytes::Bytes) -> bson::Document {
         let audit = crate::audit::AuditHandle::disabled();
@@ -526,6 +706,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn getmore_on_unknown_cursor_is_refused_without_upstream() {
+        // Fresh session, empty registry: a getMore for any id must be refused
+        // with CursorNotFound (43) and must NOT dial the upstream (the test
+        // shared config points at port 1, which would fail to connect if
+        // dialed — so a clean CursorNotFound reply proves no upstream contact).
+        let d = one_exchange(build_op_msg(
+            1,
+            0,
+            &doc! {"getMore": 999i64, "collection": "users", "$db": "app"},
+        ))
+        .await;
+        assert_eq!(d.get_f64("ok").unwrap(), 0.0);
+        assert_eq!(d.get_i32("code").unwrap(), 43);
+        assert_eq!(d.get_str("codeName").unwrap(), "CursorNotFound");
+    }
+
+    #[tokio::test]
     async fn compressed_frame_tears_down() {
         for frame in [
             // OP_COMPRESSED header with an empty body
@@ -551,5 +748,121 @@ mod tests {
             let err = task.await.unwrap().unwrap_err();
             assert!(err.to_string().contains("OP_COMPRESSED"), "got: {err}");
         }
+    }
+
+    #[test]
+    fn data_cursor_getmore_is_not_deny_filtered() {
+        // A Data cursor's getMore must never be deny-filtered, even under an
+        // active deny-list — its nextBatch is result data, not collection
+        // metadata. (The M2 over-filter edge.)
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_deny(audit, vec!["payments".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-kind",
+        );
+        // Register cursor 77 as a Data cursor in db "app".
+        session.cursors.register(
+            77,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+            },
+        );
+        // A getMore reply whose nextBatch has a doc named "payments".
+        let reply_doc = doc! {
+            "cursor": { "id": 77i64, "ns": "app.users",
+                        "nextBatch": [ {"name": "payments", "amount": 5} ] },
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 1, &reply_doc));
+        let out = session
+            .filtered_reply_frame("getMore", "app", &doc! {"getMore": 77i64}, 1, &reply)
+            .unwrap();
+        assert!(
+            out.is_none(),
+            "a Data cursor getMore must be forwarded verbatim, not filtered"
+        );
+    }
+
+    #[test]
+    fn kill_cursors_reconciles_from_the_reply_not_the_request() {
+        // The registry must drop only the ids the SERVER's cursorsKilled
+        // array confirms — a cursor the server kept alive (cursorsAlive, or
+        // simply absent from cursorsKilled) must survive, even though the
+        // client's killCursors request asked for it. Proves the fix isn't
+        // "trust the request's cursors array" (the M2 behavior this task
+        // replaces).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared(audit);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-killcursors",
+        );
+        session.cursors.register(
+            10,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+            },
+        );
+        session.cursors.register(
+            20,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+            },
+        );
+        // The client asked to kill both 10 and 20, but the server's reply
+        // only confirms 10; 20 comes back in cursorsAlive (kept alive).
+        let reply_doc = doc! {
+            "cursorsKilled": [10i64],
+            "cursorsNotFound": [],
+            "cursorsAlive": [20i64],
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 1, &reply_doc));
+        session.reconcile_killed_cursors(&reply);
+        assert!(
+            !session.cursors.contains(10),
+            "cursorsKilled ids must be dropped from the registry"
+        );
+        assert!(
+            session.cursors.contains(20),
+            "a cursor the server kept alive (cursorsAlive) must survive reconciliation, \
+             even though the client's request asked to kill it"
+        );
+    }
+
+    #[test]
+    fn kill_cursors_arm_removed_from_filtered_reply_frame() {
+        // killCursors is not deny-filtered — filtered_reply_frame must fall
+        // to `_ => Ok(None)` for it (registry reconciliation now lives in
+        // `relay`, driven by the reply, not here).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_deny(audit, vec!["payments".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-kc-noop",
+        );
+        session.cursors.register(
+            10,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+            },
+        );
+        let reply_doc = doc! { "cursorsKilled": [10i64], "ok": 1.0 };
+        let reply = message_from(build_op_msg(0, 1, &reply_doc));
+        let out = session
+            .filtered_reply_frame("killCursors", "app", &doc! {"cursors": [10i64]}, 1, &reply)
+            .unwrap();
+        assert!(out.is_none());
+        // And it must not have reconciled the registry either — that's
+        // relay's job now, not filtered_reply_frame's.
+        assert!(session.cursors.contains(10));
     }
 }
