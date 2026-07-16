@@ -53,7 +53,24 @@ async fn spawn_mock_upstream() -> String {
     format!("http://{addr}")
 }
 
+/// The production binary compiles exactly one `rustls` crypto provider
+/// (`aws-lc-rs`, matching `rustls`'s default), so `Broker::bind` needs no
+/// provider install — see `DECISIONS.md`. This *test binary*, however, also
+/// links dev-only deps (`mongodb`, `bollard` via `testcontainers`) that pull
+/// `rustls`'s `ring` provider feature, so feature unification compiles two
+/// providers into the test build and `ClientConfig::builder()`'s auto-
+/// detection is ambiguous. Installing a default once (as the MySQL/MongoDB
+/// integration suites already do) resolves it. Test-harness only; the shipped
+/// broker never hits this path.
+fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 async fn start_broker(base_url: &str) -> String {
+    ensure_crypto_provider();
     std::env::set_var("DBS_IT_SECRET", "sk-real-999");
     let file = BrokerFileConfig {
         listen: Some("127.0.0.1:0".into()),

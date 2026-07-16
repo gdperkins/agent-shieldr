@@ -41,7 +41,6 @@ pub struct Broker {
 
 impl Broker {
     pub async fn bind(settings: BrokerSettings, audit: AuditHandle) -> Result<Broker> {
-        ensure_crypto_provider();
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_native_roots()
             .context("loading native root certificates for broker TLS")?
@@ -100,24 +99,6 @@ impl Broker {
             }
         }
     }
-}
-
-/// `rustls`'s automatic per-process `CryptoProvider` detection panics when
-/// two backends are linked into one binary. dbshield's own dependency graph
-/// now does exactly that: `rustls`'s crate default is `aws-lc-rs` (used by
-/// `crate::net`'s upstream-DB TLS path), while `hyper-rustls` here is pinned
-/// to its `ring` feature; Cargo unifies both features onto the single
-/// `rustls` build the binary links. This is a production concern, not just a
-/// test-harness one (unlike the pre-existing `ensure_crypto_provider` in the
-/// MySQL/MongoDB integration suites, which is a Docker-client artifact).
-/// Installing a default explicitly (once, idempotently) resolves the
-/// ambiguity; which backend wins is immaterial since both are compiled in —
-/// `aws-lc-rs` is picked to match `crate::net`'s existing behavior.
-fn ensure_crypto_provider() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
 }
 
 fn json_status(status: StatusCode, msg: &str) -> Response<ResBody> {

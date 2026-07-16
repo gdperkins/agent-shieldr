@@ -697,18 +697,11 @@ allows either).
   `MeteredBody`'s `impl Body` needed the trait imported outside the
   `http_body_util` re-export path) for the loopback relay server and its
   upstream client, `http` for URI/header types shared with `net.rs`'s
-  existing dependency. `hyper-rustls` is pinned to its `ring` crypto feature,
-  while dbshield's own `rustls` dependency defaults to `aws-lc-rs` (used by
-  `crate::net`'s upstream-DB TLS path); Cargo unifies both features onto the
-  one `rustls` build the binary links, so `rustls`'s automatic per-process
-  `CryptoProvider` detection is ambiguous and panics on the first
-  `ClientConfig::builder()` call unless a default provider was already
-  installed. Unlike the pre-existing `ensure_crypto_provider` workaround in
-  the MySQL/MongoDB integration suites (a `testcontainers`/`bollard`-only,
-  test-harness artifact — the comment there says "production dbshield never
-  links testcontainers"), this is now a **production** conflict: `hyper-rustls`
-  is a normal (non-dev) dependency of the broker. `Broker::bind` calls its own
-  `ensure_crypto_provider()` (same `std::sync::Once` pattern, installing
-  `aws-lc-rs` to match `crate::net`'s existing behavior) before building the
-  connector, so the broker is safe to bind standalone or alongside a DB proxy
-  in the same process.
+  existing dependency. `hyper-rustls` is configured with the `aws-lc-rs`
+  crypto feature to match `rustls`'s default provider (already used by
+  `crate::net`'s upstream-DB TLS path), so exactly one `CryptoProvider` is
+  compiled into the binary and `rustls`'s `ClientConfig::builder()` selects
+  it unambiguously — no process-wide `install_default` is needed and no
+  dual-backend detection panic can occur. (Enabling `hyper-rustls`'s `ring`
+  feature instead would link a second provider alongside `aws-lc-rs` and make
+  `builder()` ambiguous.)
