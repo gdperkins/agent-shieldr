@@ -253,3 +253,31 @@ async fn emits_audit_row_with_metered_byte_counts() {
         "audit log leaked the forwarded query value"
     );
 }
+
+/// Config-wiring smoke test for Task 5: a broker-only `BrokerFileConfig`
+/// resolves and binds exactly like it would under `dbshield broker` (no DB
+/// upstream involved), proving the standalone run mode's dependency chain
+/// (`resolve_broker` -> `Broker::bind`) works end to end.
+#[tokio::test]
+async fn broker_only_resolution_roundtrips() {
+    // See `ensure_crypto_provider`'s doc comment above: the test binary links
+    // a second rustls crypto provider via dev-only deps, so `Broker::bind`
+    // (which builds a `hyper_rustls` HTTPS connector) needs the provider
+    // installed explicitly here, unlike the production binary.
+    ensure_crypto_provider();
+    std::env::set_var("DBS_IT_SMOKE", "s3cr3t");
+    let file = dbshield::broker::config::BrokerFileConfig {
+        listen: Some("127.0.0.1:0".into()),
+        upstream: vec![dbshield::broker::config::UpstreamDef {
+            name: "svc".into(),
+            base_url: "https://example.com".into(),
+            header: None,
+            secret: Some("${DBS_IT_SMOKE}".into()),
+        }],
+    };
+    let settings = dbshield::broker::config::resolve_broker(&file, false).unwrap();
+    let broker = dbshield::broker::Broker::bind(settings, dbshield::audit::AuditHandle::disabled())
+        .await
+        .unwrap();
+    assert!(broker.local_addr().unwrap().port() > 0);
+}

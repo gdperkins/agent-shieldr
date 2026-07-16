@@ -3,8 +3,10 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use dbshield::audit;
+use dbshield::broker;
 use dbshield::config::{
-    self, default_audit_path, CheckArgs, Cli, Command, InitArgs, LogArgs, RunArgs,
+    self, default_audit_path, BrokerAction, BrokerArgs, CheckArgs, Cli, Command, InitArgs, LogArgs,
+    RunArgs,
 };
 use dbshield::pg::{masking, proxy};
 
@@ -23,6 +25,7 @@ fn main() -> Result<()> {
         Some(Command::Log(args)) => log(args),
         Some(Command::Check(args)) => check(args),
         Some(Command::Init(args)) => init(args),
+        Some(Command::Broker(args)) => broker_cmd(args),
         None => run(cli.run),
     }
 }
@@ -44,38 +47,70 @@ async fn run(args: RunArgs) -> Result<()> {
 
     print_banner(&settings);
 
-    match settings.engine {
+    // Shared shutdown: one OS-signal watcher fans out to both services.
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = sd_tx.send(true);
+    });
+    let db_shutdown = {
+        let mut rx = sd_rx.clone();
+        async move {
+            let _ = rx.wait_for(|v| *v).await;
+        }
+    };
+
+    // Optionally co-launch the broker.
+    let broker_task = if let Some(bf) = settings.broker_file.clone() {
+        let bset = broker::config::resolve_broker(&bf, settings.allow_remote)?;
+        let b = broker::Broker::bind(bset, audit.clone()).await?;
+        let baddr = b.local_addr()?;
+        print_broker_url(baddr, &settings.broker_file);
+        let mut rx = sd_rx.clone();
+        let shutdown = async move {
+            let _ = rx.wait_for(|v| *v).await;
+        };
+        Some(tokio::spawn(async move { b.run_until(shutdown).await }))
+    } else {
+        None
+    };
+
+    let result = match settings.engine {
         config::Engine::Postgres => {
             let proxy = proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
-            let result = proxy.run_until(shutdown_signal()).await;
-            // Drain buffered audit events to disk before exiting, so a graceful
-            // shutdown never loses the tail of the audit trail.
-            audit_drain.flush().await;
-            result
+            proxy.run_until(db_shutdown).await
         }
         config::Engine::MySql => {
             let proxy = dbshield::mysql::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
-            let result = proxy.run_until(shutdown_signal()).await;
-            // Drain buffered audit events to disk before exiting, so a graceful
-            // shutdown never loses the tail of the audit trail.
-            audit_drain.flush().await;
-            result
+            proxy.run_until(db_shutdown).await
         }
         config::Engine::MongoDb => {
             let proxy = dbshield::mongo::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
-            let result = proxy.run_until(shutdown_signal()).await;
-            // Drain buffered audit events to disk before exiting, so a graceful
-            // shutdown never loses the tail of the audit trail.
-            audit_drain.flush().await;
-            result
+            proxy.run_until(db_shutdown).await
         }
+    };
+    // Drain buffered audit events to disk before exiting, so a graceful
+    // shutdown never loses the tail of the audit trail.
+    audit_drain.flush().await;
+
+    if let Some(t) = broker_task {
+        let _ = t.await;
     }
+
+    result
+}
+
+fn print_broker_url(
+    addr: std::net::SocketAddr,
+    _cfg: &Option<dbshield::broker::config::BrokerFileConfig>,
+) {
+    println!("  broker: http://{addr}/<name>  (point each SDK's base URL here)");
 }
 
 fn print_agent_url(scheme: &str, ip: std::net::IpAddr, port: u16, db: &str) {
@@ -277,4 +312,29 @@ fn init(args: InitArgs) -> Result<()> {
     println!("wrote {}", args.path.display());
     println!("edit the upstream URL, then: dbshield run --profile prod");
     Ok(())
+}
+
+#[tokio::main]
+async fn broker_cmd(args: BrokerArgs) -> Result<()> {
+    match args.action {
+        Some(BrokerAction::Add(a)) => return broker::manage::add(&a),
+        Some(BrokerAction::List(a)) => return broker::manage::list(&a),
+        Some(BrokerAction::Rm(a)) => return broker::manage::remove(&a),
+        None => {}
+    }
+    // Run mode.
+    let bf = config::load_broker_file(&args)?;
+    let bset = broker::config::resolve_broker(&bf, args.allow_remote)?;
+    let audit_path = args
+        .audit
+        .clone()
+        .unwrap_or_else(config::default_audit_path);
+    let audit = audit::spawn_writer(&audit_path).await?;
+    let broker = broker::Broker::bind(bset, audit.clone()).await?;
+    let addr = broker.local_addr()?;
+    println!("dbshield broker listening on http://{addr}");
+    println!("  point each SDK base URL at http://{addr}/<name>");
+    let result = broker.run_until(shutdown_signal()).await;
+    audit.flush().await;
+    result
 }

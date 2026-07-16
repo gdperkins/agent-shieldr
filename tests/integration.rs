@@ -56,6 +56,7 @@ async fn start_env(mutate: impl FnOnce(&mut Settings)) -> TestEnv {
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 40,
+        broker_file: None,
     };
     mutate(&mut settings);
 

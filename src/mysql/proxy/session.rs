@@ -1138,6 +1138,7 @@ mod tests {
             allow_copy_to: false,
             layer1_enforce: true,
             probe_iterations: 1,
+            broker_file: None,
         }
     }
 

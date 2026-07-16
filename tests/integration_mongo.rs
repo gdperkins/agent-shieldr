@@ -101,6 +101,7 @@ async fn start_env(tag: &str, mutate: impl FnOnce(&mut Settings)) -> TestEnv {
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 1,
+        broker_file: None,
     };
     mutate(&mut settings);
 
@@ -278,6 +279,7 @@ async fn preflight_refuses_write_capable_upstream_user() {
             allow_copy_to: false,
             layer1_enforce: true,
             probe_iterations: 1,
+            broker_file: None,
         };
         // `.err().unwrap()` rather than `.unwrap_err()`/`.expect_err()`: `Proxy`
         // (the Ok type) doesn't implement `Debug`, which both require.

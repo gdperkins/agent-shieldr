@@ -5,6 +5,7 @@
 
 pub mod body;
 pub mod config;
+pub mod manage;
 pub mod router;
 pub mod serve;
 

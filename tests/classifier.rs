@@ -27,6 +27,7 @@ fn settings() -> Settings {
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 10,
+        broker_file: None,
     }
 }
 

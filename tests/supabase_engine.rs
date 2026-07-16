@@ -83,6 +83,7 @@ async fn engine_delta_supabase_postgres() {
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 10,
+        broker_file: None,
     };
     let audit_handle = audit::spawn_writer(&settings.audit_path).await.unwrap();
     let proxy = Proxy::bind(settings, audit_handle)
