@@ -665,6 +665,12 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   rules still apply. This is a deliberate availability/precision tradeoff —
   an empty catalog must not force by-name over-masking of every reply — and
   it stays visible via the warn-log.
+- **`distinct` on a masked-field `key` is refused** (session-side, not in
+  `classify()`): `distinct` returns `{values: [...]}` inline — the field's
+  raw values, no cursor — so forwarding it bypasses name-based masking. The
+  refusal resolves the target collection through the view catalog: a view of
+  a masked collection is refused, and an unknown/post-preflight namespace
+  fails closed by name.
 
 ## Roadmap: next database targets (survey, 2026-07-14)
 

@@ -170,6 +170,16 @@ impl Session {
                         return self.refuse_unknown_cursor(&msg, &command, &db).await;
                     }
                 }
+                // distinct returns {values: [...]} inline (no cursor) — the raw
+                // values of `key` for the target collection — so it bypasses
+                // name-based field masking unless refused here. Only classify()
+                // sees the allowlist; only the session has the mask rules + view
+                // catalog needed to resolve `key` to a masking decision.
+                if canonical == "distinct" {
+                    if let Some(reason) = self.distinct_refusal_reason(&db, &parsed.doc) {
+                        return self.reject(&msg, &command, &db, &reason).await;
+                    }
+                }
                 self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await
             }
             Verdict::Reject { reason, .. } => {
@@ -686,6 +696,32 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses a `distinct` whose `key` resolves to a masked field for the
+    /// target collection (via the view catalog + mask rules), because
+    /// distinct returns the raw values of `key` inline — forwarding it would
+    /// bypass field masking. Returns `Some(reason)` to refuse, `None` to
+    /// allow. `distinct` on a non-masked field, or with masking off, is
+    /// allowed. A malformed `distinct` (missing `distinct` or `key`) is also
+    /// allowed to relay — the upstream errors on it, so no values leak.
+    fn distinct_refusal_reason(&self, db: &str, doc: &bson::Document) -> Option<String> {
+        if self.shared.settings.masks.is_empty() {
+            return None;
+        }
+        let coll = doc.get_str("distinct").ok()?;
+        let key = doc.get_str("key").ok()?;
+        let plan = crate::mongo::documents::plan_for_collection(
+            &self.shared.settings.masks,
+            db,
+            coll,
+            &self.shared.catalog,
+        );
+        plan.strategy_for(key).map(|_| {
+            format!(
+                "distinct on masked field '{key}' is refused: it would return the field's raw values, bypassing field masking"
+            )
+        })
+    }
+
     fn audit_statement(
         &self,
         command: &str,
@@ -1021,6 +1057,57 @@ mod tests {
         assert!(
             out.is_none(),
             "a Data cursor getMore must be forwarded verbatim, not filtered"
+        );
+    }
+
+    #[test]
+    fn distinct_on_masked_field_is_refused() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.ssn:redact".into()]);
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d",
+        );
+        let reason =
+            session.distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "ssn"});
+        assert!(
+            reason.is_some(),
+            "distinct on a masked field must be refused"
+        );
+    }
+
+    #[test]
+    fn distinct_on_unmasked_field_is_allowed() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.ssn:redact".into()]);
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d2",
+        );
+        assert!(
+            session
+                .distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "country"})
+                .is_none(),
+            "distinct on a non-masked field is allowed"
+        );
+    }
+
+    #[test]
+    fn distinct_allowed_when_masking_off() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared(audit); // no masks
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d3",
+        );
+        assert!(
+            session
+                .distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "ssn"})
+                .is_none(),
+            "no mask rules → distinct always allowed"
         );
     }
 
