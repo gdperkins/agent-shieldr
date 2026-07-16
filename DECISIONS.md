@@ -650,6 +650,22 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   kind-gate applies to `Data` cursors, not just the command's own target
   collection (`m3_deny_getmore_filters_only_listcollections_not_data`).
 
+## MongoDB engine (M4)
+
+- **View catalog (`src/mongo/catalog.rs`), snapshotted once at preflight**
+  (`listCollections` on `settings.upstream.database`): a query on a **known
+  view** masks the SOURCE collection's rules (view chains flattened
+  transitively, 4-hop cap), a query on a **known plain collection** masks its
+  own collection-scoped + wildcard rules, and a namespace **absent** from the
+  snapshot (created after preflight, possibly an unseen view) is masked
+  **by field name, document-wide** — deny-by-default over-mask, never a leak.
+  An **empty catalog** (preflight `listCollections` failed — logged via
+  `tracing::warn!`) is treated as "everything known" instead: view-source
+  resolution and by-name masking are skipped, but direct + wildcard mask
+  rules still apply. This is a deliberate availability/precision tradeoff —
+  an empty catalog must not force by-name over-masking of every reply — and
+  it stays visible via the warn-log.
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

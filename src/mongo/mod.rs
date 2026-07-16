@@ -10,6 +10,7 @@
 //! filtering listCollections getMore batches) — unimplemented surface is
 //! refused or rejected, never silently skipped.
 
+pub mod catalog;
 pub mod classify;
 pub mod cursors;
 pub mod documents;

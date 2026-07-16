@@ -366,6 +366,7 @@ impl Session {
                                 &self.shared.settings.masks,
                                 &ns_db,
                                 &coll,
+                                &self.shared.catalog,
                             )
                         })
                         .unwrap_or_default()
@@ -518,7 +519,12 @@ impl Session {
                 let Some((ns_db, coll)) = documents::extract_ns(reply) else {
                     return Ok(None); // inline / no cursor ns → nothing to mask
                 };
-                documents::plan_for_collection(&self.shared.settings.masks, &ns_db, &coll)
+                documents::plan_for_collection(
+                    &self.shared.settings.masks,
+                    &ns_db,
+                    &coll,
+                    &self.shared.catalog,
+                )
             }
             "getMore" => {
                 let Ok(cid) = doc.get_i64("getMore") else {
@@ -729,6 +735,7 @@ mod tests {
                 sasl_mechanisms: vec![],
             },
             deny: vec![],
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
         })
     }
 
@@ -774,6 +781,7 @@ mod tests {
                 sasl_mechanisms: vec![],
             },
             deny: parsed_deny,
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
         })
     }
 
@@ -819,6 +827,7 @@ mod tests {
                 sasl_mechanisms: vec![],
             },
             deny: vec![],
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
         })
     }
 
@@ -1117,6 +1126,7 @@ mod tests {
             &session.shared.settings.masks,
             "app",
             "users",
+            &session.shared.catalog,
         );
         assert!(
             !plan.is_empty(),

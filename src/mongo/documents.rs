@@ -86,10 +86,37 @@ pub fn extract_ns(reply: &Message) -> Option<(String, String)> {
     Some((db.to_string(), coll.to_string()))
 }
 
-/// The masking plan for a `(db, collection)` reply: collection-scoped rules
-/// first (highest priority), then `*.field` wildcard rules. A rule is
-/// collection-scoped iff it names a table; it matches via `matches_column`.
-pub fn plan_for_collection(masks: &[MaskRule], db: &str, collection: &str) -> MaskPlan {
+/// The masking plan for a `(db, collection)` reply, catalog-aware:
+///
+/// 1. A **known view** (present in `catalog`'s view map) → mask the SOURCE
+///    collection's rules — the view reports its own namespace in replies, but
+///    its documents come from the source.
+/// 2. An **unknown namespace** (absent from `catalog.known` while the catalog
+///    is non-empty) — a relation created after preflight, possibly a view
+///    whose source we can't see — fails closed to `plan_by_name`: every mask
+///    rule's field, masked document-wide, regardless of collection. An EMPTY
+///    catalog (e.g. preflight `listCollections` was unavailable) is treated
+///    as "everything known" so this fallback does not fire on every reply;
+///    direct + wildcard rules still apply in that degraded mode.
+/// 3. A **known plain collection** → its own collection-scoped rules first
+///    (highest priority), then `*.field` wildcard rules.
+pub fn plan_for_collection(
+    masks: &[MaskRule],
+    db: &str,
+    collection: &str,
+    catalog: &crate::mongo::catalog::ViewCatalog,
+) -> MaskPlan {
+    if let Some((src_db, src_coll)) = catalog.resolve(db, collection) {
+        return collection_rules(masks, &src_db, &src_coll);
+    }
+    if !catalog.is_empty() && !catalog.is_known(db, collection) {
+        return plan_by_name(masks);
+    }
+    collection_rules(masks, db, collection)
+}
+
+/// Collection-scoped rules first, then `*.field` wildcards.
+fn collection_rules(masks: &[MaskRule], db: &str, collection: &str) -> MaskPlan {
     let mut plan = MaskPlan::default();
     // Collection-scoped rules first (they win over wildcards on the same field).
     for rule in masks {
@@ -102,6 +129,17 @@ pub fn plan_for_collection(masks: &[MaskRule], db: &str, collection: &str) -> Ma
         if rule.table.is_none() {
             plan.push(&rule.column, rule.strategy);
         }
+    }
+    plan
+}
+
+/// Fail-closed: every mask rule's field, masked by name document-wide,
+/// regardless of collection — used for a namespace the catalog can't confirm
+/// (a post-preflight relation, possibly a view). Over-masks; never leaks.
+pub fn plan_by_name(masks: &[MaskRule]) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    for rule in masks {
+        plan.push(&rule.column, rule.strategy);
     }
     plan
 }
@@ -559,15 +597,64 @@ mod tests {
         ];
         // users in app: the app.users.email rule + the *.ssn wildcard apply;
         // the other.orders rule does not.
-        let p = plan_for_collection(&masks, "app", "users");
+        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
+        let p = plan_for_collection(&masks, "app", "users", &empty_cat);
         assert_eq!(p.strategy_for("email"), Some(Strategy::Email));
         assert_eq!(p.strategy_for("ssn"), Some(Strategy::Partial));
         assert_eq!(p.strategy_for("total"), None);
         // a different collection in app: only the *.ssn wildcard applies.
-        let p2 = plan_for_collection(&masks, "app", "logs");
+        let p2 = plan_for_collection(&masks, "app", "logs", &empty_cat);
         assert!(p2.strategy_for("email").is_none());
         assert_eq!(p2.strategy_for("ssn"), Some(Strategy::Partial));
         // no rules at all → empty plan
-        assert!(plan_for_collection(&[], "app", "users").is_empty());
+        assert!(plan_for_collection(&[], "app", "users", &empty_cat).is_empty());
+    }
+
+    #[test]
+    fn plan_unknown_namespace_masks_by_name_when_catalog_nonempty() {
+        // A non-empty catalog that knows about OTHER relations, but not this
+        // one, means this namespace was created after preflight — possibly a
+        // view. Fail closed: mask every rule's field by name, regardless of
+        // collection.
+        let mut cat = crate::mongo::catalog::ViewCatalog::default();
+        cat.insert_known(("app".into(), "users".into()));
+        let masks = vec![
+            MaskRule::parse("app.users.email:redact").unwrap(),
+            MaskRule::parse("other.orders.total:redact").unwrap(),
+        ];
+        let p = plan_for_collection(&masks, "app", "created_after_startup", &cat);
+        // Both rules' fields are masked by name, even though neither is
+        // scoped to app.created_after_startup.
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Redact));
+        assert_eq!(p.strategy_for("total"), Some(Strategy::Redact));
+    }
+
+    #[test]
+    fn plan_empty_catalog_skips_by_name_fallback() {
+        // An empty catalog (e.g. preflight listCollections failed) is treated
+        // as "everything known" so direct + wildcard rules still apply, but
+        // by-name over-masking is skipped.
+        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
+        let masks = vec![MaskRule::parse("other.orders.total:redact").unwrap()];
+        let p = plan_for_collection(&masks, "app", "anything", &empty_cat);
+        assert!(p.strategy_for("total").is_none());
+    }
+
+    #[test]
+    fn plan_resolves_view_source_rules() {
+        use crate::mongo::catalog::ViewCatalog;
+        let mut cat = ViewCatalog::default();
+        cat.insert_view(
+            ("app".into(), "active_users".into()),
+            ("app".into(), "users".into()),
+        );
+        cat.finalize();
+        let masks = vec![MaskRule::parse("app.users.email:redact").unwrap()];
+        // A query on the VIEW active_users masks users.email (the source rule).
+        let p = plan_for_collection(&masks, "app", "active_users", &cat);
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Redact));
+        // A plain collection is unaffected by the catalog.
+        let p2 = plan_for_collection(&masks, "app", "users", &cat);
+        assert_eq!(p2.strategy_for("email"), Some(Strategy::Redact));
     }
 }

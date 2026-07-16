@@ -9,6 +9,7 @@
 use super::upstream::{self, ServerSnapshot};
 use crate::config::UpstreamConfig;
 use crate::errors::DbShieldError;
+use crate::mongo::catalog::ViewCatalog;
 use anyhow::{bail, Context, Result};
 use bson::{doc, Bson, Document};
 use std::time::Duration;
@@ -77,7 +78,13 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
     Ok(())
 }
 
-pub async fn snapshot(cfg: &UpstreamConfig) -> Result<ServerSnapshot> {
+/// Connects upstream, verifies the read-only privilege posture, then
+/// snapshots the view catalog (`listCollections` on `cfg.database`). Returns
+/// `(server snapshot, view catalog)`. A `listCollections` failure is not fatal
+/// to startup — it degrades to an empty catalog (logged), which keeps
+/// direct + wildcard masking working while skipping view-source resolution
+/// and by-name over-masking (see `documents::plan_for_collection`).
+pub async fn snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatalog)> {
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         let mut up = upstream::connect(cfg)
             .await
@@ -91,7 +98,34 @@ pub async fn snapshot(cfg: &UpstreamConfig) -> Result<ServerSnapshot> {
             .context("connectionStatus (privilege verification)")?;
         verify_privileges(&status)
             .map_err(|e| anyhow::Error::from(DbShieldError::Config(format!("{e:#}"))))?;
-        Ok(up.snapshot.clone())
+        let lc = up
+            .run_command(
+                &cfg.database,
+                doc! {"listCollections": 1, "cursor": {"batchSize": 10000}},
+            )
+            .await;
+        let mut cat = ViewCatalog::default();
+        match lc {
+            Ok(reply) => {
+                let (views, rels) = ViewCatalog::from_list_collections(&cfg.database, &reply);
+                for (v, src) in views {
+                    cat.insert_view(v, src);
+                }
+                for r in rels {
+                    cat.insert_known(r);
+                }
+                cat.finalize();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "preflight listCollections failed; view catalog is empty — view-source \
+                     resolution and by-name masking are skipped, direct + wildcard mask rules \
+                     still apply"
+                );
+            }
+        }
+        Ok((up.snapshot.clone(), cat))
     })
     .await
     .context("upstream preflight timed out after 30s")?;

@@ -23,6 +23,11 @@ pub struct Shared {
     /// against each command's (db, collection); reused from the shared
     /// rules::DenyTable (schema = database, name = collection).
     pub deny: Vec<crate::rules::DenyTable>,
+    /// View catalog snapshotted at preflight (`listCollections` on
+    /// `settings.upstream.database`): resolves a query on a view to its
+    /// source collection's masking rules. Empty if the preflight
+    /// `listCollections` failed (degraded mode — see preflight::snapshot).
+    pub catalog: crate::mongo::catalog::ViewCatalog,
 }
 
 pub struct Proxy {
@@ -32,7 +37,7 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn bind(settings: Settings, audit: AuditHandle) -> Result<Proxy> {
-        let snapshot = preflight::snapshot(&settings.upstream)
+        let (snapshot, catalog) = preflight::snapshot(&settings.upstream)
             .await
             .context("upstream preflight")?;
         let listener = TcpListener::bind(settings.listen)
@@ -48,6 +53,7 @@ impl Proxy {
             audit,
             snapshot,
             deny,
+            catalog,
         });
         Ok(Proxy { listener, shared })
     }

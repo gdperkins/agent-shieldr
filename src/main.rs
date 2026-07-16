@@ -250,7 +250,7 @@ async fn check(args: CheckArgs) -> Result<()> {
                 "connecting to {}:{}/{} as {} ...",
                 cfg.host, cfg.port, cfg.database, cfg.user
             );
-            let snapshot = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+            let (snapshot, catalog) = dbshield::mongo::proxy::preflight::snapshot(&cfg)
                 .await
                 .context("MongoDB preflight failed")?;
             println!("✓ connected + authenticated (SCRAM)");
@@ -259,6 +259,14 @@ async fn check(args: CheckArgs) -> Result<()> {
                 snapshot.version, snapshot.max_wire
             );
             println!("✓ upstream user verified read-only (privilege allowlist)");
+            if catalog.is_empty() {
+                println!(
+                    "⚠ view catalog: listCollections unavailable (degraded mode — view-source \
+                     resolution and by-name masking are skipped; direct/wildcard rules still apply)"
+                );
+            } else {
+                println!("✓ view catalog snapshotted");
+            }
             println!("all checks passed");
             Ok(())
         }
