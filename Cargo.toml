@@ -42,6 +42,12 @@ md-5 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
 stringprep = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "client", "client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "aws-lc-rs"] }
+http-body-util = "0.1"
+http-body = "1"
+http = "1"
 
 [dev-dependencies]
 tokio-postgres = "0.7"

@@ -47,6 +47,18 @@ pub struct AuditEvent {
     pub masked: Option<Vec<MaskedColumn>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub req_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resp_bytes: Option<u64>,
 }
 
 fn now_rfc3339() -> String {
@@ -73,6 +85,12 @@ impl AuditEvent {
             masked: None,
             client_addr: None,
             engine: None,
+            upstream: None,
+            method: None,
+            path: None,
+            status: None,
+            req_bytes: None,
+            resp_bytes: None,
         }
     }
 
@@ -85,6 +103,15 @@ impl AuditEvent {
     pub fn disconnect(session: &str, peer: SocketAddr) -> AuditEvent {
         let mut e = AuditEvent::base(session, "disconnect");
         e.client_addr = Some(peer.to_string());
+        e
+    }
+
+    pub fn http_request(session: &str, upstream: &str, method: &str, path: &str) -> AuditEvent {
+        let mut e = AuditEvent::base(session, "http_request");
+        e.engine = Some("broker".to_string());
+        e.upstream = Some(upstream.to_string());
+        e.method = Some(method.to_string());
+        e.path = Some(path.to_string());
         e
     }
 }
@@ -225,5 +252,25 @@ mod tests {
     #[tokio::test]
     async fn flush_on_disabled_handle_is_a_noop() {
         AuditHandle::disabled().flush().await; // must not hang or panic
+    }
+
+    #[test]
+    fn http_request_event_serializes_expected_fields() {
+        let mut e = AuditEvent::http_request("sess1", "openai", "POST", "/v1/chat/completions");
+        e.status = Some(200);
+        e.req_bytes = Some(42);
+        e.resp_bytes = Some(1024);
+        e.duration_ms = Some(87);
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("\"event\":\"http_request\""));
+        assert!(json.contains("\"engine\":\"broker\""));
+        assert!(json.contains("\"upstream\":\"openai\""));
+        assert!(json.contains("\"method\":\"POST\""));
+        assert!(json.contains("\"path\":\"/v1/chat/completions\""));
+        assert!(json.contains("\"status\":200"));
+        // Secrets/headers are never part of the event shape:
+        assert!(!json.contains("Bearer"));
+        // Unset SQL fields stay omitted:
+        assert!(!json.contains("\"sql\""));
     }
 }

@@ -97,6 +97,7 @@ async fn start_env(server: Server, mutate: impl FnOnce(&mut Settings)) -> TestEn
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 1,
+        broker_file: None,
     };
     mutate(&mut settings);
 
@@ -1071,6 +1072,7 @@ async fn mysql_caching_sha2_plaintext_cold_cache_fails_actionably() {
             allow_copy_to: false,
             layer1_enforce: true,
             probe_iterations: 1,
+            broker_file: None,
         };
         // `.err().unwrap()` rather than `.unwrap_err()`: `Proxy` (the Ok type)
         // doesn't implement `Debug`, which `unwrap_err` requires.

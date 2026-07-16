@@ -4,6 +4,7 @@
 //! `${ENV_VAR}` interpolation is supported in `upstream` so credentials can
 //! live in the environment.
 
+use crate::broker::config::BrokerFileConfig;
 use crate::errors::DbShieldError;
 use crate::masking::MaskRule;
 use anyhow::{bail, Context, Result};
@@ -40,6 +41,8 @@ pub enum Command {
     Check(CheckArgs),
     /// Write a commented dbshield.toml template
     Init(InitArgs),
+    /// Run or manage the HTTP secret broker
+    Broker(BrokerArgs),
 }
 
 #[derive(Args, Debug, Default, Clone)]
@@ -95,6 +98,10 @@ pub struct RunArgs {
     /// Allow `COPY ... TO STDOUT` (inner query still classified, rows capped)
     #[arg(long)]
     pub allow_copy_to: bool,
+
+    /// Override the broker listen address (co-launch with the DB proxy).
+    #[arg(long = "broker-listen")]
+    pub broker_listen: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -121,6 +128,67 @@ pub struct InitArgs {
     pub path: PathBuf,
 }
 
+#[derive(Args, Debug)]
+pub struct BrokerArgs {
+    #[command(subcommand)]
+    pub action: Option<BrokerAction>,
+
+    /// Config file path (default ./dbshield.toml, then ~/.config/dbshield/config.toml)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Named profile whose [broker] section to use
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Override the broker listen address
+    #[arg(long = "broker-listen")]
+    pub listen: Option<String>,
+
+    /// Allow binding a non-loopback broker address (DANGEROUS: plaintext agent side)
+    #[arg(long)]
+    pub allow_remote: bool,
+
+    /// Audit log path (default ./dbshield-YYYY-MM-DD.jsonl)
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BrokerAction {
+    /// Add or replace a non-secret upstream definition in the config file
+    Add(BrokerAddArgs),
+    /// List configured upstreams (secret env var shown as set/unset, never printed)
+    List(BrokerListArgs),
+    /// Remove an upstream definition from the config file
+    Rm(BrokerRmArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BrokerAddArgs {
+    pub name: String,
+    pub base_url: String,
+    /// Header template, default "Authorization: Bearer {secret}"
+    #[arg(long)]
+    pub header: Option<String>,
+    /// Config file to edit (default ./dbshield.toml)
+    #[arg(long, default_value = "dbshield.toml")]
+    pub config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct BrokerListArgs {
+    #[arg(long, default_value = "dbshield.toml")]
+    pub config: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct BrokerRmArgs {
+    pub name: String,
+    #[arg(long, default_value = "dbshield.toml")]
+    pub config: PathBuf,
+}
+
 // ---------------------------------------------------------------------------
 // TOML config file
 // ---------------------------------------------------------------------------
@@ -129,6 +197,8 @@ pub struct InitArgs {
 pub struct ConfigFile {
     #[serde(default)]
     pub profiles: HashMap<String, Profile>,
+    #[serde(default)]
+    pub broker: Option<BrokerFileConfig>,
 }
 
 #[derive(Deserialize, Debug, Default, Clone)]
@@ -144,6 +214,8 @@ pub struct Profile {
     pub audit: Option<PathBuf>,
     pub allow_copy_to: Option<bool>,
     pub allow_remote: Option<bool>,
+    #[serde(default)]
+    pub broker: Option<BrokerFileConfig>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -234,6 +306,10 @@ pub struct Settings {
     /// production paths; integration tests raise it for near-certain
     /// detection against a live transaction pooler. Not exposed on the CLI.
     pub probe_iterations: usize,
+    /// Raw broker config (resolved in main.rs with allow_remote). None when no
+    /// broker section is configured. When Some, the broker co-launches with
+    /// the DB proxy.
+    pub broker_file: Option<BrokerFileConfig>,
 }
 
 pub fn default_audit_path() -> PathBuf {
@@ -259,6 +335,12 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         }
         (None, _) => Profile::default(),
     };
+
+    let broker_file = profile
+        .broker
+        .clone()
+        .or_else(|| file.as_ref().and_then(|f| f.broker.clone()));
+    let broker_file = apply_broker_listen_override(broker_file, args.broker_listen.as_deref());
 
     let upstream_url = args
         .upstream
@@ -366,12 +448,45 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         allow_copy_to,
         layer1_enforce: true,
         probe_iterations: crate::pg::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+        broker_file,
     })
+}
+
+/// Load the broker section for `dbshield broker` (no DB upstream required).
+pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
+    let file = load_config_file(args.config.as_deref())?;
+    let from_profile = match (&args.profile, &file) {
+        (Some(name), Some(f)) => {
+            let p = f.profiles.get(name).ok_or_else(|| {
+                DbShieldError::Config(format!("profile {name:?} not found in config"))
+            })?;
+            p.broker.clone()
+        }
+        (Some(name), None) => bail!("--profile {name} given but no config file found"),
+        (None, _) => None,
+    };
+    let broker = from_profile
+        .or_else(|| file.as_ref().and_then(|f| f.broker.clone()))
+        .ok_or_else(|| DbShieldError::Config("no [broker] section found in config".into()))?;
+    Ok(apply_broker_listen_override(Some(broker), args.listen.as_deref()).unwrap())
 }
 
 // ---------------------------------------------------------------------------
 // Helpers: env interpolation, URL parsing, duration parsing
 // ---------------------------------------------------------------------------
+
+fn apply_broker_listen_override(
+    file: Option<BrokerFileConfig>,
+    listen: Option<&str>,
+) -> Option<BrokerFileConfig> {
+    match (file, listen) {
+        (Some(mut f), Some(l)) => {
+            f.listen = Some(l.to_string());
+            Some(f)
+        }
+        (f, _) => f,
+    }
+}
 
 /// Replaces `${VAR}` with the environment value; errors on unset variables.
 pub fn interpolate_env(input: &str) -> Result<String> {
@@ -777,6 +892,23 @@ strategy = "email"
 [[profiles.prod.mask]]
 match = "*.ssn"
 strategy = "partial"
+
+# HTTP secret broker (optional). Agents point each SDK's base URL at
+# http://127.0.0.1:7070/<name>; dbshield injects the real key from its own
+# environment. Secrets are env-only — never written here.
+# [broker]
+# listen = "127.0.0.1:7070"
+#
+# [[broker.upstream]]
+# name = "openai"
+# base_url = "https://api.openai.com"
+# secret = "${OPENAI_KEY}"        # default header: Authorization: Bearer {secret}
+#
+# [[broker.upstream]]
+# name = "anthropic"
+# base_url = "https://api.anthropic.com"
+# header = "x-api-key: {secret}"  # override for non-Bearer APIs
+# secret = "${ANTHROPIC_KEY}"
 "#;
 
 #[cfg(test)]

@@ -68,6 +68,7 @@ async fn live_supabase_smoke() {
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: preflight::DEFAULT_PROBE_ITERATIONS,
+        broker_file: None,
     };
     let audit_handle = audit::spawn_writer(&settings.audit_path).await.unwrap();
     let proxy = Proxy::bind(settings, audit_handle)

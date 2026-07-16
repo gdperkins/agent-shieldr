@@ -128,6 +128,7 @@ fn pooler_settings(env: &PoolerEnv, audit_path: std::path::PathBuf) -> Settings 
         allow_copy_to: false,
         layer1_enforce: true,
         probe_iterations: 40,
+        broker_file: None,
     }
 }
 
