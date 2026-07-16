@@ -347,9 +347,6 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
     }
 
     if engine == Engine::MongoDb {
-        if !masks.is_empty() {
-            bail!("field masking for MongoDB is not implemented yet (spec milestone M4); refusing to start rather than serve unmasked");
-        }
         tracing::warn!("MongoDB engine: result caps are not enforced yet (spec milestone M5)");
     }
 
@@ -1034,13 +1031,11 @@ mod tests {
 
     #[test]
     fn mongo_engine_m1_scope_fences() {
+        // M4 lifts the mask fence; only --allow-copy-to fence remains.
         let base = RunArgs {
             upstream: Some("mongodb://u:p@h/app".into()),
             ..RunArgs::default()
         };
-        let mut with_mask = base.clone();
-        with_mask.mask = vec!["users.email".into()];
-        assert!(resolve(&with_mask).unwrap_err().to_string().contains("M4"));
         let mut with_copy = base;
         with_copy.allow_copy_to = true;
         assert!(resolve(&with_copy).is_err());
@@ -1058,12 +1053,26 @@ mod tests {
         assert_eq!(settings.engine, Engine::MongoDb);
         assert_eq!(settings.deny_tables, vec!["payments".to_string()]);
 
-        // masking is still fenced (M4).
+        // masking is now accepted (M4).
         let mut masked = RunArgs {
             upstream: Some("mongodb://u:p@h/app".into()),
             ..RunArgs::default()
         };
         masked.mask = vec!["users.email".into()];
-        assert!(resolve(&masked).unwrap_err().to_string().contains("M4"));
+        assert!(resolve(&masked).is_ok());
+    }
+
+    #[test]
+    fn mongo_mask_is_now_accepted() {
+        // M4 lifts the M4-milestone mask fence for MongoDB.
+        let mut args = RunArgs {
+            upstream: Some("mongodb://u:p@h/app".into()),
+            ..RunArgs::default()
+        };
+        args.mask = vec!["users.email:email".into()];
+        let settings = resolve(&args).expect("--mask must be accepted for mongodb in M4");
+        assert_eq!(settings.engine, Engine::MongoDb);
+        assert_eq!(settings.masks.len(), 1);
+        assert_eq!(settings.masks[0].column, "email");
     }
 }
