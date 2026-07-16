@@ -5,7 +5,7 @@
 //! filtering; see `Session::cursors`). M4 grows this with field masking
 //! over reply documents.
 
-use crate::masking::{apply_strategy, Strategy};
+use crate::masking::{apply_strategy, MaskRule, Strategy};
 use crate::mongo::wire::{Message, HEADER_LEN};
 use crate::rules::DenyTable;
 use bson::{Bson, Document};
@@ -72,6 +72,38 @@ pub fn extract_cursor_id(reply: &Message) -> Option<i64> {
     let raw = bson::RawDocument::from_bytes(doc_bytes).ok()?;
     let cursor = raw.get("cursor").ok().flatten()?.as_document()?;
     cursor.get("id").ok().flatten()?.as_i64()
+}
+
+/// The reply's `cursor.ns` as `(db, collection)`, read WITHOUT materializing
+/// the batch (zero-copy RawDocument). `None` for an inline reply, no ns, or a
+/// value with no `.` separator.
+pub fn extract_ns(reply: &Message) -> Option<(String, String)> {
+    let doc_bytes = op_msg_kind0_slice(reply)?;
+    let raw = bson::RawDocument::from_bytes(doc_bytes).ok()?;
+    let cursor = raw.get("cursor").ok().flatten()?.as_document()?;
+    let ns = cursor.get("ns").ok().flatten()?.as_str()?;
+    let (db, coll) = ns.split_once('.')?;
+    Some((db.to_string(), coll.to_string()))
+}
+
+/// The masking plan for a `(db, collection)` reply: collection-scoped rules
+/// first (highest priority), then `*.field` wildcard rules. A rule is
+/// collection-scoped iff it names a table; it matches via `matches_column`.
+pub fn plan_for_collection(masks: &[MaskRule], db: &str, collection: &str) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    // Collection-scoped rules first (they win over wildcards on the same field).
+    for rule in masks {
+        if rule.table.is_some() && rule.matches_column(db, collection, &rule.column) {
+            plan.push(&rule.column, rule.strategy);
+        }
+    }
+    // Then `*.field` wildcard rules (table = None → apply to every collection).
+    for rule in masks {
+        if rule.table.is_none() {
+            plan.push(&rule.column, rule.strategy);
+        }
+    }
+    plan
 }
 
 /// Returns the byte slice of the OP_MSG's kind-0 section document (the command
@@ -490,5 +522,52 @@ mod tests {
         // opCode lives at bytes [12..16].
         frame[12..16].copy_from_slice(&crate::mongo::wire::OP_REPLY.to_le_bytes());
         assert_eq!(extract_cursor_id(&msg(frame.into())), None);
+    }
+
+    #[test]
+    fn extract_ns_reads_db_and_collection() {
+        let reply = doc! {
+            "cursor": {"id": 1i64, "ns": "app.users", "firstBatch": [{"x": 1}]},
+            "ok": 1.0,
+        };
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &reply))),
+            Some(("app".into(), "users".into()))
+        );
+        // collectionless aggregate
+        let agg = doc! {
+            "cursor": {"id": 1i64, "ns": "app.$cmd.aggregate", "firstBatch": []},
+            "ok": 1.0
+        };
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &agg))),
+            Some(("app".into(), "$cmd.aggregate".into()))
+        );
+        // no cursor / no ns
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &doc! {"n": 1i32, "ok": 1.0}))),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_for_collection_scopes_and_wildcards() {
+        let masks = vec![
+            MaskRule::parse("app.users.email:email").unwrap(),
+            MaskRule::parse("*.ssn:partial").unwrap(),
+            MaskRule::parse("other.orders.total:redact").unwrap(),
+        ];
+        // users in app: the app.users.email rule + the *.ssn wildcard apply;
+        // the other.orders rule does not.
+        let p = plan_for_collection(&masks, "app", "users");
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Email));
+        assert_eq!(p.strategy_for("ssn"), Some(Strategy::Partial));
+        assert_eq!(p.strategy_for("total"), None);
+        // a different collection in app: only the *.ssn wildcard applies.
+        let p2 = plan_for_collection(&masks, "app", "logs");
+        assert!(p2.strategy_for("email").is_none());
+        assert_eq!(p2.strategy_for("ssn"), Some(Strategy::Partial));
+        // no rules at all → empty plan
+        assert!(plan_for_collection(&[], "app", "users").is_empty());
     }
 }
