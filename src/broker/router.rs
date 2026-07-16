@@ -73,13 +73,27 @@ mod tests {
     use http::uri::{Authority, Scheme};
 
     fn upstream(name: &str, base_path: &str) -> Upstream {
+        upstream_with_header(
+            name,
+            base_path,
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-xyz"),
+        )
+    }
+
+    fn upstream_with_header(
+        name: &str,
+        base_path: &str,
+        header_name: HeaderName,
+        header_value: HeaderValue,
+    ) -> Upstream {
         Upstream {
             name: name.into(),
             scheme: Scheme::HTTPS,
             authority: Authority::from_static("api.example.com"),
             base_path: base_path.into(),
-            header_name: AUTHORIZATION,
-            header_value: HeaderValue::from_static("Bearer secret-xyz"),
+            header_name,
+            header_value,
         }
     }
 
@@ -132,6 +146,38 @@ mod tests {
         assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer secret-xyz");
         assert_eq!(headers.get(HOST).unwrap(), "api.example.com");
         assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn strips_client_override_of_non_authorization_injected_header() {
+        // The upstream injects a NON-Authorization header (x-api-key). A client
+        // that supplies its own x-api-key must have it stripped and replaced by
+        // the injected secret — exercising the `name == up.header_name` branch
+        // independently of the `name == AUTHORIZATION` branch. A regression that
+        // dropped that branch would let the agent override/probe the secret.
+        let u = upstream_with_header(
+            "vendor",
+            "",
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("secret-abc"),
+        );
+        let mut client = HeaderMap::new();
+        client.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("client-forged"),
+        );
+        // A stray client Authorization is still stripped even though the upstream
+        // injects a different header.
+        client.insert(AUTHORIZATION, HeaderValue::from_static("Bearer AGENT"));
+        let (_, headers) = build_outbound(&u, "/v1/x", None, &client).unwrap();
+        // Exactly one x-api-key value, and it is the injected secret — not
+        // appended alongside the client's forged value.
+        let injected: Vec<&HeaderValue> = headers.get_all("x-api-key").iter().collect();
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0], "secret-abc");
+        // The client's Authorization was dropped (upstream injects x-api-key,
+        // not Authorization, so nothing re-adds it).
+        assert!(headers.get(AUTHORIZATION).is_none());
     }
 
     #[test]
