@@ -180,16 +180,26 @@ fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Ve
         return reject("explain", "explain inner command is empty");
     };
     match inner_name {
-        "find" | "count" | "distinct" | "aggregate" => match classify(inner, deny, timeout) {
-            Verdict::AllowRelay { .. } => allow_bounded(doc, "explain", timeout),
-            Verdict::Reject { reason, .. } => reject(
-                "explain",
-                format!("explain inner command rejected: {reason}"),
-            ),
-            Verdict::HandledByProxy { .. } => {
-                reject("explain", "explain inner command not explainable")
+        "find" | "count" | "distinct" | "aggregate" => {
+            // Propagate the outer $db so the inner command's deny-collection
+            // matching uses the real database (an explain carries $db only at
+            // the top level). Without this, the inner sees db="" which matches
+            // every qualified rule — a fail-closed over-denial, fixed here.
+            let mut inner_with_db = inner.clone();
+            if let Ok(db) = doc.get_str("$db") {
+                inner_with_db.insert("$db", db);
             }
-        },
+            match classify(&inner_with_db, deny, timeout) {
+                Verdict::AllowRelay { .. } => allow_bounded(doc, "explain", timeout),
+                Verdict::Reject { reason, .. } => reject(
+                    "explain",
+                    format!("explain inner command rejected: {reason}"),
+                ),
+                Verdict::HandledByProxy { .. } => {
+                    reject("explain", "explain inner command not explainable")
+                }
+            }
+        }
         other => reject(
             "explain",
             format!("explain inner command {other:?} is not an explainable read command"),

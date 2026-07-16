@@ -200,6 +200,7 @@ impl Session {
             {
                 Ok(Ok(up)) => self.upstream = Some(up),
                 Ok(Err(e)) => {
+                    self.audit_violation(&format!("upstream connection failed: {e:#}"));
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
@@ -211,6 +212,7 @@ impl Session {
                     bail!(e.context("lazy upstream dial"));
                 }
                 Err(_elapsed) => {
+                    self.audit_violation("upstream connection timed out");
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
@@ -239,7 +241,10 @@ impl Session {
         }
         let reply = match up.reader.next_message(up.max_message_len()).await? {
             Some(r) => r,
-            None => bail!("upstream closed mid-command"),
+            None => {
+                self.audit_violation("upstream closed mid-command");
+                bail!("upstream closed mid-command");
+            }
         };
         // Exhaust was never negotiated (exhaustAllowed stripped): a
         // moreToCome reply is a protocol violation — fail closed.
