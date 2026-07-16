@@ -8,6 +8,7 @@ use super::upstream::{self, Upstream};
 use super::Shared;
 use crate::audit::AuditEvent;
 use crate::mongo::classify::{classify, Verdict};
+use crate::mongo::cursors::{CursorEntry, CursorKind, CursorRegistry};
 use crate::mongo::documents;
 use crate::mongo::wire::{
     build_error_doc, build_op_msg, build_op_reply, parse_op_msg, parse_op_query_handshake,
@@ -16,7 +17,6 @@ use crate::mongo::wire::{
 };
 use crate::net::BoxedStream;
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,11 +26,10 @@ pub struct Session {
     upstream: Option<Upstream>,
     shared: Arc<Shared>,
     session_id: String,
-    /// listCollections cursor id -> the db it was issued against. Task 6b:
-    /// the M3 cursor registry pulled forward, scoped to filtering a tracked
-    /// listCollections cursor's getMore reply batches (M3 will generalize
-    /// this to getMore/killCursors known-id policy + lsid handling).
-    lc_cursors: HashMap<i64, String>,
+    /// The cursor registry: tracks live cursor ids (currently listCollections
+    /// only) against the db they were issued under, for reply-side
+    /// deny-filtering and known-id policy. M3 fills it with all cursor kinds.
+    cursors: CursorRegistry,
 }
 
 /// Outcome fields for `audit_statement`, bundled to keep its argument count
@@ -57,7 +56,7 @@ impl Session {
             upstream: None,
             shared,
             session_id: session_id.to_string(),
-            lc_cursors: HashMap::new(),
+            cursors: CursorRegistry::default(),
         }
     }
 
@@ -289,13 +288,13 @@ impl Session {
     ///
     /// listCollections: registers a non-zero `cursor.id` against `db` (a
     /// later getMore batch from the same cursor may hold denied names the
-    /// first batch never saw — see `lc_cursors`) and filters
+    /// first batch never saw — see `cursors`) and filters
     /// `cursor.firstBatch`. getMore: if the request's cursor id is a tracked
     /// listCollections cursor, filters `cursor.nextBatch` against the db it
     /// was registered under (the registry, not the getMore command's `$db`,
     /// is authoritative — they should always match) and unregisters once the
     /// cursor is exhausted (`cursor.id == 0`). killCursors: drops killed ids
-    /// from the registry — best-effort hygiene; the map is dropped at
+    /// from the registry — best-effort hygiene; the registry is dropped at
     /// session end regardless.
     fn filtered_reply_frame(
         &mut self,
@@ -316,9 +315,13 @@ impl Session {
                     )
                 })?;
                 let cid = documents::reply_cursor_id(&parsed_reply.doc);
-                if cid != 0 {
-                    self.lc_cursors.insert(cid, db.to_string());
-                }
+                self.cursors.register(
+                    cid,
+                    CursorEntry {
+                        db: db.to_string(),
+                        kind: CursorKind::ListCollections,
+                    },
+                );
                 Ok(
                     documents::filter_collections_batch(&parsed_reply.doc, db, &self.shared.deny)
                         .map(|filtered| build_op_msg(0, request_id, &filtered)),
@@ -328,16 +331,20 @@ impl Session {
                 let Some(cid) = doc.get_i64("getMore").ok() else {
                     return Ok(None);
                 };
-                let Some(reg_db) = self.lc_cursors.get(&cid).cloned() else {
+                let Some(entry) = self.cursors.get(cid) else {
                     return Ok(None);
                 };
+                if entry.kind != CursorKind::ListCollections {
+                    return Ok(None);
+                }
+                let reg_db = entry.db.clone();
                 let parsed_reply = parse_op_msg(reply).map_err(|e| {
                     anyhow::anyhow!(
                         "tracked listCollections getMore reply parse failed with deny-collections active: {e}"
                     )
                 })?;
                 if documents::reply_cursor_id(&parsed_reply.doc) == 0 {
-                    self.lc_cursors.remove(&cid);
+                    self.cursors.remove(cid);
                 }
                 Ok(documents::filter_collections_batch(
                     &parsed_reply.doc,
@@ -350,7 +357,7 @@ impl Session {
                 if let Ok(ids) = doc.get_array("cursors") {
                     for id in ids {
                         if let Some(v) = id.as_i64() {
-                            self.lc_cursors.remove(&v);
+                            self.cursors.remove(v);
                         }
                     }
                 }
