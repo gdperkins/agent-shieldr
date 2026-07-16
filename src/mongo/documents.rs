@@ -5,9 +5,11 @@
 //! filtering; see `Session::cursors`). M4 grows this with field masking
 //! over reply documents.
 
+use crate::masking::{apply_strategy, Strategy};
 use crate::mongo::wire::{Message, HEADER_LEN};
 use crate::rules::DenyTable;
 use bson::{Bson, Document};
+use std::collections::BTreeMap;
 
 /// Removes deny-listed collections from a listCollections/getMore reply's
 /// cursor batch — whichever of `cursor.firstBatch` (listCollections) or
@@ -100,11 +102,218 @@ fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
     Some(&doc[..dlen])
 }
 
+/// A resolved masking plan for one reply/cursor: (field-name-lowercased,
+/// strategy) pairs in priority order (collection-scoped rules before
+/// wildcards). The first pair whose field matches applies.
+#[derive(Debug, Clone, Default)]
+pub struct MaskPlan {
+    rules: Vec<(String, Strategy)>,
+}
+
+impl MaskPlan {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn push(&mut self, field: &str, strategy: Strategy) {
+        self.rules.push((field.to_ascii_lowercase(), strategy));
+    }
+
+    /// The strategy for a field name (case-insensitive), first match wins.
+    pub fn strategy_for(&self, field: &str) -> Option<Strategy> {
+        let lc = field.to_ascii_lowercase();
+        self.rules.iter().find(|(f, _)| *f == lc).map(|(_, s)| *s)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MaskFieldCount {
+    pub strategy: &'static str,
+    pub masked: u64,
+    pub degraded: u64,
+}
+
+/// Per-field masking tallies for the audit trail. Keyed by field name
+/// (BTreeMap for stable audit ordering).
+#[derive(Debug, Default)]
+pub struct MaskCounts(pub BTreeMap<String, MaskFieldCount>);
+
+impl MaskCounts {
+    fn record(&mut self, field: &str, strategy: Strategy, degraded: bool) {
+        let e = self.0.entry(field.to_string()).or_default();
+        e.strategy = strategy.name();
+        if degraded {
+            e.degraded += 1;
+        } else {
+            e.masked += 1;
+        }
+    }
+}
+
+/// Masks matching fields in `doc` in place, recursing into subdocuments and
+/// arrays of subdocuments. A matched string → strategy output (or BSON null
+/// for the Null strategy); a matched non-string → BSON null (degraded); a
+/// matched BSON null stays null (uncounted). A matched field's value is
+/// replaced, not recursed into.
+pub fn mask_document(doc: &mut Document, plan: &MaskPlan, counts: &mut MaskCounts) {
+    if plan.is_empty() {
+        return;
+    }
+    for (key, value) in doc.iter_mut() {
+        if let Some(strategy) = plan.strategy_for(key) {
+            mask_value(value, strategy, key, counts);
+        } else {
+            match value {
+                Bson::Document(d) => mask_document(d, plan, counts),
+                Bson::Array(items) => {
+                    for item in items.iter_mut() {
+                        if let Bson::Document(d) = item {
+                            mask_document(d, plan, counts);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn mask_value(value: &mut Bson, strategy: Strategy, key: &str, counts: &mut MaskCounts) {
+    match value {
+        Bson::Null => {} // stays null, uncounted
+        Bson::String(s) => {
+            *value = match apply_strategy(strategy, s.as_bytes()) {
+                Some(bytes) => Bson::String(String::from_utf8_lossy(&bytes).into_owned()),
+                None => Bson::Null,
+            };
+            counts.record(key, strategy, false);
+        }
+        _ => {
+            *value = Bson::Null;
+            counts.record(key, strategy, true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mongo::wire::build_op_msg;
     use bson::doc;
+
+    fn plan(rules: &[(&str, Strategy)]) -> MaskPlan {
+        let mut p = MaskPlan::default();
+        for (f, s) in rules {
+            p.push(f, *s);
+        }
+        p
+    }
+
+    #[test]
+    fn masks_top_level_string_field() {
+        let mut d = doc! {"_id": 1i32, "email": "alice@example.com", "name": "Alice"};
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        assert_eq!(d.get_str("email").unwrap(), "[MASKED]");
+        assert_eq!(d.get_str("name").unwrap(), "Alice"); // untouched
+        assert_eq!(d.get_i32("_id").unwrap(), 1);
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn null_strategy_sets_bson_null_and_bson_null_stays() {
+        let mut d = doc! {"email": "x", "already": Bson::Null};
+        let mut counts = MaskCounts::default();
+        mask_document(
+            &mut d,
+            &plan(&[("email", Strategy::Null), ("already", Strategy::Redact)]),
+            &mut counts,
+        );
+        assert_eq!(d.get("email"), Some(&Bson::Null)); // Null strategy → null
+        assert_eq!(d.get("already"), Some(&Bson::Null)); // was null, stays null
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+        assert!(counts.0.get("already").map(|c| c.masked).unwrap_or(0) == 0); // null not counted
+    }
+
+    #[test]
+    fn non_string_matched_field_degrades_to_null() {
+        // ssn is an int, ObjectId, date, subdoc, array — all degrade to null.
+        let mut d = doc! {
+            "ssn": 123456789i64,
+            "when": bson::DateTime::from_millis(0),
+            "profile": {"inner": "x"},
+            "tags": ["a", "b"],
+        };
+        let mut counts = MaskCounts::default();
+        let p = plan(&[
+            ("ssn", Strategy::Partial),
+            ("when", Strategy::Redact),
+            ("profile", Strategy::Redact),
+            ("tags", Strategy::Redact),
+        ]);
+        mask_document(&mut d, &p, &mut counts);
+        assert_eq!(d.get("ssn"), Some(&Bson::Null));
+        assert_eq!(d.get("when"), Some(&Bson::Null));
+        assert_eq!(d.get("profile"), Some(&Bson::Null)); // whole subdoc degraded, not recursed
+        assert_eq!(d.get("tags"), Some(&Bson::Null));
+        assert_eq!(counts.0.get("ssn").unwrap().degraded, 1);
+        assert_eq!(counts.0.get("profile").unwrap().degraded, 1);
+    }
+
+    #[test]
+    fn masks_nested_and_array_fields_at_any_depth() {
+        let mut d = doc! {
+            "user": {"email": "a@b.com", "meta": {"email": "c@d.com"}},
+            "contacts": [ {"email": "e@f.com"}, {"email": "g@h.com"} ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        assert_eq!(
+            d.get_document("user").unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(
+            d.get_document("user")
+                .unwrap()
+                .get_document("meta")
+                .unwrap()
+                .get_str("email")
+                .unwrap(),
+            "[MASKED]"
+        );
+        let contacts = d.get_array("contacts").unwrap();
+        assert_eq!(
+            contacts[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(
+            contacts[1].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 4);
+    }
+
+    #[test]
+    fn email_strategy_is_deterministic_and_join_safe() {
+        let mut a = doc! {"email": "x@y.com"};
+        let mut b = doc! {"email": "x@y.com"};
+        let mut c = MaskCounts::default();
+        mask_document(&mut a, &plan(&[("email", Strategy::Email)]), &mut c);
+        mask_document(
+            &mut b,
+            &plan(&[("email", Strategy::Email)]),
+            &mut MaskCounts::default(),
+        );
+        assert_eq!(a.get_str("email").unwrap(), b.get_str("email").unwrap());
+        assert!(a.get_str("email").unwrap().ends_with("@masked.local"));
+    }
+
+    #[test]
+    fn strategy_for_is_case_insensitive_first_match() {
+        let p = plan(&[("Email", Strategy::Email), ("email", Strategy::Redact)]);
+        assert_eq!(p.strategy_for("EMAIL"), Some(Strategy::Email)); // first match wins
+        assert_eq!(p.strategy_for("other"), None);
+    }
 
     /// Wraps a raw frame in a `Message`, reading the header fields the same
     /// way the real reader does. Shared by every test in this module that
