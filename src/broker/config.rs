@@ -110,6 +110,24 @@ pub fn resolve_broker(file: &BrokerFileConfig, allow_remote: bool) -> Result<Bro
             .secret
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("broker upstream {:?}: missing `secret`", def.name))?;
+        // Env-only, fail closed: the secret must be a single, whole-field
+        // `${ENV_VAR}` reference. `interpolate_env` returns literals unchanged,
+        // so without this guard a secret typed directly into the config file (or
+        // a mixed template like `pre-${VAR}`) would be silently accepted.
+        let inner_ok = secret_raw.starts_with("${")
+            && secret_raw.ends_with('}')
+            && secret_raw.matches("${").count() == 1
+            && {
+                let var = &secret_raw[2..secret_raw.len() - 1];
+                !var.is_empty() && !var.contains(['$', '{', '}'])
+            };
+        if !inner_ok {
+            bail!(
+                "broker upstream {:?}: `secret` must be a single ${{ENV_VAR}} reference \
+                 (env-only; literal or templated secrets are not allowed)",
+                def.name
+            );
+        }
         // Env-only: interpolate_env errors if the referenced variable is unset.
         let secret = crate::config::interpolate_env(secret_raw)
             .with_context(|| format!("broker upstream {:?}: resolving secret", def.name))?;
@@ -282,5 +300,25 @@ mod tests {
     #[test]
     fn empty_upstreams_is_error() {
         assert!(resolve_broker(&file(vec![]), false).is_err());
+    }
+
+    #[test]
+    fn literal_secret_is_error() {
+        let cfg = file(vec![def("x", "https://h", None, "sk-literal-nope")]);
+        assert!(resolve_broker(&cfg, false).is_err());
+    }
+
+    #[test]
+    fn partial_template_secret_is_error() {
+        // Set the var so the failure is the whole-field format check, not "unset".
+        std::env::set_var("DBS_TEST_X", "s");
+        let cfg = file(vec![def("x", "https://h", None, "pre-${DBS_TEST_X}")]);
+        assert!(resolve_broker(&cfg, false).is_err());
+    }
+
+    #[test]
+    fn empty_string_secret_is_error() {
+        let cfg = file(vec![def("x", "https://h", None, "")]);
+        assert!(resolve_broker(&cfg, false).is_err());
     }
 }
