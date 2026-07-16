@@ -4,3 +4,4 @@
 //! or concurrently with a DB proxy.
 
 pub mod config;
+pub mod router;
