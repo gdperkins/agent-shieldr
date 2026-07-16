@@ -1,0 +1,6 @@
+//! HTTP secret broker: a loopback reverse proxy that holds third-party API
+//! keys in dbshield's environment and injects them at egress, so an agent can
+//! use an API without ever reading its key. Engine-agnostic; runs standalone
+//! or concurrently with a DB proxy.
+
+pub mod config;

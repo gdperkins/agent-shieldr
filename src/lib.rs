@@ -4,6 +4,7 @@
 //! `main.rs` is a thin CLI dispatcher over these modules.
 
 pub mod audit;
+pub mod broker;
 pub mod config;
 pub mod errors;
 pub mod masking;
