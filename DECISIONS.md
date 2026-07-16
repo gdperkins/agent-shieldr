@@ -691,3 +691,24 @@ No dependencies beyond the PRD list plus the utility crates it permits
 `serde_json`, `tokio-rustls`, `rustls-native-certs`, `tracing-subscriber`;
 `tempfile` as a dev-dependency). `time` is used instead of `chrono` (the PRD
 allows either).
+
+- **HTTP secret broker (`src/broker/`)**: `hyper` 1.x + `hyper-util` +
+  `hyper-rustls` 0.27 + `http-body-util` (+ `http-body` directly, once
+  `MeteredBody`'s `impl Body` needed the trait imported outside the
+  `http_body_util` re-export path) for the loopback relay server and its
+  upstream client, `http` for URI/header types shared with `net.rs`'s
+  existing dependency. `hyper-rustls` is pinned to its `ring` crypto feature,
+  while dbshield's own `rustls` dependency defaults to `aws-lc-rs` (used by
+  `crate::net`'s upstream-DB TLS path); Cargo unifies both features onto the
+  one `rustls` build the binary links, so `rustls`'s automatic per-process
+  `CryptoProvider` detection is ambiguous and panics on the first
+  `ClientConfig::builder()` call unless a default provider was already
+  installed. Unlike the pre-existing `ensure_crypto_provider` workaround in
+  the MySQL/MongoDB integration suites (a `testcontainers`/`bollard`-only,
+  test-harness artifact — the comment there says "production dbshield never
+  links testcontainers"), this is now a **production** conflict: `hyper-rustls`
+  is a normal (non-dev) dependency of the broker. `Broker::bind` calls its own
+  `ensure_crypto_provider()` (same `std::sync::Once` pattern, installing
+  `aws-lc-rs` to match `crate::net`'s existing behavior) before building the
+  connector, so the broker is safe to bind standalone or alongside a DB proxy
+  in the same process.

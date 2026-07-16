@@ -704,6 +704,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
