@@ -129,6 +129,7 @@ async fn handle(
         None => {
             let mut e = AuditEvent::http_request(&session_id(peer), "-", method.as_str(), &path);
             e.status = Some(404);
+            e.duration_ms = Some(started.elapsed().as_millis() as u64);
             e.client_addr = Some(peer.to_string());
             shared.audit.emit(e);
             return Ok(json_status(
@@ -146,6 +147,7 @@ async fn handle(
             let mut e =
                 AuditEvent::http_request(&session_id(peer), &up_name, method.as_str(), &path);
             e.status = Some(502);
+            e.duration_ms = Some(started.elapsed().as_millis() as u64);
             e.client_addr = Some(peer.to_string());
             shared.audit.emit(e);
             return Ok(json_status(StatusCode::BAD_GATEWAY, "bad upstream request"));
