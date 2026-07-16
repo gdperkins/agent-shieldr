@@ -119,7 +119,27 @@ pub fn add(a: &BrokerAddArgs) -> Result<()> {
     if a.name.is_empty() || a.name.contains('/') {
         bail!("upstream name must be non-empty and contain no '/'");
     }
-    let existing = std::fs::read_to_string(&a.config).unwrap_or_default();
+    // Fail closed on control characters: `toml_string` only escapes `\` and
+    // `"`, so a raw newline/tab/control char would produce invalid TOML and
+    // could break the line-based block matching. Reject rather than emit
+    // multi-line escapes.
+    if a.name.chars().any(|c| c.is_ascii_control()) {
+        bail!("upstream name must not contain control characters");
+    }
+    if let Some(h) = &a.header {
+        if h.chars().any(|c| c.is_ascii_control()) {
+            bail!("header must not contain control characters");
+        }
+    }
+    // Only a genuinely-absent file is treated as empty. Any other read error
+    // (permission denied, non-UTF-8, path is a directory, transient IO) must
+    // abort so `add` never overwrites unreadable-but-present content with just
+    // the new block. Mirrors the `with_context` pattern in `remove()`.
+    let existing = match std::fs::read_to_string(&a.config) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", a.config.display())),
+    };
     let updated = upsert_upstream_block(&existing, &a.name, &a.base_url, a.header.as_deref());
     std::fs::write(&a.config, &updated)
         .with_context(|| format!("writing {}", a.config.display()))?;
@@ -237,5 +257,49 @@ mod tests {
     #[test]
     fn remove_missing_name_is_error() {
         assert!(remove_upstream_block("", "nope").is_err());
+    }
+
+    #[test]
+    fn add_config_path_is_directory_errors_without_truncating() {
+        // A path that exists but is not a readable file (a directory) must
+        // abort — `add` must NOT treat the read failure as "empty" and then
+        // overwrite. The directory must survive intact.
+        let dir = tempfile::tempdir().unwrap();
+        let args = BrokerAddArgs {
+            name: "openai".into(),
+            base_url: "https://api.openai.com".into(),
+            header: None,
+            config: dir.path().to_path_buf(),
+        };
+        assert!(add(&args).is_err());
+        // The directory was neither truncated nor replaced by a file.
+        assert!(dir.path().exists());
+        assert!(dir.path().is_dir());
+    }
+
+    #[test]
+    fn add_control_char_in_name_or_header_errors_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("t.toml");
+
+        // Newline in the name is rejected, no file written.
+        let bad_name = BrokerAddArgs {
+            name: "open\nai".into(),
+            base_url: "https://api.openai.com".into(),
+            header: None,
+            config: cfg.clone(),
+        };
+        assert!(add(&bad_name).is_err());
+        assert!(!cfg.exists());
+
+        // Newline in the header is rejected, no file written.
+        let bad_header = BrokerAddArgs {
+            name: "openai".into(),
+            base_url: "https://api.openai.com".into(),
+            header: Some("X-Api-Key: {secret}\nX-Injected: 1".into()),
+            config: cfg.clone(),
+        };
+        assert!(add(&bad_header).is_err());
+        assert!(!cfg.exists());
     }
 }
