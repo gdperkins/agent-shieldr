@@ -55,7 +55,57 @@ with a process-manager restart policy.
 Try the whole thing end to end (needs Docker + `psql`):
 
 ```sh
-./scripts/demo.sh
+./scripts/demo.sh        # PostgreSQL   (also: just demo)
+./scripts/demo-mysql.sh  # MySQL        (also: just demo-mysql)
+```
+
+## Using it — connect your agent
+
+`dbshield` prints an `agent@…` connection string with **no password**. Point
+any client or driver at it exactly as you would the real database: reads pass
+through (masked and row-capped), writes are rejected. One example per engine —
+the reads succeed, the writes come back as errors.
+
+**PostgreSQL** — `psql`, or any Postgres driver (simple *and* extended/prepared
+protocols are both enforced):
+
+```sh
+psql "postgres://agent@127.0.0.1:6432/app"
+```
+```sql
+SELECT email FROM users LIMIT 5;         -- ✅ rows returned (email masked if a --mask rule matches)
+DELETE FROM users WHERE id = 1;          -- ❌ rejected: read-only
+WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d;   -- ❌ rejected (write hidden in a CTE)
+```
+
+**MySQL / MariaDB** — the `mysql` CLI, or any driver (prepared statements
+included):
+
+```sh
+mysql -h 127.0.0.1 -P 6432 -u agent app
+```
+```sql
+SELECT id, email FROM users LIMIT 5;     -- ✅
+UPDATE users SET email = '' WHERE id = 1;-- ❌ rejected by the classifier
+```
+
+**MongoDB** — `mongosh`, or any driver. Pass `directConnection=true` so the
+client treats the proxy as a standalone server:
+
+```sh
+mongosh "mongodb://127.0.0.1:6432/app?directConnection=true"
+```
+```js
+db.users.find().limit(5)                                          // ✅
+db.users.aggregate([{ $group: { _id: null, n: { $sum: 1 } } }])  // ✅
+db.users.insertOne({ email: "x@example.com" })                   // ❌ dbshield: command "insert" is not permitted
+```
+
+Every attempt above — allowed or rejected — is written to the audit log.
+Follow it live:
+
+```sh
+dbshield log --tail
 ```
 
 ## What it enforces
