@@ -705,3 +705,42 @@ allows either).
   dual-backend detection panic can occur. (Enabling `hyper-rustls`'s `ring`
   feature instead would link a second provider alongside `aws-lc-rs` and make
   `builder()` ambiguous.)
+
+## HTTP secret broker
+
+- **"No network calls other than the upstream database" is deliberately
+  extended.** The PRD's rule exists to keep dbshield from becoming a general
+  egress path; the broker's entire purpose is to *be* one, but only for
+  connections an operator explicitly configured. Scope is limited to the
+  `[[broker.upstream]]` allowlist in `dbshield.toml` — a name not in that list
+  404s before any outbound connection is attempted — and there is still no
+  telemetry and no other implicit network access. Nothing changes for the
+  PG/MySQL/MongoDB data paths, which remain upstream-database-only.
+- **Secrets are env-only and fail closed.** The `secret` field in
+  `[[broker.upstream]]` must be a single, whole-field `${ENV_VAR}` reference;
+  `resolve_broker` rejects at startup any value that is a literal
+  (`secret = "sk-..."`) or a partial/templated reference
+  (`secret = "pre-${VAR}"`) rather than silently treating it as a literal —
+  stricter than the original plan text, which only implied env-sourcing. A
+  managed on-disk secret store was considered and rejected: a plaintext file
+  is readable by the same OS user the agent runs as, which defeats "the agent
+  can use the key but can't read it," and an OS keychain adds a dependency
+  and doesn't work headlessly on Linux (the primary deployment target).
+  Env-only keeps the secret out of every file dbshield controls; the
+  resolved `HeaderValue` is also marked `set_sensitive(true)` so it can't leak
+  into `Debug`/log output.
+- **Audit-only enforcement in v1, with one deny-by-default exception.**
+  Unlike the SQL/Mongo engines' allowlist classifiers, the broker does not
+  restrict method, path, or request/response content on a configured
+  upstream — every request is logged (method, path, status, byte counts,
+  duration; query string and headers are not persisted) but not filtered.
+  Method/path allowlisting, response redaction, and rate/byte caps are named
+  as future milestones, not implemented. The one point that *is*
+  deny-by-default, consistent with the rest of the project: routing. An
+  upstream name absent from `[[broker.upstream]]` is refused (404) without
+  contacting any upstream.
+- **Full TLS verification to broker upstreams.** The broker's `hyper-rustls`
+  client uses native root certificates with standard certificate- and
+  hostname-verification; there is no `sslmode=prefer`-style relaxed mode as
+  on the DB paths, because these are real third-party internet endpoints
+  (`api.openai.com`, etc.), not an operator-controlled database host.

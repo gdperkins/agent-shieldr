@@ -78,5 +78,10 @@ Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
 connector + stream types; `src/masking.rs` mask strategies + rule
 parsing/matching (both engines); `src/rules.rs` deny-table rules; `src/audit/`
 JSONL writer + `dbshield log` viewer; `src/config.rs` TOML + flags + profiles +
-engine detection. `src/lib.rs` exposes the crate so integration tests can drive
-the proxy in-process.
+engine detection. `src/broker/` HTTP secret broker (hyper reverse proxy):
+`config.rs` env-only secret resolution + upstream validation, `router.rs`
+name→upstream match + header injection/hygiene, `body.rs` metered streaming
+body, `serve.rs` hyper serve loop + client relay, `manage.rs` `broker
+add|list|rm` config editing. Runs standalone (`dbshield broker`) or
+co-launched with a DB proxy. `src/lib.rs` exposes the crate so integration
+tests can drive the proxy in-process.

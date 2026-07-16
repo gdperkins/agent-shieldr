@@ -340,6 +340,70 @@ Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
 verification) standalone. Column masking and the row-cap/cursor-accounting
 layer are not implemented yet (planned; see `DECISIONS.md`).
 
+## HTTP secret broker
+
+Give an agent the ability to *call* a third-party API without handing it the
+API key. dbshield holds each key in *its own* environment and injects it at
+egress; the agent points its SDK at a loopback URL.
+
+```
+agent tool ──http, 127.0.0.1:7070/openai──▶ dbshield broker ──TLS, +Authorization──▶ api.openai.com
+```
+
+The broker runs three ways:
+
+```sh
+OPENAI_KEY=sk-… dbshield broker                        # standalone (needs a [broker] section)
+OPENAI_KEY=sk-… dbshield "postgres://…"                 # co-launched with a DB proxy, same config
+OPENAI_KEY=sk-… dbshield run --profile prod             # co-launched via a named profile's [broker]
+```
+
+The DB proxy and `dbshield broker` both resolve `[broker]` from the same
+`dbshield.toml` (top-level, or nested under the active `[profiles.<name>]`);
+whenever a `[broker]` section is present, `dbshield <UPSTREAM_URL>` and
+`dbshield run --profile …` bring it up alongside the DB proxy and shut it down
+together. `--broker-listen` overrides the listen address on any of the three
+forms.
+
+```toml
+[broker]
+listen = "127.0.0.1:7070"
+
+[[broker.upstream]]
+name = "openai"
+base_url = "https://api.openai.com"
+secret = "${OPENAI_KEY}"          # default header: Authorization: Bearer {secret}
+```
+
+```sh
+dbshield broker add openai https://api.openai.com   # write the (non-secret) block for you
+dbshield broker list                                # shows OPENAI_KEY: set/unset, never the value
+dbshield broker rm openai                           # remove the block
+```
+
+The agent sets `OPENAI_BASE_URL=http://127.0.0.1:7070/openai` and calls it
+with no key; a request to `/openai/v1/models` reaches
+`https://api.openai.com/v1/models` with the real `Authorization` header
+injected, any client-supplied `Authorization` (or the injected header itself)
+stripped, and the request/response bodies streamed through unbuffered. An
+unconfigured upstream name (e.g. `/stripe/…`) gets a `404` without ever
+leaving the machine. Secrets are **env-only**: the `secret` field must be a
+single whole `${ENV_VAR}` reference — dbshield never writes a secret to disk
+and never takes one as a CLI argument, and a literal or partially-templated
+`secret` value is rejected at startup.
+
+**What this gives you, and what it doesn't.** The agent can *use* the key but
+cannot *read* it — it never lands in the agent's env, logs, or `.env`. It does
+**not** isolate the key from other local processes (loopback trust, same as
+the DB proxy). Enforcement in v1 is audit-only: there is no method/path
+allowlist, so an agent can call the API freely — including, on some services,
+endpoints that mint or echo a new key — and response bodies are not redacted.
+The one deny-by-default point is routing: an upstream name not in
+`[[broker.upstream]]` is refused. Run the agent in a **separate environment**
+from dbshield: a child process inherits its parent's environment, where the
+real secrets live, so co-locating the agent process with dbshield's own env
+defeats the point.
+
 ## Development
 
 ```sh
@@ -382,6 +446,9 @@ cancel.
   (deny-collections and maxTimeMS injection are implemented; see
   [MongoDB](#mongodb)).
 - One upstream connection per client connection (no pooling).
+- The HTTP secret broker is audit-only in v1 — no method/path allowlist,
+  response redaction, or rate caps (only unknown-upstream routing is
+  deny-by-default); see [HTTP secret broker](#http-secret-broker).
 
 ## License
 

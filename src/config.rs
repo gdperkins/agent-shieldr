@@ -892,6 +892,23 @@ strategy = "email"
 [[profiles.prod.mask]]
 match = "*.ssn"
 strategy = "partial"
+
+# HTTP secret broker (optional). Agents point each SDK's base URL at
+# http://127.0.0.1:7070/<name>; dbshield injects the real key from its own
+# environment. Secrets are env-only — never written here.
+# [broker]
+# listen = "127.0.0.1:7070"
+#
+# [[broker.upstream]]
+# name = "openai"
+# base_url = "https://api.openai.com"
+# secret = "${OPENAI_KEY}"        # default header: Authorization: Bearer {secret}
+#
+# [[broker.upstream]]
+# name = "anthropic"
+# base_url = "https://api.anthropic.com"
+# header = "x-api-key: {secret}"  # override for non-Bearer APIs
+# secret = "${ANTHROPIC_KEY}"
 "#;
 
 #[cfg(test)]
