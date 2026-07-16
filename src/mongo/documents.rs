@@ -76,6 +76,9 @@ pub fn extract_cursor_id(reply: &Message) -> Option<i64> {
 /// reply document), skipping flags and any optional checksum, WITHOUT parsing
 /// it. `None` if the body is malformed or the first section is not kind 0.
 fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
+    if reply.op_code != crate::mongo::wire::OP_MSG {
+        return None; // body[4] is only a section-kind byte for OP_MSG
+    }
     let body = reply.frame.get(HEADER_LEN..)?;
     if body.len() < 5 {
         return None;
@@ -100,7 +103,20 @@ fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mongo::wire::build_op_msg;
     use bson::doc;
+
+    /// Wraps a raw frame in a `Message`, reading the header fields the same
+    /// way the real reader does. Shared by every test in this module that
+    /// needs to hand `extract_cursor_id` a `Message`.
+    fn msg(frame: bytes::Bytes) -> Message {
+        Message {
+            request_id: i32::from_le_bytes(frame[4..8].try_into().unwrap()),
+            response_to: i32::from_le_bytes(frame[8..12].try_into().unwrap()),
+            op_code: i32::from_le_bytes(frame[12..16].try_into().unwrap()),
+            frame,
+        }
+    }
 
     #[test]
     fn empty_deny_list_returns_none() {
@@ -120,15 +136,6 @@ mod tests {
 
     #[test]
     fn extract_cursor_id_reads_without_materializing_batch() {
-        use crate::mongo::wire::{build_op_msg, Message, OP_MSG};
-        fn msg(frame: bytes::Bytes) -> Message {
-            Message {
-                request_id: i32::from_le_bytes(frame[4..8].try_into().unwrap()),
-                response_to: i32::from_le_bytes(frame[8..12].try_into().unwrap()),
-                op_code: i32::from_le_bytes(frame[12..16].try_into().unwrap()),
-                frame,
-            }
-        }
         // A find reply: cursor.id nonzero, firstBatch present.
         let reply = doc! {
             "cursor": { "id": 4242i64, "ns": "app.users",
@@ -145,6 +152,68 @@ mod tests {
         // Inline reply (no cursor) → None.
         let inline = doc! { "n": 5i32, "ok": 1.0 };
         assert_eq!(extract_cursor_id(&msg(build_op_msg(1, 0, &inline))), None);
-        let _ = OP_MSG;
+    }
+
+    // Fail-safe hardening: extract_cursor_id must never panic or return a
+    // wrong value on a hostile/malformed reply — always None in that case.
+
+    #[test]
+    fn extract_cursor_id_non_int64_id_is_none() {
+        // cursor.id as a double — MongoDB real cursor ids are always int64;
+        // a double must not be misread as one.
+        let double_id = doc! {
+            "cursor": { "id": 4242.0f64, "ns": "app.users", "nextBatch": [] },
+            "ok": 1.0,
+        };
+        assert_eq!(
+            extract_cursor_id(&msg(build_op_msg(1, 0, &double_id))),
+            None
+        );
+
+        // cursor.id as a string.
+        let string_id = doc! {
+            "cursor": { "id": "4242", "ns": "app.users", "nextBatch": [] },
+            "ok": 1.0,
+        };
+        assert_eq!(
+            extract_cursor_id(&msg(build_op_msg(1, 0, &string_id))),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_cursor_id_truncated_body_is_none_no_panic() {
+        let reply = doc! {
+            "cursor": { "id": 4242i64, "ns": "app.users", "nextBatch": [] },
+            "ok": 1.0,
+        };
+        let full = build_op_msg(1, 0, &reply);
+        // Truncate at every length from "just the header" up through "header
+        // + a few section bytes" — well short of a complete kind-0 document.
+        // None of these should panic; all must report None.
+        for cut in HEADER_LEN..(HEADER_LEN + 5) {
+            let truncated = full.slice(0..cut);
+            assert_eq!(
+                extract_cursor_id(&msg(truncated)),
+                None,
+                "truncated to {cut} bytes must be None, not a panic or a wrong value"
+            );
+        }
+    }
+
+    #[test]
+    fn op_msg_kind0_slice_rejects_non_op_msg_opcode() {
+        // A frame whose body would otherwise parse fine, but tagged with a
+        // non-OP_MSG opcode: body[4] is only a valid section-kind byte for
+        // OP_MSG, so extract_cursor_id must refuse it rather than
+        // misinterpret arbitrary bytes from another wire format.
+        let reply = doc! {
+            "cursor": { "id": 4242i64, "ns": "app.users", "nextBatch": [] },
+            "ok": 1.0,
+        };
+        let mut frame = build_op_msg(1, 0, &reply).to_vec();
+        // opCode lives at bytes [12..16].
+        frame[12..16].copy_from_slice(&crate::mongo::wire::OP_REPLY.to_le_bytes());
+        assert_eq!(extract_cursor_id(&msg(frame.into())), None);
     }
 }

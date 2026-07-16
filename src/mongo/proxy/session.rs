@@ -155,7 +155,23 @@ impl Session {
             Verdict::AllowRelay {
                 command: canonical,
                 rewrite,
-            } => self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await,
+            } => {
+                // Known-id policy: a getMore for a cursor the proxy never
+                // registered is refused here, before any upstream contact —
+                // the proxy never fetches data from a cursor it didn't create
+                // through an approved command.
+                if canonical == "getMore" {
+                    let known = parsed
+                        .doc
+                        .get_i64("getMore")
+                        .map(|id| self.cursors.contains(id))
+                        .unwrap_or(false);
+                    if !known {
+                        return self.refuse_unknown_cursor(&msg, &command, &db).await;
+                    }
+                }
+                self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await
+            }
             Verdict::Reject { reason, .. } => {
                 let reason_owned = reason.clone();
                 self.reject(&msg, &command, &db, &reason_owned).await
@@ -241,6 +257,19 @@ impl Session {
         // M4 masking / M5 caps) can find it later. Reads only cursor.id via
         // RawDocument — the result batch is never buffered.
         self.account_cursor(command, db, &reply);
+        // Determine (streaming-safe, via extract_cursor_id — never
+        // parse_op_msg on a getMore reply, whose nextBatch is the result set
+        // and must not be buffered) whether this getMore just exhausted its
+        // cursor. Do NOT remove yet: filtered_reply_frame below still needs
+        // the entry present to decide listCollections filtering. Removed
+        // after the reply is sent, so this single site covers every getMore
+        // exit path uniformly (Data and ListCollections cursors alike).
+        let exhausted_getmore_id: Option<i64> =
+            if command == "getMore" && documents::extract_cursor_id(&reply) == Some(0) {
+                doc.get_i64("getMore").ok()
+            } else {
+                None
+            };
         // Deny-collections: hide denied collections from listCollections
         // output — including subsequent getMore batches of a tracked
         // listCollections cursor. A separate reply-side rewrite from the
@@ -261,34 +290,38 @@ impl Session {
                         forwarded: rewrite.as_ref(),
                     },
                 );
-                return Ok(());
             }
-            Ok(None) => {} // forward the reply verbatim below
+            Ok(None) => {
+                self.writer.forward(&reply).await?;
+                self.audit_statement(
+                    command,
+                    db,
+                    doc,
+                    RelayOutcome {
+                        decision,
+                        reason: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        forwarded: rewrite.as_ref(),
+                    },
+                );
+            }
             Err(e) => {
                 self.audit_violation(&e.to_string());
                 bail!("{e}");
             }
         }
-        self.writer.forward(&reply).await?;
-        self.audit_statement(
-            command,
-            db,
-            doc,
-            RelayOutcome {
-                decision,
-                reason: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-                forwarded: rewrite.as_ref(),
-            },
-        );
+        if let Some(id) = exhausted_getmore_id {
+            self.cursors.remove(id);
+        }
         Ok(())
     }
 
     /// Registers a cursor-creating reply's cursor id in the registry, always
     /// (independent of deny-collections) so the getMore known-id policy can find
     /// it. Uses the zero-copy extractor — a find/aggregate result batch is never
-    /// materialized here. getMore/killCursors lifecycle is handled at their call
-    /// sites (Tasks 3-4); other commands create no cursor.
+    /// materialized here. getMore exhaustion-unregister happens in `relay`;
+    /// killCursors removal happens in `filtered_reply_frame`; other commands
+    /// create no cursor.
     fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
         if let Some(kind) = cursor_kind_for(command) {
             if let Some(cid) = documents::extract_cursor_id(reply) {
@@ -317,10 +350,12 @@ impl Session {
     /// `cursor.firstBatch`. getMore: if the request's cursor id is a tracked
     /// listCollections cursor, filters `cursor.nextBatch` against the db it
     /// was registered under (the registry, not the getMore command's `$db`,
-    /// is authoritative — they should always match) and unregisters once the
-    /// cursor is exhausted (`cursor.id == 0`). killCursors: drops killed ids
-    /// from the registry — best-effort hygiene; the registry is dropped at
-    /// session end regardless.
+    /// is authoritative — they should always match); exhaustion-unregister is
+    /// NOT done here — `relay`'s reply tail does it once, uniformly, for
+    /// every getMore (Data and ListCollections cursors alike), streaming-safe
+    /// via `extract_cursor_id`. killCursors: drops killed ids from the
+    /// registry — best-effort hygiene; the registry is dropped at session end
+    /// regardless.
     fn filtered_reply_frame(
         &mut self,
         command: &str,
@@ -368,9 +403,9 @@ impl Session {
                         "tracked listCollections getMore reply parse failed with deny-collections active: {e}"
                     )
                 })?;
-                if documents::reply_cursor_id(&parsed_reply.doc) == 0 {
-                    self.cursors.remove(cid);
-                }
+                // Exhaustion-unregister lives solely in `relay` now (streaming-
+                // safe via extract_cursor_id, covers Data cursors too) — not
+                // here.
                 Ok(documents::filter_collections_batch(
                     &parsed_reply.doc,
                     &reg_db,
@@ -403,6 +438,34 @@ impl Session {
         ev.sql = Some(format!("{command} {db}"));
         ev.decision = Some("rejected".into());
         ev.reason = Some(reason.to_string());
+        self.shared.audit.emit(ev);
+        Ok(())
+    }
+
+    /// Synthesizes a CursorNotFound (43) reply for a getMore on a cursor the
+    /// proxy never registered. No upstream contact — the proxy never fetches
+    /// data from a cursor it didn't create through an approved command.
+    /// Audited as a rejected statement so the attempt is on the record.
+    async fn refuse_unknown_cursor(
+        &mut self,
+        msg: &Message,
+        command: &str,
+        db: &str,
+    ) -> Result<()> {
+        let err = build_error_doc(
+            43,
+            "CursorNotFound",
+            "dbshield: cursor id not recognized (unknown to this session)",
+        );
+        self.writer
+            .write_frame(&build_op_msg(0, msg.request_id, &err))
+            .await?;
+        let mut ev = AuditEvent::base(&self.session_id, "statement");
+        ev.engine = Some("mongodb".into());
+        ev.kind = Some(command.to_string());
+        ev.sql = Some(format!("{command} {db}"));
+        ev.decision = Some("rejected".into());
+        ev.reason = Some("unknown cursor id".into());
         self.shared.audit.emit(ev);
         Ok(())
     }
@@ -555,6 +618,23 @@ mod tests {
         assert_eq!(d.get_f64("ok").unwrap(), 0.0);
         assert_eq!(d.get_i32("code").unwrap(), 13);
         assert!(d.get_str("errmsg").unwrap().contains("dbshield"));
+    }
+
+    #[tokio::test]
+    async fn getmore_on_unknown_cursor_is_refused_without_upstream() {
+        // Fresh session, empty registry: a getMore for any id must be refused
+        // with CursorNotFound (43) and must NOT dial the upstream (the test
+        // shared config points at port 1, which would fail to connect if
+        // dialed — so a clean CursorNotFound reply proves no upstream contact).
+        let d = one_exchange(build_op_msg(
+            1,
+            0,
+            &doc! {"getMore": 999i64, "collection": "users", "$db": "app"},
+        ))
+        .await;
+        assert_eq!(d.get_f64("ok").unwrap(), 0.0);
+        assert_eq!(d.get_i32("code").unwrap(), 43);
+        assert_eq!(d.get_str("codeName").unwrap(), "CursorNotFound");
     }
 
     #[tokio::test]
