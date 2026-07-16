@@ -50,6 +50,7 @@ fn format_event(e: &AuditEvent) -> String {
             "connect" => "connect ".cyan(),
             "disconnect" => "disconn ".cyan(),
             "mask_summary" => "masksum ".magenta(),
+            "http_request" => "http    ".blue(),
             other => other.normal(),
         },
     };
@@ -68,6 +69,10 @@ fn format_event(e: &AuditEvent) -> String {
         parts.push(truncated);
     } else if let Some(addr) = &e.client_addr {
         parts.push(addr.clone());
+    } else if let Some(method) = &e.method {
+        let upstream = e.upstream.as_deref().unwrap_or("?");
+        let path = e.path.as_deref().unwrap_or("?");
+        parts.push(format!("{upstream} {method} {path}"));
     }
 
     if let Some(rows) = e.rows {
@@ -81,6 +86,15 @@ fn format_event(e: &AuditEvent) -> String {
                     .to_string(),
             );
         }
+    }
+    if let Some(status) = e.status {
+        parts.push(format!("status={status}").dimmed().to_string());
+    }
+    if let Some(req_bytes) = e.req_bytes {
+        parts.push(format!("req_bytes={req_bytes}").dimmed().to_string());
+    }
+    if let Some(resp_bytes) = e.resp_bytes {
+        parts.push(format!("resp_bytes={resp_bytes}").dimmed().to_string());
     }
     if let Some(reason) = &e.reason {
         parts.push(format!("({reason})").dimmed().to_string());
