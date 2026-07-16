@@ -65,7 +65,7 @@ async fn run(args: RunArgs) -> Result<()> {
         let bset = broker::config::resolve_broker(&bf, settings.allow_remote)?;
         let b = broker::Broker::bind(bset, audit.clone()).await?;
         let baddr = b.local_addr()?;
-        print_broker_url(baddr, &settings.broker_file);
+        print_broker_url(baddr);
         let mut rx = sd_rx.clone();
         let shutdown = async move {
             let _ = rx.wait_for(|v| *v).await;
@@ -97,9 +97,10 @@ async fn run(args: RunArgs) -> Result<()> {
     };
 
     // Wait for the co-launched broker's accept loop to observe the shared
-    // shutdown and return before we drain, so its in-flight audit rows are
-    // emitted first. Flush must be the LAST awaited step on every exit path
-    // (DB-only and co-launch alike) or the audit tail can be lost.
+    // shutdown and return before we drain. (In-flight streamed responses run
+    // on detached per-connection tasks and are best-effort, the same as the DB
+    // proxy's in-flight sessions.) Flush must be the LAST awaited step on every
+    // exit path (DB-only and co-launch alike) or the audit tail can be lost.
     if let Some(t) = broker_task {
         let _ = t.await;
     }
@@ -111,10 +112,7 @@ async fn run(args: RunArgs) -> Result<()> {
     result
 }
 
-fn print_broker_url(
-    addr: std::net::SocketAddr,
-    _cfg: &Option<dbshield::broker::config::BrokerFileConfig>,
-) {
+fn print_broker_url(addr: std::net::SocketAddr) {
     println!("  broker: http://{addr}/<name>  (point each SDK's base URL here)");
 }
 
