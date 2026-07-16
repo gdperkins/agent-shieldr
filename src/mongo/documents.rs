@@ -163,18 +163,25 @@ pub fn mask_document(doc: &mut Document, plan: &MaskPlan, counts: &mut MaskCount
         if let Some(strategy) = plan.strategy_for(key) {
             mask_value(value, strategy, key, counts);
         } else {
-            match value {
-                Bson::Document(d) => mask_document(d, plan, counts),
-                Bson::Array(items) => {
-                    for item in items.iter_mut() {
-                        if let Bson::Document(d) = item {
-                            mask_document(d, plan, counts);
-                        }
-                    }
-                }
-                _ => {}
+            recurse_value(value, plan, counts);
+        }
+    }
+}
+
+/// Recurses into a non-matched value to mask nested matching fields at any
+/// depth: a document's fields, EVERY element of an array (including nested
+/// arrays), and the scope of a JavaScript-code-with-scope. A non-container
+/// value has nothing to recurse into.
+fn recurse_value(value: &mut Bson, plan: &MaskPlan, counts: &mut MaskCounts) {
+    match value {
+        Bson::Document(d) => mask_document(d, plan, counts),
+        Bson::Array(items) => {
+            for item in items.iter_mut() {
+                recurse_value(item, plan, counts);
             }
         }
+        Bson::JavaScriptCodeWithScope(cws) => mask_document(&mut cws.scope, plan, counts),
+        _ => {}
     }
 }
 
@@ -291,6 +298,65 @@ mod tests {
             "[MASKED]"
         );
         assert_eq!(counts.0.get("email").unwrap().masked, 4);
+    }
+
+    #[test]
+    fn masks_field_in_nested_array_of_arrays() {
+        // Leaking shape from the bug report: an array whose element is
+        // itself an array (not directly a document) must still be
+        // descended so the doubly-nested email is masked, not leaked.
+        let mut d = doc! {
+            "data": [ [ {"email": "x@y.com"} ] ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        let outer = d.get_array("data").unwrap();
+        let inner = outer[0].as_array().unwrap();
+        assert_eq!(
+            inner[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn masks_field_through_mixed_array_document_array_nesting() {
+        // array -> document -> array -> document, alternating container
+        // kinds, must still reach the innermost matching field.
+        let mut d = doc! {
+            "a": [ {"b": [ {"email": "z@z.com"} ]} ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        let a = d.get_array("a").unwrap();
+        let inner_doc = a[0].as_document().unwrap();
+        let b = inner_doc.get_array("b").unwrap();
+        assert_eq!(
+            b[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn masks_field_in_javascript_code_with_scope() {
+        // The `scope` document of a JavaScriptCodeWithScope value must be
+        // recursed into just like any other subdocument.
+        let mut d = doc! {
+            "fn": Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f".to_string(),
+                scope: doc! {"email": "j@j.com"},
+            }),
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        match d.get("fn").unwrap() {
+            Bson::JavaScriptCodeWithScope(cws) => {
+                assert_eq!(cws.scope.get_str("email").unwrap(), "[MASKED]");
+            }
+            other => panic!("expected JavaScriptCodeWithScope, got {other:?}"),
+        }
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
     }
 
     #[test]
