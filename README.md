@@ -269,6 +269,14 @@ startup — 8.0 is also tested). Three independent layers apply:
    continuations of a listCollections cursor) — matched against each
    command's own `$db`.
 
+Every cursor-creating reply (`find`/`aggregate`/`listIndexes`/
+`listCollections`) registers its `cursor.id` in a per-session registry. A
+`getMore` against an id the proxy did not itself register — forged, replayed,
+from another session, or from a rejected query — is refused with a synthetic
+`CursorNotFound` error **without contacting the upstream**; only a known id is
+relayed. `killCursors` is relayed and the registry is reconciled from the
+reply's `cursorsKilled` array.
+
 **`maxTimeMS`** is injected or clamped on every time-bounded read (find,
 aggregate, count, distinct, list*/`*Stats`, explain) — the per-command analog
 of the SQL engines' `statement_timeout`, since MongoDB has no session-level
