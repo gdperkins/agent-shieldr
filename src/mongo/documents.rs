@@ -144,6 +144,84 @@ pub fn plan_by_name(masks: &[MaskRule]) -> MaskPlan {
     plan
 }
 
+/// Fields to mask document-wide because the aggregate pipeline pulls documents
+/// from a mask-ruled collection ($lookup/$graphLookup/$unionWith at any
+/// depth). Provenance is not tracked through the pipeline, so every referenced
+/// collection's fields are unioned and applied to the whole reply — over-mask,
+/// never leak.
+pub fn lookup_referenced_plan(
+    masks: &[MaskRule],
+    db: &str,
+    pipeline: &[Bson],
+    catalog: &crate::mongo::catalog::ViewCatalog,
+) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    let mut refs: Vec<String> = Vec::new();
+    collect_lookup_refs(pipeline, &mut refs);
+    for coll in refs {
+        let sub = plan_for_collection(masks, db, &coll, catalog);
+        // union (dedup by field, first-seen priority)
+        for (field, strat) in sub.into_pairs() {
+            if plan.strategy_for(&field).is_none() {
+                plan.push(&field, strat);
+            }
+        }
+    }
+    plan
+}
+
+/// Recursively collects every collection name referenced by
+/// `$lookup`/`$graphLookup` (`.from`, plus any nested `.pipeline`),
+/// `$unionWith` (string form, or `{coll, pipeline}`), and `$facet` (each
+/// facet's nested pipeline), at any depth. Fail-safe: a non-document stage, a
+/// `$lookup` without `from`, or a `$unionWith` without `coll`/`pipeline` are
+/// skipped without panicking — these fields are pipeline-controlled (server-
+/// or client-supplied) and must never be `.unwrap()`'d.
+fn collect_lookup_refs(pipeline: &[Bson], out: &mut Vec<String>) {
+    for stage in pipeline {
+        let Some(stage) = stage.as_document() else {
+            continue;
+        };
+        for (name, body) in stage {
+            match name.as_str() {
+                "$lookup" | "$graphLookup" => {
+                    if let Some(from) = body.as_document().and_then(|d| d.get_str("from").ok()) {
+                        out.push(from.to_string());
+                    }
+                    if let Some(sub) = body
+                        .as_document()
+                        .and_then(|d| d.get_array("pipeline").ok())
+                    {
+                        collect_lookup_refs(sub, out);
+                    }
+                }
+                "$unionWith" => match body {
+                    Bson::String(s) => out.push(s.clone()),
+                    Bson::Document(d) => {
+                        if let Ok(coll) = d.get_str("coll") {
+                            out.push(coll.to_string());
+                        }
+                        if let Ok(sub) = d.get_array("pipeline") {
+                            collect_lookup_refs(sub, out);
+                        }
+                    }
+                    _ => {}
+                },
+                "$facet" => {
+                    if let Bson::Document(facets) = body {
+                        for (_, sub) in facets {
+                            if let Bson::Array(p) = sub {
+                                collect_lookup_refs(p, out);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Returns the byte slice of the OP_MSG's kind-0 section document (the command
 /// reply document), skipping flags and any optional checksum, WITHOUT parsing
 /// it. `None` if the body is malformed or the first section is not kind 0.
@@ -193,6 +271,13 @@ impl MaskPlan {
     pub fn strategy_for(&self, field: &str) -> Option<Strategy> {
         let lc = field.to_ascii_lowercase();
         self.rules.iter().find(|(f, _)| *f == lc).map(|(_, s)| *s)
+    }
+
+    /// Consumes the plan, returning its (field, strategy) pairs in priority
+    /// order — used by `lookup_referenced_plan` to union a referenced
+    /// collection's plan into the aggregate's own.
+    pub fn into_pairs(self) -> Vec<(String, Strategy)> {
+        self.rules
     }
 }
 
@@ -638,6 +723,29 @@ mod tests {
         let masks = vec![MaskRule::parse("other.orders.total:redact").unwrap()];
         let p = plan_for_collection(&masks, "app", "anything", &empty_cat);
         assert!(p.strategy_for("total").is_none());
+    }
+
+    #[test]
+    fn lookup_referenced_collections_contribute_their_rules() {
+        use crate::mongo::catalog::ViewCatalog;
+        let cat = ViewCatalog::default();
+        let masks = vec![
+            MaskRule::parse("payments.card:redact").unwrap(),
+            MaskRule::parse("secrets.token:hash").unwrap(),
+        ];
+        // aggregate on users, $lookup from payments, nested $unionWith secrets.
+        let pipeline = vec![
+            bson::bson!({"$match": {}}),
+            bson::bson!({"$lookup": {"from": "payments", "as": "p"}}),
+            bson::bson!({"$facet": {"a": [{"$unionWith": {"coll": "secrets"}}]}}),
+        ];
+        let p = lookup_referenced_plan(&masks, "app", &pipeline, &cat);
+        assert_eq!(p.strategy_for("card"), Some(Strategy::Redact)); // from payments
+        assert_eq!(p.strategy_for("token"), Some(Strategy::Hash)); // from secrets (nested)
+                                                                   // a pipeline with no lookups → empty
+        assert!(
+            lookup_referenced_plan(&masks, "app", &[bson::bson!({"$match": {}})], &cat).is_empty()
+        );
     }
 
     #[test]

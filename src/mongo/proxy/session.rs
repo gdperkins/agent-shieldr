@@ -261,7 +261,7 @@ impl Session {
         // cursor-creating reply's cursor id so the getMore known-id policy (and
         // M4 masking / M5 caps) can find it later. Reads only cursor.id via
         // RawDocument — the result batch is never buffered.
-        self.account_cursor(command, db, &reply);
+        self.account_cursor(command, db, doc, &reply);
         // Determine (streaming-safe, via extract_cursor_id — never
         // parse_op_msg on a getMore reply, whose nextBatch is the result set
         // and must not be buffered) whether this getMore just exhausted its
@@ -352,24 +352,18 @@ impl Session {
     /// removal both happen in `relay`, from the reply; other commands create
     /// no cursor.
     ///
-    /// M4: a Data cursor also gets its masking plan resolved here (from the
-    /// reply's `cursor.ns`, streaming-safe) and stored on the entry, so a
+    /// M4: a Data cursor also gets its masking plan resolved here (via
+    /// `resolve_data_plan`, streaming-safe) and stored on the entry, so a
     /// later getMore reuses it in `masked_reply_frame` rather than
-    /// re-resolving the namespace from each continuation reply.
-    fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
+    /// re-resolving the namespace — and, for an aggregate, re-collecting its
+    /// `$lookup`-referenced collections — from each continuation reply. Using
+    /// the SAME resolver `masked_reply_frame` uses for firstBatch is what
+    /// guarantees a getMore batch can never mask less than the first.
+    fn account_cursor(&mut self, command: &str, db: &str, doc: &bson::Document, reply: &Message) {
         if let Some(kind) = cursor_kind_for(command) {
             if let Some(cid) = documents::extract_cursor_id(reply) {
                 let mask = if kind == CursorKind::Data && !self.shared.settings.masks.is_empty() {
-                    documents::extract_ns(reply)
-                        .map(|(ns_db, coll)| {
-                            documents::plan_for_collection(
-                                &self.shared.settings.masks,
-                                &ns_db,
-                                &coll,
-                                &self.shared.catalog,
-                            )
-                        })
-                        .unwrap_or_default()
+                    self.resolve_data_plan(command, db, doc, reply)
                 } else {
                     documents::MaskPlan::default()
                 };
@@ -382,6 +376,66 @@ impl Session {
                     },
                 );
             }
+        }
+    }
+
+    /// The masking plan for a Data-cursor reply (find/aggregate/listIndexes),
+    /// resolved from the reply's namespace via the view catalog, UNIONED —
+    /// for an aggregate — with every collection its pipeline reads via
+    /// `$lookup`/`$graphLookup`/`$unionWith` (document-wide over-mask,
+    /// provenance untracked). Used identically by `masked_reply_frame`
+    /// (firstBatch) and `account_cursor` (the plan getMore reuses), so
+    /// continuation batches can never mask less than the first.
+    fn resolve_data_plan(
+        &self,
+        command: &str,
+        db: &str,
+        doc: &bson::Document,
+        reply: &Message,
+    ) -> documents::MaskPlan {
+        match command {
+            "find" | "listIndexes" => documents::extract_ns(reply)
+                .map(|(ns_db, coll)| {
+                    documents::plan_for_collection(
+                        &self.shared.settings.masks,
+                        &ns_db,
+                        &coll,
+                        &self.shared.catalog,
+                    )
+                })
+                .unwrap_or_default(),
+            "aggregate" => {
+                let mut plan = documents::extract_ns(reply)
+                    .map(|(ns_db, coll)| {
+                        documents::plan_for_collection(
+                            &self.shared.settings.masks,
+                            &ns_db,
+                            &coll,
+                            &self.shared.catalog,
+                        )
+                    })
+                    .unwrap_or_default();
+                // Union the $lookup-referenced plan EVEN IF ns extraction
+                // failed — lookup masking must not depend on ns extraction.
+                if let Ok(pipeline) = doc.get_array("pipeline") {
+                    let ns_db = documents::extract_ns(reply)
+                        .map(|(d, _)| d)
+                        .unwrap_or_else(|| db.to_string());
+                    let lookup = documents::lookup_referenced_plan(
+                        &self.shared.settings.masks,
+                        &ns_db,
+                        pipeline,
+                        &self.shared.catalog,
+                    );
+                    for (field, strat) in lookup.into_pairs() {
+                        if plan.strategy_for(&field).is_none() {
+                            plan.push(&field, strat);
+                        }
+                    }
+                }
+                plan
+            }
+            _ => documents::MaskPlan::default(),
         }
     }
 
@@ -504,7 +558,7 @@ impl Session {
     fn masked_reply_frame(
         &mut self,
         command: &str,
-        _db: &str,
+        db: &str,
         doc: &bson::Document,
         request_id: i32,
         reply: &Message,
@@ -512,19 +566,16 @@ impl Session {
         if self.shared.settings.masks.is_empty() {
             return Ok(None);
         }
-        // Determine the plan for this reply. find/aggregate/listIndexes: resolve
-        // from the reply's own ns. getMore: reuse the cursor's stored plan.
+        // Determine the plan for this reply. find/aggregate/listIndexes:
+        // resolve via resolve_data_plan (same resolver account_cursor uses to
+        // populate the stored plan getMore reuses). getMore: reuse the
+        // cursor's stored plan.
         let plan = match command {
             "find" | "aggregate" | "listIndexes" => {
-                let Some((ns_db, coll)) = documents::extract_ns(reply) else {
+                if documents::extract_ns(reply).is_none() {
                     return Ok(None); // inline / no cursor ns → nothing to mask
-                };
-                documents::plan_for_collection(
-                    &self.shared.settings.masks,
-                    &ns_db,
-                    &coll,
-                    &self.shared.catalog,
-                )
+                }
+                self.resolve_data_plan(command, db, doc, reply)
             }
             "getMore" => {
                 let Ok(cid) = doc.get_i64("getMore") else {
@@ -1160,6 +1211,82 @@ mod tests {
             .unwrap();
         assert_eq!(
             batch[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn getmore_aggregate_lookup_is_masked_from_stored_plan() {
+        // An aggregate on app.orders whose pipeline reads payments via
+        // $lookup must mask payments.card document-wide, INCLUDING in getMore
+        // continuation batches — the plan stored on the cursor (as
+        // account_cursor would compute it, via resolve_data_plan) must be the
+        // SAME plan firstBatch is masked with, not merely
+        // plan_for_collection("orders") alone. This must FAIL if the stored
+        // plan omitted the $lookup union (the getMore-leak class this task
+        // fixes).
+        use crate::masking::Strategy;
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["payments.card:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm-lookup",
+        );
+        let agg_doc = doc! {
+            "aggregate": "orders",
+            "pipeline": [ {"$lookup": {"from": "payments", "as": "p"}} ],
+            "$db": "app",
+        };
+        // The firstBatch reply (ns = app.orders) — resolve_data_plan reads
+        // its ns exactly as account_cursor would from the real reply.
+        let first_reply_doc = doc! {
+            "cursor": {"id": 55i64, "ns": "app.orders", "firstBatch": []},
+            "ok": 1.0,
+        };
+        let first_reply = message_from(build_op_msg(0, 5, &first_reply_doc));
+        let plan = session.resolve_data_plan("aggregate", "app", &agg_doc, &first_reply);
+        assert_eq!(
+            plan.strategy_for("card"),
+            Some(Strategy::Redact),
+            "precondition: the resolved plan includes the $lookup-referenced field"
+        );
+        session.cursors.register(
+            55,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: plan,
+            },
+        );
+        // A getMore nextBatch containing a "card" field (looked up from
+        // payments, not orders' own rules) must be masked.
+        let getmore_reply_doc = doc! {
+            "cursor": {"id": 55i64, "ns": "app.orders",
+                       "nextBatch": [{"_id": 2i32, "card": "4111111111111111"}]},
+            "ok": 1.0,
+        };
+        let getmore_reply = message_from(build_op_msg(0, 9, &getmore_reply_doc));
+        let out = session
+            .masked_reply_frame(
+                "getMore",
+                "app",
+                &doc! {"getMore": 55i64},
+                9,
+                &getmore_reply,
+            )
+            .expect("mask ok")
+            .expect("a rewritten frame (stored plan is non-empty)");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("nextBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("card").unwrap(),
             "[MASKED]"
         );
     }
