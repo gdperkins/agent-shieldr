@@ -1102,4 +1102,79 @@ mod tests {
             "no applicable rule → verbatim"
         );
     }
+
+    #[test]
+    fn getmore_nextbatch_is_masked_from_stored_cursor_plan() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm",
+        );
+        // A Data cursor on app.users with the email:redact plan, as account_cursor would store.
+        let plan = crate::mongo::documents::plan_for_collection(
+            &session.shared.settings.masks,
+            "app",
+            "users",
+        );
+        assert!(
+            !plan.is_empty(),
+            "precondition: the rule resolves to a non-empty plan"
+        );
+        session.cursors.register(
+            42,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: plan,
+            },
+        );
+        // A getMore continuation reply carrying nextBatch (NOT firstBatch).
+        let reply_doc = doc! {
+            "cursor": {"id": 42i64, "ns": "app.users", "nextBatch": [{"_id": 2i32, "email": "c@d.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let out = session
+            .masked_reply_frame("getMore", "app", &doc! {"getMore": 42i64}, 9, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame (stored plan is non-empty)");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("nextBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn getmore_untracked_cursor_forwards_verbatim() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm2",
+        );
+        // Cursor 999 was never registered.
+        let reply_doc = doc! {
+            "cursor": {"id": 999i64, "ns": "app.users", "nextBatch": [{"email": "c@d.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        assert!(
+            session
+                .masked_reply_frame("getMore", "app", &doc! {"getMore": 999i64}, 9, &reply)
+                .unwrap()
+                .is_none(),
+            "an untracked cursor's getMore must forward verbatim (Ok(None))"
+        );
+    }
 }
