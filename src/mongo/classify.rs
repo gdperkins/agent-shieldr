@@ -97,9 +97,16 @@ fn allow_capped(
 fn inject_limit(doc: &Document, canonical: &str, max_rows: i64) -> Option<Document> {
     match canonical {
         "find" => {
-            // A client `limit` (any value) is enforced by the runtime layer;
-            // only an UNBOUNDED find gets a limit injected.
-            if doc.contains_key("limit") {
+            // A client `limit` bounds the read ONLY when positive; MongoDB treats
+            // `limit: 0` (and, defensively, a negative/malformed value) as UNLIMITED,
+            // so those get the cap injected. A positive client limit is left for the
+            // runtime layer (Layer B) to enforce. Mirrors pipeline_bounded_at_or_under
+            // + inject_max_time_ms's `> 0` convention.
+            let client_bounded = doc
+                .get("limit")
+                .and_then(bson_to_i64)
+                .is_some_and(|n| n > 0);
+            if client_bounded {
                 return None;
             }
             let mut new = doc.clone();

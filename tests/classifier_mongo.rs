@@ -450,6 +450,37 @@ fn m5_find_with_client_limit_left_untouched() {
 }
 
 #[test]
+fn m5_find_limit_zero_is_capped() {
+    // MongoDB `limit: 0` == no limit == unbounded → the cap must be injected,
+    // overwriting the 0.
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "filter": {}, "limit": 0i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (limit injected over limit:0)");
+    assert_eq!(
+        rw.get_i64("limit").unwrap(),
+        CAP,
+        "limit:0 (unbounded) capped at max_rows"
+    );
+}
+
+#[test]
+fn m5_find_negative_limit_is_capped() {
+    // A negative client limit is not a valid bound → cap injected (fail closed).
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "filter": {}, "limit": -5i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (limit injected over a negative limit)");
+    assert_eq!(
+        rw.get_i64("limit").unwrap(),
+        CAP,
+        "negative limit capped at max_rows"
+    );
+}
+
+#[test]
 fn m5_limit_appended_to_unbounded_aggregate() {
     // An aggregate with no trailing bounded $limit gets one appended.
     let rw = allow_rewrite(
