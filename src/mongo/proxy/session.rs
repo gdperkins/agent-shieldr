@@ -62,6 +62,34 @@ struct RelayOutcome<'a> {
     masked: Option<Vec<crate::audit::MaskedColumn>>,
 }
 
+/// One Data reply's row-cap decision (M5 Layer B). `forwarded_total` is the
+/// cumulative document count forwarded on this cursor including this reply,
+/// clamped to the cap — audited as `rows`. `hit` is Some exactly when this
+/// reply reaches or exceeds the cap with rows still available upstream: the
+/// caller truncates the batch, closes the client cursor, and kills the real
+/// upstream one.
+#[allow(dead_code)] // constructed by account_row_cap; consumed by the relay tail starting M5 Task 4
+struct RowCap {
+    forwarded_total: u64,
+    hit: Option<CapHit>,
+}
+
+/// The truncate-close-kill instruction for an over-cap reply.
+#[allow(dead_code)] // fields read by the relay tail's truncate/close/kill starting M5 Task 4
+struct CapHit {
+    /// Documents to retain in this reply's batch (`max_rows - prior`, capped
+    /// at the batch length — equals the batch length when the cap is reached
+    /// exactly and more rows remain upstream).
+    keep: u64,
+    /// The real upstream cursor id to cancel; 0 means the server already
+    /// exhausted the cursor in a single batch (no upstream cursor to kill).
+    real_cursor_id: i64,
+    /// The cursor's real namespace (`cursor.ns`), the target of the upstream
+    /// killCursors command.
+    ns_db: String,
+    ns_collection: String,
+}
+
 impl Session {
     pub fn new(stream: BoxedStream, shared: Arc<Shared>, session_id: &str) -> Session {
         let (r, w) = tokio::io::split(stream);
@@ -405,15 +433,87 @@ impl Session {
                 } else {
                     documents::MaskPlan::default()
                 };
+                // M5: seed the running row count from this first batch so a
+                // later getMore accounts from the right base (Data cursors
+                // only; metadata cursors are not row-capped).
+                let rows = if kind == CursorKind::Data {
+                    documents::count_batch(reply).unwrap_or(0)
+                } else {
+                    0
+                };
                 self.cursors.register(
                     cid,
                     CursorEntry {
                         db: db.to_string(),
                         kind,
                         mask,
+                        rows,
                     },
                 );
             }
+        }
+    }
+
+    /// Row-cap accounting for one Data reply (find/aggregate/listIndexes and
+    /// their getMore continuations). Counts the reply's result batch zero-copy
+    /// and folds it into the cursor's running total. Returns `None` for a
+    /// non-Data reply (metadata getMore, inline command, unknown command —
+    /// nothing to cap). For a Data reply it returns a `RowCap` whose `hit` is
+    /// Some exactly when this reply reaches or exceeds the cap with rows still
+    /// available upstream (`total > max_rows`, or `total == max_rows` with a
+    /// nonzero upstream cursor id — closing it now avoids a needless empty
+    /// getMore). On the non-overflow path it advances the per-cursor running
+    /// total in place so the next getMore accounts from the right base.
+    #[allow(dead_code)] // wired into the relay tail starting M5 Task 4; unit-tested directly here
+    fn account_row_cap(
+        &mut self,
+        command: &str,
+        db: &str,
+        doc: &bson::Document,
+        reply: &Message,
+    ) -> Option<RowCap> {
+        let prior = match command {
+            "find" | "aggregate" | "listIndexes" => 0u64,
+            "getMore" => {
+                let cid = doc.get_i64("getMore").ok()?;
+                let entry = self.cursors.get(cid)?;
+                if entry.kind != CursorKind::Data {
+                    return None; // listCollections metadata is not row-capped
+                }
+                entry.rows
+            }
+            _ => return None,
+        };
+        let batch_len = documents::count_batch(reply)?; // None = inline/no batch
+        let max_rows = self.shared.settings.max_rows.max(0) as u64;
+        let total = prior.saturating_add(batch_len);
+        let real_cursor_id = documents::extract_cursor_id(reply).unwrap_or(0);
+        let overflow = total > max_rows || (total == max_rows && real_cursor_id != 0);
+        if overflow {
+            let keep = max_rows.saturating_sub(prior).min(batch_len);
+            let (ns_db, ns_collection) =
+                documents::extract_ns(reply).unwrap_or((db.to_string(), String::new()));
+            Some(RowCap {
+                forwarded_total: max_rows,
+                hit: Some(CapHit {
+                    keep,
+                    real_cursor_id,
+                    ns_db,
+                    ns_collection,
+                }),
+            })
+        } else {
+            if command == "getMore" {
+                if let Ok(cid) = doc.get_i64("getMore") {
+                    if let Some(entry) = self.cursors.get_mut(cid) {
+                        entry.rows = total;
+                    }
+                }
+            }
+            Some(RowCap {
+                forwarded_total: total,
+                hit: None,
+            })
         }
     }
 
@@ -547,6 +647,7 @@ impl Session {
                         db: db.to_string(),
                         kind: CursorKind::ListCollections,
                         mask: documents::MaskPlan::default(),
+                        rows: 0,
                     },
                 );
                 Ok(
@@ -963,6 +1064,63 @@ mod tests {
         })
     }
 
+    /// `test_shared`, but with configurable field-masking rules AND a row cap
+    /// (`max_rows`), for the M5 Layer B tests. Empty `masks` gives a cap-only
+    /// session.
+    fn test_shared_with_masks_and_cap(
+        audit: crate::audit::AuditHandle,
+        masks: Vec<String>,
+        max_rows: i64,
+    ) -> Arc<Shared> {
+        let parsed_masks = masks
+            .iter()
+            .map(|m| crate::masking::MaskRule::parse(m).unwrap())
+            .collect();
+        Arc::new(Shared {
+            settings: Settings {
+                engine: Engine::MongoDb,
+                upstream: UpstreamConfig {
+                    host: "127.0.0.1".into(),
+                    port: 1, // never dialed in these tests
+                    user: "u".into(),
+                    password: "p".into(),
+                    database: "app".into(),
+                    auth_database: None,
+                    sslmode: SslMode::Disable,
+                },
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_remote: false,
+                max_rows,
+                timeout: std::time::Duration::from_secs(15),
+                deny_tables: vec![],
+                masks: parsed_masks,
+                audit_path: "/dev/null".into(),
+                allow_copy_to: false,
+                layer1_enforce: true,
+                probe_iterations: 1,
+                broker_file: None,
+            },
+            audit,
+            snapshot: ServerSnapshot {
+                version: "8.0-test".into(),
+                max_wire: 25,
+                min_wire: 0,
+                max_bson_object_size: 16777216,
+                max_message_size_bytes: 48000000,
+                max_write_batch_size: 100000,
+                logical_session_timeout_minutes: Some(30),
+                sasl_mechanisms: vec![],
+            },
+            deny: vec![],
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
+        })
+    }
+
+    /// A result doc with an `_id` and an `email`, for cap/mask batch tests.
+    fn row(i: i32) -> bson::Document {
+        doc! {"_id": i, "email": "a@b.com"}
+    }
+
     /// Wraps a raw frame in a `Message`, reading the header fields the same
     /// way the real reader does — the same pattern as
     /// `documents::tests::msg`. Used to hand `filtered_reply_frame` /
@@ -1087,6 +1245,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         // A getMore reply whose nextBatch has a doc named "payments".
@@ -1177,6 +1336,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         session.cursors.register(
@@ -1185,6 +1345,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         // The client asked to kill both 10 and 20, but the server's reply
@@ -1226,6 +1387,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         let reply_doc = doc! { "cursorsKilled": [10i64], "ok": 1.0 };
@@ -1321,6 +1483,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: plan,
+                rows: 0,
             },
         );
         // A getMore continuation reply carrying nextBatch (NOT firstBatch).
@@ -1389,6 +1552,7 @@ mod tests {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
                 mask: plan,
+                rows: 0,
             },
         );
         // A getMore nextBatch containing a "card" field (looked up from
@@ -1522,5 +1686,155 @@ mod tests {
         let summary_masked = summaries[0].masked.as_ref().expect("mask_summary columns");
         assert_eq!(summary_masked[0].column, "email");
         assert_eq!(summary_masked[0].fields, 1);
+    }
+
+    #[test]
+    fn account_row_cap_first_batch_over_cap_returns_hit() {
+        // cap 3, a single-batch find of 5 docs (cursor.id 0 → server already
+        // exhausted, no upstream cursor to kill).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 3);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-first",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [row(0), row(1), row(2), row(3), row(4)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        let cap = session
+            .account_row_cap("find", "app", &doc! {"find": "users"}, &reply)
+            .expect("find is a Data reply");
+        assert_eq!(cap.forwarded_total, 3, "clamped to the cap");
+        let hit = cap.hit.expect("first batch overflows");
+        assert_eq!(hit.keep, 3);
+        assert_eq!(
+            hit.real_cursor_id, 0,
+            "single batch → no upstream cursor to kill"
+        );
+        assert_eq!(hit.ns_collection, "users");
+    }
+
+    #[test]
+    fn account_row_cap_getmore_over_cap_returns_hit_and_ns() {
+        // cap 5; cursor 42 already forwarded 3; a getMore nextBatch of 4
+        // (total 7 > 5). NOTE: the reply's cursor.id (99) is deliberately made
+        // DIFFERENT from the getMore request/registry id (42) ONLY to prove
+        // `real_cursor_id` is read from the REPLY (the id we killCursors
+        // upstream), not from the registry key. In production a getMore reply
+        // always echoes the same id (or 0 when exhausted) — 42 here — so the
+        // two are identical; the mismatch is a test artifact, not a real case.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 5);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-gm",
+        );
+        session.cursors.register(
+            42,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 3,
+            },
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 99i64, "ns": "app.users",
+                       "nextBatch": [row(0), row(1), row(2), row(3)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let cap = session
+            .account_row_cap("getMore", "app", &doc! {"getMore": 42i64}, &reply)
+            .expect("getMore on a Data cursor is accounted");
+        assert_eq!(cap.forwarded_total, 5);
+        let hit = cap.hit.expect("overflow");
+        assert_eq!(hit.keep, 2, "5 - 3 already forwarded");
+        assert_eq!(hit.real_cursor_id, 99);
+        assert_eq!(
+            (hit.ns_db.as_str(), hit.ns_collection.as_str()),
+            ("app", "users")
+        );
+    }
+
+    #[test]
+    fn account_row_cap_under_cap_updates_running_total() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 1000);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-under",
+        );
+        session.cursors.register(
+            42,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 3,
+            },
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 99i64, "ns": "app.users",
+                       "nextBatch": [row(0), row(1), row(2), row(3)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let cap = session
+            .account_row_cap("getMore", "app", &doc! {"getMore": 42i64}, &reply)
+            .expect("accounted");
+        assert!(cap.hit.is_none(), "under the cap → no overflow");
+        assert_eq!(cap.forwarded_total, 7);
+        assert_eq!(
+            session.cursors.get(42).unwrap().rows,
+            7,
+            "running total advanced for the next getMore"
+        );
+    }
+
+    #[test]
+    fn account_row_cap_ignores_metadata_and_inline() {
+        // listCollections getMore (metadata) and count (inline) are not capped.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 1);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-meta",
+        );
+        session.cursors.register(
+            7,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::ListCollections,
+                mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
+            },
+        );
+        let lc = message_from(build_op_msg(
+            0,
+            1,
+            &doc! {"cursor": {"id": 7i64, "ns": "app.$cmd.listCollections",
+            "nextBatch": [{"name": "a"}, {"name": "b"}]}, "ok": 1.0},
+        ));
+        assert!(
+            session
+                .account_row_cap("getMore", "app", &doc! {"getMore": 7i64}, &lc)
+                .is_none(),
+            "listCollections metadata is not row-capped"
+        );
+        let inline = message_from(build_op_msg(0, 1, &doc! {"n": 5i32, "ok": 1.0}));
+        assert!(
+            session
+                .account_row_cap("count", "app", &doc! {"count": "users"}, &inline)
+                .is_none(),
+            "inline count is not row-capped"
+        );
     }
 }

@@ -27,6 +27,10 @@ pub struct CursorEntry {
     /// getMore reuses this so continuation batches mask identically to the
     /// first batch, without re-resolving the namespace.
     pub mask: crate::mongo::documents::MaskPlan,
+    /// M5: cumulative documents forwarded to the client on this cursor across
+    /// firstBatch + every nextBatch. Fed by `Session::account_row_cap`; 0 for
+    /// metadata (listCollections) cursors, which are not row-capped.
+    pub rows: u64,
 }
 
 /// The cursor kind a cursor-creating command produces, or None if the command
@@ -55,6 +59,10 @@ impl CursorRegistry {
 
     pub fn get(&self, id: i64) -> Option<&CursorEntry> {
         self.cursors.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: i64) -> Option<&mut CursorEntry> {
+        self.cursors.get_mut(&id)
     }
 
     pub fn contains(&self, id: i64) -> bool {
@@ -88,6 +96,7 @@ mod tests {
                 db: "app".into(),
                 kind: CursorKind::ListCollections,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         assert!(r.contains(5));
@@ -107,6 +116,7 @@ mod tests {
                 db: "app".into(),
                 kind: CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         assert!(!r.contains(0));
@@ -137,6 +147,7 @@ mod tests {
                 db: "app".into(),
                 kind: CursorKind::Data,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         r.register(
@@ -145,6 +156,7 @@ mod tests {
                 db: "app".into(),
                 kind: CursorKind::ListCollections,
                 mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
             },
         );
         assert_eq!(r.get(1).unwrap().kind, CursorKind::Data);
