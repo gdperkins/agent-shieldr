@@ -49,6 +49,10 @@ demo:
 demo-mysql:
     ./scripts/demo-mysql.sh
 
+# Run the interactive MongoDB demo (needs Docker + mongosh).
+demo-mongo:
+    ./scripts/demo-mongo.sh
+
 # Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 test-supabase:
