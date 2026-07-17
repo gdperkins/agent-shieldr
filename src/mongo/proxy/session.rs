@@ -16,7 +16,7 @@ use crate::mongo::wire::{
     OP_QUERY,
 };
 use crate::net::BoxedStream;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -87,11 +87,7 @@ struct CapHit {
     real_cursor_id: i64,
     /// The cursor's real namespace (`cursor.ns`), the target of the upstream
     /// killCursors command.
-    // Task 5 reads these (the real killCursors call); the stub added in this
-    // task doesn't use them yet.
-    #[allow(dead_code)]
     ns_db: String,
-    #[allow(dead_code)]
     ns_collection: String,
 }
 
@@ -436,12 +432,38 @@ impl Session {
         Ok(())
     }
 
-    /// Cancels the real upstream cursor for a row-cap HIT. Stubbed here (M5
-    /// Task 4) so the relay tail's fail-closed wiring can be built and
-    /// tested; Task 5 issues the real `killCursors` on the session's own
-    /// upstream connection and tests it.
-    async fn kill_upstream_cursor(&mut self, _hit: &CapHit) -> Result<()> {
-        Ok(()) // Task 5: issue killCursors on the session's own connection
+    /// Cancels the real upstream cursor for a capped read, on the session's own
+    /// connection in the between-commands window. The MySQL M5 asymmetry
+    /// restated for the request-response model: MySQL cannot cancel on a
+    /// connection with a query in flight, so it opens a side connection; a
+    /// MongoDB reply has fully arrived by the time the cap fires, so the
+    /// session connection is idle and ready for the killCursors — no side
+    /// connection needed. `real_cursor_id == 0` means the server already
+    /// exhausted the cursor in a single batch (nothing to kill). Any failure
+    /// propagates so the caller tears the session down (fail closed): a cursor
+    /// dbshield started reading must never be orphaned unacknowledged.
+    /// `maxTimeMS` (injected) and the server cursor timeout are the backstop.
+    async fn kill_upstream_cursor(&mut self, hit: &CapHit) -> Result<()> {
+        if hit.real_cursor_id == 0 {
+            return Ok(());
+        }
+        let up = self
+            .upstream
+            .as_mut()
+            .context("row-cap killCursors: session has no upstream connection")?;
+        // run_command appends $db and returns Err unless the reply is ok:1. A
+        // cursor already gone (in cursorsNotFound) still yields ok:1 — the
+        // desired end state; only a command/connection failure is an Err.
+        up.run_command(
+            &hit.ns_db,
+            bson::doc! {
+                "killCursors": hit.ns_collection.clone(),
+                "cursors": [hit.real_cursor_id],
+            },
+        )
+        .await
+        .with_context(|| format!("row-cap killCursors for cursor {}", hit.real_cursor_id))?;
+        Ok(())
     }
 
     /// Registers a cursor-creating reply's cursor id in the registry, always
@@ -1728,6 +1750,54 @@ mod tests {
         let summary_masked = summaries[0].masked.as_ref().expect("mask_summary columns");
         assert_eq!(summary_masked[0].column, "email");
         assert_eq!(summary_masked[0].fields, 1);
+    }
+
+    #[tokio::test]
+    async fn kill_upstream_cursor_noop_for_single_batch_overflow() {
+        // real_cursor_id 0 → the server already exhausted the cursor; there is
+        // nothing to kill, so it must succeed WITHOUT an upstream connection.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 3);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-kill-noop",
+        );
+        let hit = CapHit {
+            keep: 3,
+            real_cursor_id: 0,
+            ns_db: "app".into(),
+            ns_collection: "users".into(),
+        };
+        session
+            .kill_upstream_cursor(&hit)
+            .await
+            .expect("no upstream cursor to kill → Ok");
+    }
+
+    #[tokio::test]
+    async fn kill_upstream_cursor_requires_upstream_when_id_nonzero() {
+        // A real upstream cursor needs the session's upstream connection; with
+        // none dialed (unit harness), the kill fails — which the relay turns
+        // into a fail-closed teardown. The live-kill success path is proven in
+        // the integration suite (Task 6).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 5);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-kill-fail",
+        );
+        let hit = CapHit {
+            keep: 2,
+            real_cursor_id: 99,
+            ns_db: "app".into(),
+            ns_collection: "users".into(),
+        };
+        assert!(
+            session.kill_upstream_cursor(&hit).await.is_err(),
+            "a real upstream cursor requires the upstream connection; fail closed"
+        );
     }
 
     #[test]
