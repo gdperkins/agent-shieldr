@@ -312,6 +312,38 @@ async fn preflight_refuses_write_capable_upstream_user() {
 }
 
 #[tokio::test]
+async fn check_preflight_succeeds_for_read_only_user() {
+    for tag in TAGS {
+        // `dbshield check mongodb://…` runs exactly this preflight snapshot
+        // (main.rs check() is a println shell over it). It must SUCCEED against
+        // the verified read-only `shield_ro` user start_env creates — the
+        // negative case (a write-capable root refused) is covered by
+        // preflight_refuses_write_capable_upstream_user.
+        let env = start_env(tag, |_| {}).await;
+        let cfg = dbshield::config::UpstreamConfig {
+            host: "127.0.0.1".into(),
+            port: env.db_port,
+            user: "shield_ro".into(),
+            password: "ro_pw".into(),
+            database: "app".into(),
+            auth_database: Some("admin".into()),
+            sslmode: dbshield::config::SslMode::Disable,
+        };
+        let (snapshot, _catalog) = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+            .await
+            .expect("check preflight should succeed against a read-only upstream");
+        assert!(
+            !snapshot.version.is_empty(),
+            "[{tag}] preflight must report the server version"
+        );
+        assert!(
+            snapshot.max_wire >= 17,
+            "[{tag}] tested images are wire 21 (7.0) / 25 (8.0), above the floor of 17"
+        );
+    }
+}
+
+#[tokio::test]
 async fn js_operators_are_rejected_in_allowed_commands() {
     for tag in TAGS {
         let env = start_env(tag, |_| {}).await;
