@@ -826,6 +826,69 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `limit(100)` still truncates to 5 documents, every one masked
   (`m5_cap_and_masking_compose`).
 
+## MongoDB engine (M6)
+
+- **Audit `decision` vocabulary already unified and in parity — verified, not
+  changed.** The MongoDB engine emits the unified `allowed`/`rewritten`/`rejected`
+  decisions the shared `audit/viewer.rs` colorizer renders, and `rewritten`
+  already reflects a **request-side** rewrite (maxTimeMS clamping + `limit`/
+  `$limit` injection) — matching the spec's "M6-unified" definition ("`rewritten`
+  covers `maxTimeMS` clamping and limit injection", spec ~line 343) and the PG
+  (`decision` from `info.rewritten`) and MySQL (`decision` from
+  `forward_sql.is_some()`) engines exactly. A reply-only row-cap truncation or
+  field masking does NOT flip the decision: it is conveyed by the statement
+  event's `reason`/`rows`/`masked` fields, and the event stays `allowed` unless
+  the request was also rewritten — so a `getMore` cap-hit audits `allowed` (with
+  `reason`/`rows` set), and a `find`/`aggregate` cap-hit usually audits
+  `rewritten` — an unbounded read gets `maxTimeMS`/`limit` injected (a request
+  rewrite) — but a read that already carries a client `maxTimeMS` (at or under
+  the timeout) AND a client `limit` is left un-rewritten and audits `allowed`
+  even on a cap-hit (the cap conveyed by `reason`/`rows`). This mirrors PG/MySQL,
+  whose `decision` likewise reflects only the request-side rewrite. No code
+  change; M6 records this parity.
+- **The row cap counts documents, not bytes (volume-vs-count limitation).** The
+  runtime cap counts result documents across `firstBatch`/`nextBatch`; a
+  `$group`/`$facet` accumulator that collects many rows into ONE document (e.g.
+  `{$push: "$$ROOT"}`) returns a single document under the cap regardless of how
+  many source rows it aggregated. This is backstopped by MongoDB's own 16 MB BSON
+  document limit — the cap bounds the count of the shapes the wire exposes, not
+  the total volume a single shape can carry. Same provenance-limitation class as
+  name-based masking (M4) and `distinct`-not-cursor: honestly recorded, matching
+  the careless-agent threat model rather than a hardened defense against a
+  deliberately volume-maximizing pipeline.
+- **`dbshield check`/`init` engine-awareness.** `check` was already MongoDB-aware
+  (the `main.rs` dispatch since M1: connect/auth, server version,
+  privilege-verified read-only, view-catalog snapshot with a degraded-mode
+  warning), and `Proxy::bind` runs the same preflight, so the write-capable-user
+  refusal was already proven
+  (`preflight_refuses_write_capable_upstream_user`). M6 adds the missing
+  standalone `check`-preflight SUCCESS test
+  (`check_preflight_succeeds_for_read_only_user`, mirroring MySQL M6's
+  `scenario_check_preflight_succeeds`) and a `mongodb://` example in the `init`
+  template (guarded by `init_template_documents_every_engine_scheme`). No runtime
+  wiring change.
+- **ARCHITECTURE.md gains the MongoDB engine section** (§14), paralleling the PG
+  (§1–§12) and MySQL (§13) sections: OP_MSG framing + flag policy, hello
+  termination + SCRAM auth, the command/stage allowlist + JS deny-walk +
+  deny-collections + maxTimeMS, the session state machine + cursor registry,
+  name-based masking + view catalog + `$lookup` tightening, the two-layer caps +
+  upstream `killCursors`, the privilege-verification preflight, and audit parity.
+- **Demo, CI, and musl.** `scripts/demo-mongo.sh` (+ `just demo-mongo`) mirrors
+  `demo-mysql.sh`, with the MongoDB twist that the upstream user must be a
+  verified `read`-role user (root is refused by preflight). The four-database CI
+  matrix already runs both mongo images (`.github/workflows/ci.yml` pre-pulls
+  `mongo:7.0` + `mongo:8.0` and runs `classifier_mongo` + `integration_mongo`,
+  wired in M1). The musl static build already includes the MongoDB engine: `bson`
+  is pure Rust and the `mongodb` driver is a dev-dependency only (its optional C
+  `mongocrypt-sys` backend is not enabled under default features, and is absent
+  from the `[[bin]]` release build regardless), so the static binary stays
+  C-toolchain-free — the same posture the MySQL engine's
+  `flate2`/`zlib-rs` pin achieves for `mysql_common`.
+
+**MongoDB parity project complete (M1–M6). dbshield now enforces read-only,
+deny-collections, field masking, and result caps across PostgreSQL,
+MySQL/MariaDB, and MongoDB, behind one binary, config, and audit log.**
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

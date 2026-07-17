@@ -868,6 +868,9 @@ pub const INIT_TEMPLATE: &str = r#"# dbshield configuration
 upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
 # For MySQL/MariaDB, use the mysql:// (or mariadb://) scheme and ssl-mode= values:
 # upstream = "mysql://user:${DB_PASSWORD}@db.internal:3306/app?ssl-mode=REQUIRED"
+# For MongoDB, use the mongodb:// scheme (?tls= and ?authSource= supported); the
+# upstream user must be verified read-only — a built-in `read` role, not root:
+# upstream = "mongodb://user:${DB_PASSWORD}@db.internal:27017/app?tls=true&authSource=admin"
 listen = "127.0.0.1:6432"
 max_rows = 1000
 timeout = "15s"
@@ -991,6 +994,19 @@ mod tests {
         let prod = parsed.profiles.get("prod").unwrap();
         assert_eq!(prod.deny_tables, vec!["payments", "audit_log"]);
         assert_eq!(prod.mask.len(), 2);
+    }
+
+    #[test]
+    fn init_template_documents_every_engine_scheme() {
+        // `dbshield init` must hand the user a starting point for all three
+        // engines. The postgres line is live; mysql:// and mongodb:// are
+        // commented examples (uncomment + edit to switch engines).
+        assert!(INIT_TEMPLATE.contains("postgres://"));
+        assert!(INIT_TEMPLATE.contains("mysql://"));
+        assert!(
+            INIT_TEMPLATE.contains("mongodb://"),
+            "init template must document a mongodb:// example (M6 engine-awareness)"
+        );
     }
 
     #[test]
