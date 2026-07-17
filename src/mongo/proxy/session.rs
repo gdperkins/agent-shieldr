@@ -36,7 +36,7 @@ pub struct Session {
     /// `MaskCounts::merge`.
     mask_totals: documents::MaskCounts,
     /// The masked-column audit entries for the reply currently being sent,
-    /// set by `masked_reply_frame` and consumed (`take`n) by the relay tail's
+    /// set by `data_reply_frame` and consumed (`take`n) by the relay tail's
     /// masked-frame arm so `audit_statement` can attach them to the single
     /// per-command `statement` event (no separate masked event).
     last_masked: Option<Vec<crate::audit::MaskedColumn>>,
@@ -60,6 +60,9 @@ struct RelayOutcome<'a> {
     /// a separate per-statement masked event). `None` on every non-masked
     /// path.
     masked: Option<Vec<crate::audit::MaskedColumn>>,
+    /// M5: cumulative documents forwarded on this cursor as of this reply
+    /// (== the cap on an overflow). `None` on non-Data / non-cursor replies.
+    rows: Option<u64>,
 }
 
 /// One Data reply's row-cap decision (M5 Layer B). `forwarded_total` is the
@@ -68,14 +71,12 @@ struct RelayOutcome<'a> {
 /// reply reaches or exceeds the cap with rows still available upstream: the
 /// caller truncates the batch, closes the client cursor, and kills the real
 /// upstream one.
-#[allow(dead_code)] // constructed by account_row_cap; consumed by the relay tail starting M5 Task 4
 struct RowCap {
     forwarded_total: u64,
     hit: Option<CapHit>,
 }
 
 /// The truncate-close-kill instruction for an over-cap reply.
-#[allow(dead_code)] // fields read by the relay tail's truncate/close/kill starting M5 Task 4
 struct CapHit {
     /// Documents to retain in this reply's batch (`max_rows - prior`, capped
     /// at the batch length — equals the batch length when the cap is reached
@@ -86,7 +87,11 @@ struct CapHit {
     real_cursor_id: i64,
     /// The cursor's real namespace (`cursor.ns`), the target of the upstream
     /// killCursors command.
+    // Task 5 reads these (the real killCursors call); the stub added in this
+    // task doesn't use them yet.
+    #[allow(dead_code)]
     ns_db: String,
+    #[allow(dead_code)]
     ns_collection: String,
 }
 
@@ -201,6 +206,7 @@ impl Session {
                         duration_ms: 0,
                         forwarded: None,
                         masked: None,
+                        rows: None,
                     },
                 );
                 Ok(())
@@ -320,48 +326,45 @@ impl Session {
             self.audit_violation("upstream reply with moreToCome (exhaust never negotiated)");
             bail!("upstream reply with moreToCome");
         }
-        // Cursor accounting (always-on, streaming-safe): register a
-        // cursor-creating reply's cursor id so the getMore known-id policy (and
-        // M4 masking / M5 caps) can find it later. Reads only cursor.id via
-        // RawDocument — the result batch is never buffered.
-        self.account_cursor(command, db, doc, &reply);
-        // Determine (streaming-safe, via extract_cursor_id — never
-        // parse_op_msg on a getMore reply, whose nextBatch is the result set
-        // and must not be buffered) whether this getMore just exhausted its
-        // cursor. Do NOT remove yet: filtered_reply_frame below still needs
-        // the entry present to decide listCollections filtering. Removed
-        // after the reply is sent, so this single site covers every getMore
-        // exit path uniformly (Data and ListCollections cursors alike).
+        // M5 Layer B — runtime row cap. Count this reply's result batch
+        // (zero-copy) and fold it into the per-cursor running total; a reply
+        // that reaches the cap with rows still upstream returns a CapHit
+        // (truncate + close + kill). Non-Data replies return None.
+        let cap = self.account_row_cap(command, db, doc, &reply);
+
+        // Cursor accounting: register a Data/ListCollections cursor's id (mask
+        // plan + initial row count). Skip ONLY on a first-batch cap HIT — the
+        // client cursor is being closed and the real upstream one killed, so no
+        // live entry should exist. An under-cap Data reply (cap = Some, hit =
+        // None) MUST still register, or its getMore would be refused by the
+        // known-id policy — so guard on the hit, not on `cap.is_some()`.
+        if cap.as_ref().and_then(|c| c.hit.as_ref()).is_none() {
+            self.account_cursor(command, db, doc, &reply);
+        }
+
         let exhausted_getmore_id: Option<i64> =
             if command == "getMore" && documents::extract_cursor_id(&reply) == Some(0) {
                 doc.get_i64("getMore").ok()
             } else {
                 None
             };
-        // killCursors registry reconciliation: drop the ids the SERVER reports
-        // as actually killed (cursorsKilled), not the ids the client asked to
-        // kill — a client can't force us to forget a cursor the server kept
-        // alive.
         if command == "killCursors" {
             self.reconcile_killed_cursors(&reply);
         }
-        // Deny-collections: hide denied collections from listCollections
-        // output — including subsequent getMore batches of a tracked
-        // listCollections cursor. A separate reply-side rewrite from the
-        // request-side maxTimeMS injection above — both may apply to one
-        // command. Fail closed on parse failure while a deny-list is active;
-        // never forward an unparsed reply in that case.
-        //
-        // Field masking (M4): tried second, only when the deny-filter
-        // produced no rewrite. The two are mutually exclusive by command
-        // (listCollections vs. find/aggregate/listIndexes/getMore), so at
-        // most one ever applies to a given reply. A parse failure in either
-        // stage fails closed identically: audit the violation and tear the
-        // session down rather than forward an unparsed reply.
+
+        // Reply rewrite: listCollections deny-filter (metadata; never capped),
+        // else the Data-reply path (masking AND/OR cap truncation, one parse).
         let outbound = match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
-            Ok(Some(f)) => Some(f), // listCollections deny-filter applied
-            Ok(None) => match self.masked_reply_frame(command, db, doc, msg.request_id, &reply) {
-                Ok(m) => m, // Some(masked) | None(verbatim)
+            Ok(Some(f)) => Some(f),
+            Ok(None) => match self.data_reply_frame(
+                command,
+                db,
+                doc,
+                msg.request_id,
+                &reply,
+                cap.as_ref().and_then(|c| c.hit.as_ref()),
+            ) {
+                Ok(m) => m,
                 Err(e) => {
                     self.audit_violation(&e.to_string());
                     bail!("{e}");
@@ -372,6 +375,26 @@ impl Session {
                 bail!("{e}");
             }
         };
+
+        // Cap fired: cancel the real upstream cursor in the between-commands
+        // window on the session's own connection (Task 5 implements
+        // kill_upstream_cursor). Placed BEFORE the client write so a failed
+        // kill fails closed (the client gets a torn connection, never a
+        // response leaving an orphaned cursor). Drops the entry from the
+        // registry on success.
+        if let Some(hit) = cap.as_ref().and_then(|c| c.hit.as_ref()) {
+            if let Err(e) = self.kill_upstream_cursor(hit).await {
+                self.audit_violation(&format!("row-cap upstream killCursors failed: {e:#}"));
+                bail!("row-cap upstream killCursors failed: {e:#}");
+            }
+            self.cursors.remove(hit.real_cursor_id);
+        }
+
+        let reason = cap
+            .as_ref()
+            .and_then(|c| c.hit.as_ref())
+            .map(|_| "row cap exceeded; upstream canceled".to_string());
+        let rows = cap.as_ref().map(|c| c.forwarded_total);
         match outbound {
             Some(frame) => {
                 self.writer.write_frame(&frame).await?;
@@ -382,10 +405,11 @@ impl Session {
                     doc,
                     RelayOutcome {
                         decision,
-                        reason: None,
+                        reason,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
                         masked,
+                        rows,
                     },
                 );
             }
@@ -397,10 +421,11 @@ impl Session {
                     doc,
                     RelayOutcome {
                         decision,
-                        reason: None,
+                        reason,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
                         masked: None,
+                        rows,
                     },
                 );
             }
@@ -409,6 +434,14 @@ impl Session {
             self.cursors.remove(id);
         }
         Ok(())
+    }
+
+    /// Cancels the real upstream cursor for a row-cap HIT. Stubbed here (M5
+    /// Task 4) so the relay tail's fail-closed wiring can be built and
+    /// tested; Task 5 issues the real `killCursors` on the session's own
+    /// upstream connection and tests it.
+    async fn kill_upstream_cursor(&mut self, _hit: &CapHit) -> Result<()> {
+        Ok(()) // Task 5: issue killCursors on the session's own connection
     }
 
     /// Registers a cursor-creating reply's cursor id in the registry, always
@@ -420,10 +453,10 @@ impl Session {
     ///
     /// M4: a Data cursor also gets its masking plan resolved here (via
     /// `resolve_data_plan`, streaming-safe) and stored on the entry, so a
-    /// later getMore reuses it in `masked_reply_frame` rather than
+    /// later getMore reuses it in `data_reply_frame` rather than
     /// re-resolving the namespace — and, for an aggregate, re-collecting its
     /// `$lookup`-referenced collections — from each continuation reply. Using
-    /// the SAME resolver `masked_reply_frame` uses for firstBatch is what
+    /// the SAME resolver `data_reply_frame` uses for firstBatch is what
     /// guarantees a getMore batch can never mask less than the first.
     fn account_cursor(&mut self, command: &str, db: &str, doc: &bson::Document, reply: &Message) {
         if let Some(kind) = cursor_kind_for(command) {
@@ -464,7 +497,6 @@ impl Session {
     /// nonzero upstream cursor id — closing it now avoids a needless empty
     /// getMore). On the non-overflow path it advances the per-cursor running
     /// total in place so the next getMore accounts from the right base.
-    #[allow(dead_code)] // wired into the relay tail starting M5 Task 4; unit-tested directly here
     fn account_row_cap(
         &mut self,
         command: &str,
@@ -521,7 +553,7 @@ impl Session {
     /// resolved from the reply's namespace via the view catalog, UNIONED —
     /// for an aggregate — with every collection its pipeline reads via
     /// `$lookup`/`$graphLookup`/`$unionWith` (document-wide over-mask,
-    /// provenance untracked). Used identically by `masked_reply_frame`
+    /// provenance untracked). Used identically by `data_reply_frame`
     /// (firstBatch) and `account_cursor` (the plan getMore reuses), so
     /// continuation batches can never mask less than the first.
     fn resolve_data_plan(
@@ -685,73 +717,80 @@ impl Session {
         }
     }
 
-    /// Decides the outbound frame for field masking of a Data-cursor reply,
-    /// fail-closed and streaming-gated. `Ok(Some(frame))`: send this masked
-    /// frame. `Ok(None)`: forward the reply verbatim (no masks configured, no
-    /// applicable rule, or the command produces no maskable batch). `Err`:
-    /// the reply had an applicable mask plan but could not be parsed — the
-    /// caller must fail closed.
+    /// Decides the outbound frame for a Data-cursor reply: field masking (M4)
+    /// AND/OR row-cap truncation (M5), in a SINGLE parse. `Ok(Some(frame))`:
+    /// send this rewritten frame. `Ok(None)`: forward the reply verbatim (no
+    /// masks apply, no cap hit — the M3/M4 streaming path). `Err`: the reply
+    /// had an applicable mask plan or a cap hit but could not be parsed — the
+    /// caller fails closed.
     ///
-    /// The namespace is read streaming-safe (RawDocument) BEFORE any full
-    /// parse, so a Data reply with no applicable rule is never materialized.
-    fn masked_reply_frame(
+    /// The namespace/count are read streaming-safe BEFORE any full parse
+    /// (the caller passes the pre-computed `cap`); a Data reply that neither
+    /// masks nor overflows is never materialized. When both apply, truncation
+    /// runs first so masking only touches (and counts) the forwarded docs.
+    fn data_reply_frame(
         &mut self,
         command: &str,
         db: &str,
         doc: &bson::Document,
         request_id: i32,
         reply: &Message,
+        cap: Option<&CapHit>,
     ) -> Result<Option<bytes::Bytes>> {
-        if self.shared.settings.masks.is_empty() {
+        // Resolve the masking plan for this reply (empty = no masking).
+        let plan = if self.shared.settings.masks.is_empty() {
+            documents::MaskPlan::default()
+        } else {
+            match command {
+                "find" | "aggregate" | "listIndexes" => {
+                    if documents::extract_ns(reply).is_none() {
+                        documents::MaskPlan::default()
+                    } else {
+                        self.resolve_data_plan(command, db, doc, reply)
+                    }
+                }
+                "getMore" => match doc.get_i64("getMore").ok() {
+                    Some(cid) => match self.cursors.get(cid) {
+                        Some(entry) => entry.mask.clone(),
+                        None => documents::MaskPlan::default(),
+                    },
+                    None => documents::MaskPlan::default(),
+                },
+                _ => documents::MaskPlan::default(),
+            }
+        };
+        // Gate: nothing to rewrite — no mask plan and no cap hit — stream
+        // verbatim (no parse_op_msg on this reply).
+        if plan.is_empty() && cap.is_none() {
             return Ok(None);
         }
-        // Determine the plan for this reply. find/aggregate/listIndexes:
-        // resolve via resolve_data_plan (same resolver account_cursor uses to
-        // populate the stored plan getMore reuses). getMore: reuse the
-        // cursor's stored plan.
-        let plan = match command {
-            "find" | "aggregate" | "listIndexes" => {
-                if documents::extract_ns(reply).is_none() {
-                    return Ok(None); // inline / no cursor ns → nothing to mask
-                }
-                self.resolve_data_plan(command, db, doc, reply)
-            }
-            "getMore" => {
-                let Ok(cid) = doc.get_i64("getMore") else {
-                    return Ok(None);
-                };
-                match self.cursors.get(cid) {
-                    Some(entry) if !entry.mask.is_empty() => entry.mask.clone(),
-                    _ => return Ok(None), // untracked, or a cursor with no masking
-                }
-            }
-            _ => return Ok(None),
-        };
-        if plan.is_empty() {
-            return Ok(None); // gated: no full parse for an unmasked Data reply
-        }
-        // Applicable rules exist → the documented streaming exception: parse +
-        // mask + re-encode. A parse failure with masking active fails closed.
-        let parsed = parse_op_msg(reply).map_err(|e| {
-            anyhow::anyhow!("masked reply parse failed with mask rules active: {e}")
-        })?;
+        // The documented streaming exception (mask and/or cap arm): a full
+        // parse + in-place rewrite + re-encode of exactly this one reply. A
+        // parse failure with masking or capping active fails closed.
+        let parsed = parse_op_msg(reply)
+            .map_err(|e| anyhow::anyhow!("data reply parse failed with mask/cap active: {e}"))?;
         let mut new_doc = parsed.doc;
-        let mut counts = documents::MaskCounts::default();
-        // Mask whichever batch is present.
-        if let Ok(cursor) = new_doc.get_document_mut("cursor") {
-            for key in ["firstBatch", "nextBatch"] {
-                if let Ok(batch) = cursor.get_array_mut(key) {
-                    for item in batch.iter_mut() {
-                        if let bson::Bson::Document(d) = item {
-                            documents::mask_document(d, &plan, &mut counts);
+        // Truncate FIRST so masking only touches the forwarded docs.
+        if let Some(hit) = cap {
+            documents::truncate_batch_and_close(&mut new_doc, hit.keep);
+        }
+        if !plan.is_empty() {
+            let mut counts = documents::MaskCounts::default();
+            if let Ok(cursor) = new_doc.get_document_mut("cursor") {
+                for key in ["firstBatch", "nextBatch"] {
+                    if let Ok(batch) = cursor.get_array_mut(key) {
+                        for item in batch.iter_mut() {
+                            if let bson::Bson::Document(d) = item {
+                                documents::mask_document(d, &plan, &mut counts);
+                            }
                         }
                     }
                 }
             }
-        }
-        if !counts.0.is_empty() {
-            self.mask_totals.merge(&counts);
-            self.last_masked = Some(masked_columns(&counts));
+            if !counts.0.is_empty() {
+                self.mask_totals.merge(&counts);
+                self.last_masked = Some(masked_columns(&counts));
+            }
         }
         Ok(Some(build_op_msg(0, request_id, &new_doc)))
     }
@@ -856,6 +895,7 @@ impl Session {
         ev.reason = outcome.reason;
         ev.duration_ms = Some(outcome.duration_ms);
         ev.masked = outcome.masked;
+        ev.rows = outcome.rows;
         self.shared.audit.emit(ev);
     }
 
@@ -879,7 +919,7 @@ fn is_legacy(doc: &bson::Document) -> bool {
 /// ever matched) gets the `degraded_to_null` suffix; otherwise the strategy
 /// name alone. `fields` is the total count of values touched (masked +
 /// degraded). Shared by the per-statement `masked` event
-/// (`masked_reply_frame`) and the session-end `mask_summary`
+/// (`data_reply_frame`) and the session-end `mask_summary`
 /// (`emit_mask_summary`) so both report identical wording for the same
 /// tallies.
 fn masked_columns(counts: &documents::MaskCounts) -> Vec<crate::audit::MaskedColumn> {
@@ -1418,7 +1458,7 @@ mod tests {
         };
         let reply = message_from(build_op_msg(0, 7, &reply_doc));
         let out = session
-            .masked_reply_frame("find", "app", &doc! {"find":"users"}, 7, &reply)
+            .data_reply_frame("find", "app", &doc! {"find":"users"}, 7, &reply, None)
             .expect("mask ok")
             .expect("a rewritten frame");
         let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
@@ -1450,7 +1490,7 @@ mod tests {
         let reply = message_from(build_op_msg(0, 7, &reply_doc));
         assert!(
             session
-                .masked_reply_frame("find", "app", &doc! {"find":"logs"}, 7, &reply)
+                .data_reply_frame("find", "app", &doc! {"find":"logs"}, 7, &reply, None)
                 .unwrap()
                 .is_none(),
             "no applicable rule → verbatim"
@@ -1493,7 +1533,7 @@ mod tests {
         };
         let reply = message_from(build_op_msg(0, 9, &reply_doc));
         let out = session
-            .masked_reply_frame("getMore", "app", &doc! {"getMore": 42i64}, 9, &reply)
+            .data_reply_frame("getMore", "app", &doc! {"getMore": 42i64}, 9, &reply, None)
             .expect("mask ok")
             .expect("a rewritten frame (stored plan is non-empty)");
         let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
@@ -1564,12 +1604,13 @@ mod tests {
         };
         let getmore_reply = message_from(build_op_msg(0, 9, &getmore_reply_doc));
         let out = session
-            .masked_reply_frame(
+            .data_reply_frame(
                 "getMore",
                 "app",
                 &doc! {"getMore": 55i64},
                 9,
                 &getmore_reply,
+                None,
             )
             .expect("mask ok")
             .expect("a rewritten frame (stored plan is non-empty)");
@@ -1604,7 +1645,7 @@ mod tests {
         let reply = message_from(build_op_msg(0, 9, &reply_doc));
         assert!(
             session
-                .masked_reply_frame("getMore", "app", &doc! {"getMore": 999i64}, 9, &reply)
+                .data_reply_frame("getMore", "app", &doc! {"getMore": 999i64}, 9, &reply, None)
                 .unwrap()
                 .is_none(),
             "an untracked cursor's getMore must forward verbatim (Ok(None))"
@@ -1635,10 +1676,10 @@ mod tests {
         };
         let reply = message_from(build_op_msg(0, 7, &reply_doc));
         session
-            .masked_reply_frame("find", "app", &doc! {"find": "users"}, 7, &reply)
+            .data_reply_frame("find", "app", &doc! {"find": "users"}, 7, &reply, None)
             .expect("mask ok")
             .expect("a rewritten frame");
-        // No event emitted yet by masked_reply_frame itself.
+        // No event emitted yet by data_reply_frame itself.
         let masked = session.last_masked.take();
         assert!(
             masked.is_some(),
@@ -1654,6 +1695,7 @@ mod tests {
                 duration_ms: 0,
                 forwarded: None,
                 masked,
+                rows: None,
             },
         );
         session.emit_mask_summary();
@@ -1795,6 +1837,180 @@ mod tests {
             session.cursors.get(42).unwrap().rows,
             7,
             "running total advanced for the next getMore"
+        );
+    }
+
+    #[test]
+    fn account_row_cap_exact_cap_with_more_upstream_is_a_hit() {
+        // total == max_rows AND a nonzero upstream cursor id → HIT (close now,
+        // avoid a needless empty getMore).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 5);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-eq-hit",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 77i64, "ns": "app.users",
+                       "nextBatch": [row(0), row(1), row(2), row(3), row(4)]},
+            "ok": 1.0,
+        };
+        session.cursors.register(
+            77,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
+                rows: 0,
+            },
+        );
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let cap = session
+            .account_row_cap("getMore", "app", &doc! {"getMore": 77i64}, &reply)
+            .expect("data cursor accounted");
+        let hit = cap.hit.expect("exact cap + more upstream is a hit");
+        assert_eq!(hit.keep, 5);
+        assert_eq!(cap.forwarded_total, 5);
+    }
+
+    #[test]
+    fn account_row_cap_exact_cap_exhausted_is_not_a_hit() {
+        // total == max_rows but the cursor is already exhausted (id 0) → NO hit
+        // (nothing left upstream to cancel).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 5);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-eq-done",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [row(0), row(1), row(2), row(3), row(4)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let cap = session
+            .account_row_cap("find", "app", &doc! {"find": "users"}, &reply)
+            .expect("data cursor accounted");
+        assert!(
+            cap.hit.is_none(),
+            "exact cap on an exhausted cursor is not a hit"
+        );
+        assert_eq!(cap.forwarded_total, 5);
+    }
+
+    #[test]
+    fn data_reply_frame_truncates_and_closes_on_cap_hit() {
+        // cap 3, single-batch find of 5 (no mask). data_reply_frame must
+        // truncate to 3 and zero the cursor id, in one pass.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 3);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-trunc",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [row(0), row(1), row(2), row(3), row(4)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        let cap = session
+            .account_row_cap("find", "app", &doc! {"find": "users"}, &reply)
+            .expect("data");
+        let out = session
+            .data_reply_frame(
+                "find",
+                "app",
+                &doc! {"find": "users"},
+                7,
+                &reply,
+                cap.hit.as_ref(),
+            )
+            .expect("ok")
+            .expect("rewritten (truncated) frame");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let cursor = parsed.get_document("cursor").unwrap();
+        assert_eq!(cursor.get_array("firstBatch").unwrap().len(), 3);
+        assert_eq!(cursor.get_i64("id").unwrap(), 0);
+    }
+
+    #[test]
+    fn data_reply_frame_applies_cap_and_mask_in_one_pass() {
+        // cap 3 + users.email:redact. The 3 kept docs are masked; docs 4-5 are
+        // dropped (never masked, never counted).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec!["users.email:redact".into()], 3);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-cap-mask",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [row(0), row(1), row(2), row(3), row(4)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        let cap = session
+            .account_row_cap("find", "app", &doc! {"find": "users"}, &reply)
+            .expect("data");
+        let out = session
+            .data_reply_frame(
+                "find",
+                "app",
+                &doc! {"find": "users"},
+                7,
+                &reply,
+                cap.hit.as_ref(),
+            )
+            .expect("ok")
+            .expect("rewritten frame");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(batch.len(), 3, "truncated to cap");
+        for b in batch {
+            assert_eq!(
+                b.as_document().unwrap().get_str("email").unwrap(),
+                "[MASKED]"
+            );
+        }
+        // Only the 3 forwarded docs were counted as masked.
+        assert_eq!(session.last_masked.as_ref().unwrap()[0].fields, 3);
+    }
+
+    #[test]
+    fn data_reply_frame_verbatim_when_no_cap_no_mask() {
+        // No mask, under cap → Ok(None), the M3/M4 verbatim path.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks_and_cap(audit, vec![], 1000);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-verbatim",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users", "firstBatch": [row(0), row(1)]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        assert!(
+            session
+                .data_reply_frame("find", "app", &doc! {"find": "users"}, 7, &reply, None)
+                .unwrap()
+                .is_none(),
+            "no cap, no mask → verbatim"
         );
     }
 
