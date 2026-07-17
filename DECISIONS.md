@@ -773,6 +773,58 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   test could not, by driving the real wire path end-to-end instead of calling
   `resolve_data_plan`/`masked_reply_frame` directly.
 
+## MongoDB engine (M5)
+
+- **Two-layer caps, PG/MySQL split.** Layer A injects `limit: max_rows` into
+  an unbounded `find` and appends a trailing `{$limit: max_rows}` to an
+  `aggregate` not already bounded by a trailing `$limit <= max_rows`; an
+  existing client bound is left for Layer B. Composed on top of the
+  `maxTimeMS` rewrite (both may rewrite one command). Audited `rewritten`.
+- **Only a trailing `$limit` counts as bounded** — an earlier `$limit` can be
+  re-expanded by a later `$unwind`/`$lookup`, so only the last stage is
+  inspected; an above-cap or fractional/non-numeric `$limit` is treated as
+  unbounded (fail closed).
+- **Layer B runtime accounting** on the per-cursor `CursorEntry.rows`, fed by
+  a zero-copy `count_batch` (`RawDocument`), across `firstBatch` + every
+  `nextBatch`. Overflow when `total > max_rows`, or `total == max_rows` with a
+  nonzero upstream cursor id (close now, avoid an empty getMore). Applies to
+  Data cursors (find/aggregate/listIndexes); listCollections metadata and
+  inline `count`/`distinct` are not capped.
+- **Truncate + close + kill, one parse.** The overflowing batch is truncated
+  to `keep`, the client `cursor.id` forced to 0, and — sharing the M4 parse —
+  masked if a mask plan applies (truncate first, so only forwarded docs are
+  masked/counted). Audit reason `row cap exceeded; upstream canceled`,
+  `rows == cap`.
+- **Upstream cancellation on the session's own connection** (the MySQL M5
+  asymmetry: request-response means the connection is idle post-reply, so no
+  side connection). A single-batch overflow (`cursor.id == 0`) needs no kill.
+  **A failed upstream `killCursors` tears the session down (fail closed)**;
+  `maxTimeMS` + server cursor timeout are the backstop. killCursors targets
+  the cursor's real `cursor.ns`; a collectionless-aggregate namespace that the
+  server refuses to kill therefore fails closed (rare, safe).
+- **The layer1-disabled test harness does not cap** (Layer B keys off the
+  classified command name, which is `"unclassified"` when
+  `layer1_enforce == false`); production always enforces layer 1.
+- **Integration proof** (`tests/integration_mongo.rs`, both `mongo:7.0` and
+  `mongo:8.0`): a client `limit(200)` above a `max_rows = 5` cap, read at
+  `batch_size(2)` (forcing several `getMore` round-trips), truncates to
+  exactly 5 client-visible documents and audits `row cap exceeded; upstream
+  canceled` with `rows == 5`
+  (`m5_runtime_cap_truncates_across_getmore_and_kills_upstream`) — the
+  authoritative kill-proof is this audit assertion (emitted only if
+  `kill_upstream_cursor` returned `Ok`) plus `n == cap`; a `serverStatus`
+  open-cursor check is included only as best-effort corroboration
+  (`eprintln!`s a note if nonzero, never a hard assert — server-global cursor
+  counts are timing-sensitive on a slow host). A read under the cap returns
+  every document with no cap event (`m5_read_under_cap_is_untouched`). An
+  unbounded `find` under a `max_rows = 10` cap is bounded server-side by Layer
+  A alone — the client gets exactly 10 documents and the forwarded command is
+  audited `rewritten` with an injected `limit`
+  (`m5_layer_a_injects_limit_on_unbounded_find`). Cap and masking compose: a
+  `max_rows = 5` cap with `users.email:redact` configured and a client
+  `limit(100)` still truncates to 5 documents, every one masked
+  (`m5_cap_and_masking_compose`).
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

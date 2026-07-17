@@ -353,10 +353,28 @@ surface it unmasked under the new name — a known limitation matching the
 careless-agent threat model, not a defense against deliberate pipeline-based
 extraction (see `DECISIONS.md`).
 
+**Reads are row-capped** (`--max-rows`), the same two-layer split as
+PostgreSQL/MySQL. Layer A rewrites the command up front: an unbounded `find`
+gets `limit: max_rows` injected, and an `aggregate` not already bounded by a
+trailing `$limit <= max_rows` gets one appended — composed with the
+`maxTimeMS` injection above, audited `rewritten`. Layer B enforces the cap at
+runtime across `getMore`, for a client-supplied limit above the cap or a
+pipeline shape Layer A can't statically bound: once a cursor's cumulative row
+count would exceed `max_rows`, the overflowing batch is truncated to the
+remaining allowance, the client's `cursor.id` is zeroed (an exhausted cursor,
+not an error), and the real upstream cursor is canceled with `killCursors` on
+the session's own connection — a failed cancel tears the session down rather
+than leave an orphaned cursor running server-side. Truncation happens before
+masking in the same parse, so a capped batch is masked exactly like an
+uncapped one: caps and field masking compose.
+
+```sh
+dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" --max-rows 500
+```
+
 Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
-verification) standalone. The row-cap/cursor-accounting layer is not
-implemented yet (planned as M5; see `DECISIONS.md`).
+verification) standalone.
 
 ## HTTP secret broker
 
@@ -460,9 +478,6 @@ cancel.
   contrast, does resolve through views). See `DECISIONS.md`.
 - Masking is not applied inside binary `COPY` streams — `COPY` is blocked while
   masking is configured.
-- MongoDB has no row-cap/cursor-accounting layer yet (field masking,
-  deny-collections, and maxTimeMS injection are implemented; row caps are
-  planned as M5 — see [MongoDB](#mongodb)).
 - MongoDB field masking is name-based (BSON replies carry no column
   provenance): an aggregation stage that renames or recomputes a masked
   field's value into a new field name can surface it unmasked. See

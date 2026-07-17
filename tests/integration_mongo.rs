@@ -143,6 +143,25 @@ async fn read_audit(env: &TestEnv) -> Vec<AuditEvent> {
         .collect()
 }
 
+/// Total server-side open cursors, via `serverStatus` (root connection). Used
+/// to prove the proxy's upstream killCursors reclaimed a capped cursor.
+async fn open_cursors(root: &mongodb::Client) -> i64 {
+    let ss = root
+        .database("admin")
+        .run_command(doc! {"serverStatus": 1})
+        .await
+        .expect("serverStatus");
+    ss.get_document("metrics")
+        .and_then(|m| m.get_document("cursor"))
+        .and_then(|c| c.get_document("open"))
+        .map(|o| {
+            o.get_i64("total")
+                .or_else(|_| o.get_i32("total").map(|v| v as i64))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
 /// Sends one OP_MSG command frame over a fresh raw TCP connection to the
 /// proxy and returns the reply document, bypassing the official driver's
 /// connection pool entirely.
@@ -721,6 +740,167 @@ async fn m4_masks_aggregate_lookup_across_getmore() {
         assert_eq!(
             n, 250,
             "[{tag}] all orders returned, all $lookup-ed cards masked (incl. getMore batches)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m5_runtime_cap_truncates_across_getmore_and_kills_upstream() {
+    for tag in TAGS {
+        // cap 5; the client supplies its own limit (200) ABOVE the cap, so
+        // Layer A leaves it untouched and the RUNTIME layer must truncate
+        // across getMore. batch_size 2 forces multiple getMore round-trips.
+        let env = start_env(tag, |s| s.max_rows = 5).await;
+        let root = root_client(env.db_port).await;
+        // 250 seeded "users" already exist from start_env.
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .find(doc! {})
+            .limit(200)
+            .batch_size(2)
+            .await
+            .expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            d.expect("doc");
+            n += 1;
+        }
+        assert_eq!(
+            n, 5,
+            "[{tag}] client sees exactly max_rows docs then an exhausted cursor"
+        );
+
+        // Corroborating, BEST-EFFORT only (do NOT hard-assert): the server
+        // should reclaim the open cursor quickly. `serverStatus` cursor counts
+        // are server-global and timing-sensitive, so a slow/contended host can
+        // lag them — a hard assert here would flake. The AUTHORITATIVE kill-proof
+        // is the audit reason asserted below: `row cap exceeded; upstream
+        // canceled` is emitted ONLY if `kill_upstream_cursor` returned Ok (the
+        // relay tail bails with a `protocol_violation`, before `audit_statement`,
+        // when the kill fails). n == cap above proves the client cursor was zeroed.
+        let mut open = -1;
+        for _ in 0..20 {
+            open = open_cursors(&root).await;
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if open != 0 {
+            eprintln!("[{tag}] note: serverStatus reports {open} open cursor(s) after 2s — best-effort corroboration only; the audit reason below is the authoritative kill-proof");
+        }
+
+        // The cap was audited PG/MySQL-style: reason + rows == cap. This is the
+        // load-bearing kill-proof (see the note above).
+        let events = read_audit(&env).await;
+        assert!(
+            events.iter().any(|e| e.event == "statement"
+                && e.reason.as_deref() == Some("row cap exceeded; upstream canceled")
+                && e.rows == Some(5)),
+            "[{tag}] a statement must record the row cap with rows == cap, got: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m5_read_under_cap_is_untouched() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| s.max_rows = 1000).await;
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .find(doc! {})
+            .batch_size(50)
+            .await
+            .expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            d.expect("doc");
+            n += 1;
+        }
+        assert_eq!(n, 250, "[{tag}] all docs returned under the cap");
+        let events = read_audit(&env).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.reason.as_deref() == Some("row cap exceeded; upstream canceled")),
+            "[{tag}] no cap event when the read is under the cap"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m5_layer_a_injects_limit_on_unbounded_find() {
+    for tag in TAGS {
+        // cap 10; an UNBOUNDED find (no client limit) is limited server-side by
+        // Layer A, so the client gets exactly the cap with no runtime truncation.
+        let env = start_env(tag, |s| s.max_rows = 10).await;
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .find(doc! {})
+            .batch_size(50)
+            .await
+            .expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            d.expect("doc");
+            n += 1;
+        }
+        assert_eq!(
+            n, 10,
+            "[{tag}] Layer A limit injection bounds the unbounded find"
+        );
+        let events = read_audit(&env).await;
+        assert!(
+            events.iter().any(|e| e.event == "statement"
+                && e.kind.as_deref() == Some("find")
+                && e.decision.as_deref() == Some("rewritten")
+                && e.sql_forwarded
+                    .as_deref()
+                    .map(|s| s.contains("limit"))
+                    .unwrap_or(false)),
+            "[{tag}] the forwarded find must carry the injected limit, got: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m5_cap_and_masking_compose() {
+    for tag in TAGS {
+        // cap 5 + users.email:redact; a client limit(100) forces the runtime
+        // cap. Every forwarded doc is masked AND the total is capped.
+        let env = start_env(tag, |s| {
+            s.max_rows = 5;
+            s.masks = vec![dbshield::masking::MaskRule::parse("users.email:redact").unwrap()];
+        })
+        .await;
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .find(doc! {})
+            .limit(100)
+            .batch_size(2)
+            .await
+            .expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            let d = d.expect("doc");
+            assert_eq!(d.get_str("email").unwrap(), "[MASKED]", "[{tag}] masked");
+            n += 1;
+        }
+        assert_eq!(
+            n, 5,
+            "[{tag}] capped at max_rows, every forwarded doc masked"
         );
     }
 }
