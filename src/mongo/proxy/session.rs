@@ -1500,8 +1500,15 @@ mod tests {
     #[test]
     fn data_reply_streams_verbatim_when_no_rule_matches() {
         // find on app.logs with a users.email rule → no applicable rule → None (verbatim).
+        // app.logs is marked known in the catalog (as a real preflight snapshot
+        // would) so this exercises `collection_rules` scoping, not the
+        // empty-catalog fail-closed-by-name path (covered separately).
         let audit = crate::audit::AuditHandle::disabled();
-        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        Arc::get_mut(&mut shared)
+            .unwrap()
+            .catalog
+            .insert_known(("app".into(), "logs".into()));
         let mut session = Session::new(
             Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
             shared,

@@ -299,8 +299,9 @@ async fn check(args: CheckArgs) -> Result<()> {
             println!("✓ upstream user verified read-only (privilege allowlist)");
             if catalog.is_empty() {
                 println!(
-                    "⚠ view catalog: listCollections unavailable (degraded mode — view-source \
-                     resolution and by-name masking are skipped; direct/wildcard rules still apply)"
+                    "⚠ view catalog: listCollections unavailable (degraded mode — field masking \
+                     runs fail-closed by-name / over-masking; grant listCollections or start \
+                     against a populated database for precise masking)"
                 );
             } else {
                 println!("✓ view catalog snapshotted");

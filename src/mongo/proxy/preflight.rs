@@ -81,9 +81,9 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
 /// Connects upstream, verifies the read-only privilege posture, then
 /// snapshots the view catalog (`listCollections` on `cfg.database`). Returns
 /// `(server snapshot, view catalog)`. A `listCollections` failure is not fatal
-/// to startup — it degrades to an empty catalog (logged), which keeps
-/// direct + wildcard masking working while skipping view-source resolution
-/// and by-name over-masking (see `documents::plan_for_collection`).
+/// to startup — it degrades to an empty catalog (logged), which runs field
+/// masking FAIL-CLOSED by-name (over-masking every reply) rather than risk
+/// leaking a view's source fields (see `documents::plan_for_collection`).
 pub async fn snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatalog)> {
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         let mut up = upstream::connect(cfg)
@@ -119,9 +119,10 @@ pub async fn snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatal
             Err(e) => {
                 tracing::warn!(
                     error = %e,
-                    "preflight listCollections failed; view catalog is empty — view-source \
-                     resolution and by-name masking are skipped, direct + wildcard mask rules \
-                     still apply"
+                    "preflight listCollections failed; view catalog is empty — field masking \
+                     runs FAIL-CLOSED by-name (over-masking every reply) until the catalog is \
+                     available; grant listCollections or restart against a populated database \
+                     for precise per-collection/view masking"
                 );
             }
         }

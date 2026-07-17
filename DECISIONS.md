@@ -660,11 +660,12 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   snapshot (created after preflight, possibly an unseen view) is masked
   **by field name, document-wide** — deny-by-default over-mask, never a leak.
   An **empty catalog** (preflight `listCollections` failed — logged via
-  `tracing::warn!`) is treated as "everything known" instead: view-source
-  resolution and by-name masking are skipped, but direct + wildcard mask
-  rules still apply. This is a deliberate availability/precision tradeoff —
-  an empty catalog must not force by-name over-masking of every reply — and
-  it stays visible via the warn-log.
+  `tracing::warn!` — or a genuinely-empty database) masks **by-name** the
+  same as any other unknown namespace — fail closed. An earlier carve-out
+  treated an empty catalog as "everything known" to skip by-name masking,
+  but that could leak a view's source fields in degraded mode (a view falls
+  through to its own, non-matching, collection-scoped rules); deny-by-default
+  chooses over-masking instead, visible via the warn-log.
 - **`distinct` on a masked-field `key` is refused** (session-side, not in
   `classify()`): `distinct` returns `{values: [...]}` inline — the field's
   raw values, no cursor — so forwarding it bypasses name-based masking. The

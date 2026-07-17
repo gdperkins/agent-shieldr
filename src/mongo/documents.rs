@@ -133,13 +133,15 @@ pub fn count_batch(reply: &Message) -> Option<u64> {
 /// 1. A **known view** (present in `catalog`'s view map) → mask the SOURCE
 ///    collection's rules — the view reports its own namespace in replies, but
 ///    its documents come from the source.
-/// 2. An **unknown namespace** (absent from `catalog.known` while the catalog
-///    is non-empty) — a relation created after preflight, possibly a view
-///    whose source we can't see — fails closed to `plan_by_name`: every mask
-///    rule's field, masked document-wide, regardless of collection. An EMPTY
-///    catalog (e.g. preflight `listCollections` was unavailable) is treated
-///    as "everything known" so this fallback does not fire on every reply;
-///    direct + wildcard rules still apply in that degraded mode.
+/// 2. An **unknown namespace** (absent from `catalog.known`) — a relation
+///    created after preflight, possibly a view whose source we can't see —
+///    fails closed to `plan_by_name`: every mask rule's field, masked
+///    document-wide, regardless of collection. An **empty catalog** (preflight
+///    `listCollections` unavailable, or a genuinely-empty database) knows no
+///    relation, so every namespace is unknown and masks **by-name** — fail
+///    closed (over-masking) rather than risk leaking a view's source fields;
+///    precise per-collection/view masking resumes once the catalog is
+///    populated.
 /// 3. A **known plain collection** → its own collection-scoped rules first
 ///    (highest priority), then `*.field` wildcard rules.
 pub fn plan_for_collection(
@@ -151,7 +153,7 @@ pub fn plan_for_collection(
     if let Some((src_db, src_coll)) = catalog.resolve(db, collection) {
         return collection_rules(masks, &src_db, &src_coll);
     }
-    if !catalog.is_empty() && !catalog.is_known(db, collection) {
+    if !catalog.is_known(db, collection) {
         return plan_by_name(masks);
     }
     collection_rules(masks, db, collection)
@@ -780,19 +782,25 @@ mod tests {
             MaskRule::parse("*.ssn:partial").unwrap(),
             MaskRule::parse("other.orders.total:redact").unwrap(),
         ];
+        // A POPULATED catalog (both relations known, as a real preflight
+        // snapshot would mark them) exercises `collection_rules`' scoping in
+        // isolation from the empty-catalog fail-closed path, which the
+        // `plan_empty_catalog_*` tests cover separately.
+        let mut cat = crate::mongo::catalog::ViewCatalog::default();
+        cat.insert_known(("app".into(), "users".into()));
+        cat.insert_known(("app".into(), "logs".into()));
         // users in app: the app.users.email rule + the *.ssn wildcard apply;
         // the other.orders rule does not.
-        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
-        let p = plan_for_collection(&masks, "app", "users", &empty_cat);
+        let p = plan_for_collection(&masks, "app", "users", &cat);
         assert_eq!(p.strategy_for("email"), Some(Strategy::Email));
         assert_eq!(p.strategy_for("ssn"), Some(Strategy::Partial));
         assert_eq!(p.strategy_for("total"), None);
         // a different collection in app: only the *.ssn wildcard applies.
-        let p2 = plan_for_collection(&masks, "app", "logs", &empty_cat);
+        let p2 = plan_for_collection(&masks, "app", "logs", &cat);
         assert!(p2.strategy_for("email").is_none());
         assert_eq!(p2.strategy_for("ssn"), Some(Strategy::Partial));
         // no rules at all → empty plan
-        assert!(plan_for_collection(&[], "app", "users", &empty_cat).is_empty());
+        assert!(plan_for_collection(&[], "app", "users", &cat).is_empty());
     }
 
     #[test]
@@ -815,14 +823,35 @@ mod tests {
     }
 
     #[test]
-    fn plan_empty_catalog_skips_by_name_fallback() {
-        // An empty catalog (e.g. preflight listCollections failed) is treated
-        // as "everything known" so direct + wildcard rules still apply, but
-        // by-name over-masking is skipped.
+    fn plan_empty_catalog_masks_by_name_fail_closed() {
+        // An empty catalog (preflight listCollections unavailable, or a
+        // genuinely-empty DB) knows no relation, so EVERY namespace is unknown
+        // and masks by-name — fail closed (over-masks) rather than risk leaking
+        // a view's source fields.
         let empty_cat = crate::mongo::catalog::ViewCatalog::default();
         let masks = vec![MaskRule::parse("other.orders.total:redact").unwrap()];
         let p = plan_for_collection(&masks, "app", "anything", &empty_cat);
-        assert!(p.strategy_for("total").is_none());
+        assert_eq!(
+            p.strategy_for("total"),
+            Some(Strategy::Redact),
+            "empty catalog masks every rule's field by name (fail closed)"
+        );
+    }
+
+    #[test]
+    fn plan_empty_catalog_masks_a_view_source_field_by_name() {
+        // THE FINDING: with an empty catalog, a query on a view of a masked
+        // collection must not leak the source field — by-name masking covers it.
+        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
+        let masks = vec![MaskRule::parse("app.users.ssn:redact").unwrap()];
+        // "active_users" is really a view on users, but the empty catalog can't
+        // resolve it; by-name masking applies `ssn` regardless of collection.
+        let p = plan_for_collection(&masks, "app", "active_users", &empty_cat);
+        assert_eq!(
+            p.strategy_for("ssn"),
+            Some(Strategy::Redact),
+            "view's source field masked by name (leak closed)"
+        );
     }
 
     #[test]

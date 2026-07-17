@@ -351,7 +351,10 @@ aggregation stage that *renames or recomputes* a masked field into a new
 field name (e.g. `{$project: {x: "$ssn"}}` or `{$group: {_id: "$ssn"}}`) can
 surface it unmasked under the new name — a known limitation matching the
 careless-agent threat model, not a defense against deliberate pipeline-based
-extraction (see `DECISIONS.md`).
+extraction (see `DECISIONS.md`). If the proxy can't snapshot the collection
+catalog at startup (`listCollections` unavailable, or an empty database),
+field masking runs **fail-closed by-name** (over-masking every reply) until
+the catalog is populated.
 
 **Reads are row-capped** (`--max-rows`), the same two-layer split as
 PostgreSQL/MySQL. Layer A rewrites the command up front: an unbounded `find`
@@ -482,6 +485,9 @@ cancel.
   provenance): an aggregation stage that renames or recomputes a masked
   field's value into a new field name can surface it unmasked. See
   [MongoDB](#mongodb) and `DECISIONS.md`.
+- MongoDB: if the proxy can't snapshot the collection catalog at startup
+  (`listCollections` unavailable, or an empty database), field masking runs
+  fail-closed by-name (over-masking) until the catalog is populated.
 - One upstream connection per client connection (no pooling).
 - The HTTP secret broker is audit-only in v1 — no method/path allowlist,
   response redaction, or rate caps (only unknown-upstream routing is
