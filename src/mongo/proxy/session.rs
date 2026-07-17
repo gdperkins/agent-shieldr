@@ -144,7 +144,12 @@ impl Session {
         // layer1_enforce=false is the test-only proof that layer 2 (the
         // read-only upstream user) blocks writes alone — the PG/MySQL pattern.
         let verdict = if self.shared.settings.layer1_enforce {
-            classify(&parsed.doc, &self.shared.deny, self.shared.settings.timeout)
+            classify(
+                &parsed.doc,
+                &self.shared.deny,
+                self.shared.settings.timeout,
+                self.shared.settings.max_rows,
+            )
         } else {
             Verdict::AllowRelay {
                 command: "unclassified",
