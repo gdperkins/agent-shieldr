@@ -369,7 +369,10 @@ not an error), and the real upstream cursor is canceled with `killCursors` on
 the session's own connection — a failed cancel tears the session down rather
 than leave an orphaned cursor running server-side. Truncation happens before
 masking in the same parse, so a capped batch is masked exactly like an
-uncapped one: caps and field masking compose.
+uncapped one: caps and field masking compose. The cap counts result
+*documents*, not bytes: a pipeline that folds many rows into one document
+(e.g. a `$group` with `$push`) returns a single under-cap document, bounded
+instead by MongoDB's 16 MB document limit.
 
 ```sh
 dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" --max-rows 500
@@ -377,7 +380,13 @@ dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" --max-rows 500
 
 Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
-verification) standalone.
+verification) standalone. Audit uses the shared JSONL schema with
+`engine: "mongodb"` and the unified `allowed`/`rewritten`/`rejected`
+decisions — a command whose forwarded *request* dbshield rewrote (maxTimeMS
+clamping, `limit`/`$limit` injection) is recorded `rewritten`, matching the
+PG/MySQL engines; a reply-side row-cap truncation or field masking is reported
+via the event's `reason`/`rows`/`masked` fields instead, so `dbshield log`
+reads identically across all three engines.
 
 ## HTTP secret broker
 
@@ -488,6 +497,10 @@ cancel.
 - MongoDB: if the proxy can't snapshot the collection catalog at startup
   (`listCollections` unavailable, or an empty database), field masking runs
   fail-closed by-name (over-masking) until the catalog is populated.
+- MongoDB row caps count result *documents*, not bytes: a pipeline that
+  aggregates many rows into a single document (e.g. `$group` with `$push`) can
+  return one large under-cap document, bounded instead by MongoDB's 16 MB
+  document limit. See [MongoDB](#mongodb) and `DECISIONS.md`.
 - One upstream connection per client connection (no pooling).
 - The HTTP secret broker is audit-only in v1 — no method/path allowlist,
   response redaction, or rate caps (only unknown-upstream routing is
