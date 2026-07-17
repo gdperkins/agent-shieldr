@@ -31,6 +31,15 @@ pub struct Session {
     /// against the db it was issued under and its kind, for reply-side
     /// deny-filtering and the getMore known-id policy.
     cursors: CursorRegistry,
+    /// Session-wide accumulator for the final `mask_summary` event — PG/MySQL
+    /// parity. Folded from each masked reply's per-field counts via
+    /// `MaskCounts::merge`.
+    mask_totals: documents::MaskCounts,
+    /// The masked-column audit entries for the reply currently being sent,
+    /// set by `masked_reply_frame` and consumed (`take`n) by the relay tail's
+    /// masked-frame arm so `audit_statement` can attach them to the single
+    /// per-command `statement` event (no separate masked event).
+    last_masked: Option<Vec<crate::audit::MaskedColumn>>,
 }
 
 /// Outcome fields for `audit_statement`, bundled to keep its argument count
@@ -46,6 +55,11 @@ struct RelayOutcome<'a> {
     reason: Option<String>,
     duration_ms: u64,
     forwarded: Option<&'a bson::Document>,
+    /// Masked-column tallies for this reply, when field masking rewrote it
+    /// (PG/MySQL parity: one `statement` event carries `masked`, rather than
+    /// a separate per-statement masked event). `None` on every non-masked
+    /// path.
+    masked: Option<Vec<crate::audit::MaskedColumn>>,
 }
 
 impl Session {
@@ -58,6 +72,8 @@ impl Session {
             shared,
             session_id: session_id.to_string(),
             cursors: CursorRegistry::default(),
+            mask_totals: documents::MaskCounts::default(),
+            last_masked: None,
         }
     }
 
@@ -69,7 +85,10 @@ impl Session {
         loop {
             let msg = match self.reader.next_message(self.max_len()).await? {
                 Some(m) => m,
-                None => return Ok(()), // clean disconnect
+                None => {
+                    self.emit_mask_summary();
+                    return Ok(()); // clean disconnect
+                }
             };
             match msg.op_code {
                 OP_QUERY => match parse_op_query_handshake(&msg)? {
@@ -148,6 +167,7 @@ impl Session {
                         reason: None,
                         duration_ms: 0,
                         forwarded: None,
+                        masked: None,
                     },
                 );
                 Ok(())
@@ -168,6 +188,16 @@ impl Session {
                         .unwrap_or(false);
                     if !known {
                         return self.refuse_unknown_cursor(&msg, &command, &db).await;
+                    }
+                }
+                // distinct returns {values: [...]} inline (no cursor) — the raw
+                // values of `key` for the target collection — so it bypasses
+                // name-based field masking unless refused here. Only classify()
+                // sees the allowlist; only the session has the mask rules + view
+                // catalog needed to resolve `key` to a masking decision.
+                if canonical == "distinct" {
+                    if let Some(reason) = self.distinct_refusal_reason(&db, &parsed.doc) {
+                        return self.reject(&msg, &command, &db, &reason).await;
                     }
                 }
                 self.relay(&msg, canonical, &db, &parsed.doc, rewrite).await
@@ -261,7 +291,7 @@ impl Session {
         // cursor-creating reply's cursor id so the getMore known-id policy (and
         // M4 masking / M5 caps) can find it later. Reads only cursor.id via
         // RawDocument — the result batch is never buffered.
-        self.account_cursor(command, db, &reply);
+        self.account_cursor(command, db, doc, &reply);
         // Determine (streaming-safe, via extract_cursor_id — never
         // parse_op_msg on a getMore reply, whose nextBatch is the result set
         // and must not be buffered) whether this getMore just exhausted its
@@ -288,9 +318,31 @@ impl Session {
         // request-side maxTimeMS injection above — both may apply to one
         // command. Fail closed on parse failure while a deny-list is active;
         // never forward an unparsed reply in that case.
-        match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
-            Ok(Some(frame)) => {
+        //
+        // Field masking (M4): tried second, only when the deny-filter
+        // produced no rewrite. The two are mutually exclusive by command
+        // (listCollections vs. find/aggregate/listIndexes/getMore), so at
+        // most one ever applies to a given reply. A parse failure in either
+        // stage fails closed identically: audit the violation and tear the
+        // session down rather than forward an unparsed reply.
+        let outbound = match self.filtered_reply_frame(command, db, doc, msg.request_id, &reply) {
+            Ok(Some(f)) => Some(f), // listCollections deny-filter applied
+            Ok(None) => match self.masked_reply_frame(command, db, doc, msg.request_id, &reply) {
+                Ok(m) => m, // Some(masked) | None(verbatim)
+                Err(e) => {
+                    self.audit_violation(&e.to_string());
+                    bail!("{e}");
+                }
+            },
+            Err(e) => {
+                self.audit_violation(&e.to_string());
+                bail!("{e}");
+            }
+        };
+        match outbound {
+            Some(frame) => {
                 self.writer.write_frame(&frame).await?;
+                let masked = self.last_masked.take();
                 self.audit_statement(
                     command,
                     db,
@@ -300,10 +352,11 @@ impl Session {
                         reason: None,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
+                        masked,
                     },
                 );
             }
-            Ok(None) => {
+            None => {
                 self.writer.forward(&reply).await?;
                 self.audit_statement(
                     command,
@@ -314,12 +367,9 @@ impl Session {
                         reason: None,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
+                        masked: None,
                     },
                 );
-            }
-            Err(e) => {
-                self.audit_violation(&e.to_string());
-                bail!("{e}");
             }
         }
         if let Some(id) = exhausted_getmore_id {
@@ -334,17 +384,91 @@ impl Session {
     /// materialized here. getMore exhaustion-unregister and killCursors
     /// removal both happen in `relay`, from the reply; other commands create
     /// no cursor.
-    fn account_cursor(&mut self, command: &str, db: &str, reply: &Message) {
+    ///
+    /// M4: a Data cursor also gets its masking plan resolved here (via
+    /// `resolve_data_plan`, streaming-safe) and stored on the entry, so a
+    /// later getMore reuses it in `masked_reply_frame` rather than
+    /// re-resolving the namespace — and, for an aggregate, re-collecting its
+    /// `$lookup`-referenced collections — from each continuation reply. Using
+    /// the SAME resolver `masked_reply_frame` uses for firstBatch is what
+    /// guarantees a getMore batch can never mask less than the first.
+    fn account_cursor(&mut self, command: &str, db: &str, doc: &bson::Document, reply: &Message) {
         if let Some(kind) = cursor_kind_for(command) {
             if let Some(cid) = documents::extract_cursor_id(reply) {
+                let mask = if kind == CursorKind::Data && !self.shared.settings.masks.is_empty() {
+                    self.resolve_data_plan(command, db, doc, reply)
+                } else {
+                    documents::MaskPlan::default()
+                };
                 self.cursors.register(
                     cid,
                     CursorEntry {
                         db: db.to_string(),
                         kind,
+                        mask,
                     },
                 );
             }
+        }
+    }
+
+    /// The masking plan for a Data-cursor reply (find/aggregate/listIndexes),
+    /// resolved from the reply's namespace via the view catalog, UNIONED —
+    /// for an aggregate — with every collection its pipeline reads via
+    /// `$lookup`/`$graphLookup`/`$unionWith` (document-wide over-mask,
+    /// provenance untracked). Used identically by `masked_reply_frame`
+    /// (firstBatch) and `account_cursor` (the plan getMore reuses), so
+    /// continuation batches can never mask less than the first.
+    fn resolve_data_plan(
+        &self,
+        command: &str,
+        db: &str,
+        doc: &bson::Document,
+        reply: &Message,
+    ) -> documents::MaskPlan {
+        match command {
+            "find" | "listIndexes" => documents::extract_ns(reply)
+                .map(|(ns_db, coll)| {
+                    documents::plan_for_collection(
+                        &self.shared.settings.masks,
+                        &ns_db,
+                        &coll,
+                        &self.shared.catalog,
+                    )
+                })
+                .unwrap_or_default(),
+            "aggregate" => {
+                let mut plan = documents::extract_ns(reply)
+                    .map(|(ns_db, coll)| {
+                        documents::plan_for_collection(
+                            &self.shared.settings.masks,
+                            &ns_db,
+                            &coll,
+                            &self.shared.catalog,
+                        )
+                    })
+                    .unwrap_or_default();
+                // Union the $lookup-referenced plan EVEN IF ns extraction
+                // failed — lookup masking must not depend on ns extraction.
+                if let Ok(pipeline) = doc.get_array("pipeline") {
+                    let ns_db = documents::extract_ns(reply)
+                        .map(|(d, _)| d)
+                        .unwrap_or_else(|| db.to_string());
+                    let lookup = documents::lookup_referenced_plan(
+                        &self.shared.settings.masks,
+                        &ns_db,
+                        pipeline,
+                        &self.shared.catalog,
+                    );
+                    for (field, strat) in lookup.into_pairs() {
+                        if plan.strategy_for(&field).is_none() {
+                            plan.push(&field, strat);
+                        }
+                    }
+                }
+                plan
+            }
+            _ => documents::MaskPlan::default(),
         }
     }
 
@@ -417,6 +541,7 @@ impl Session {
                     CursorEntry {
                         db: db.to_string(),
                         kind: CursorKind::ListCollections,
+                        mask: documents::MaskPlan::default(),
                     },
                 );
                 Ok(
@@ -452,6 +577,92 @@ impl Session {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Decides the outbound frame for field masking of a Data-cursor reply,
+    /// fail-closed and streaming-gated. `Ok(Some(frame))`: send this masked
+    /// frame. `Ok(None)`: forward the reply verbatim (no masks configured, no
+    /// applicable rule, or the command produces no maskable batch). `Err`:
+    /// the reply had an applicable mask plan but could not be parsed — the
+    /// caller must fail closed.
+    ///
+    /// The namespace is read streaming-safe (RawDocument) BEFORE any full
+    /// parse, so a Data reply with no applicable rule is never materialized.
+    fn masked_reply_frame(
+        &mut self,
+        command: &str,
+        db: &str,
+        doc: &bson::Document,
+        request_id: i32,
+        reply: &Message,
+    ) -> Result<Option<bytes::Bytes>> {
+        if self.shared.settings.masks.is_empty() {
+            return Ok(None);
+        }
+        // Determine the plan for this reply. find/aggregate/listIndexes:
+        // resolve via resolve_data_plan (same resolver account_cursor uses to
+        // populate the stored plan getMore reuses). getMore: reuse the
+        // cursor's stored plan.
+        let plan = match command {
+            "find" | "aggregate" | "listIndexes" => {
+                if documents::extract_ns(reply).is_none() {
+                    return Ok(None); // inline / no cursor ns → nothing to mask
+                }
+                self.resolve_data_plan(command, db, doc, reply)
+            }
+            "getMore" => {
+                let Ok(cid) = doc.get_i64("getMore") else {
+                    return Ok(None);
+                };
+                match self.cursors.get(cid) {
+                    Some(entry) if !entry.mask.is_empty() => entry.mask.clone(),
+                    _ => return Ok(None), // untracked, or a cursor with no masking
+                }
+            }
+            _ => return Ok(None),
+        };
+        if plan.is_empty() {
+            return Ok(None); // gated: no full parse for an unmasked Data reply
+        }
+        // Applicable rules exist → the documented streaming exception: parse +
+        // mask + re-encode. A parse failure with masking active fails closed.
+        let parsed = parse_op_msg(reply).map_err(|e| {
+            anyhow::anyhow!("masked reply parse failed with mask rules active: {e}")
+        })?;
+        let mut new_doc = parsed.doc;
+        let mut counts = documents::MaskCounts::default();
+        // Mask whichever batch is present.
+        if let Ok(cursor) = new_doc.get_document_mut("cursor") {
+            for key in ["firstBatch", "nextBatch"] {
+                if let Ok(batch) = cursor.get_array_mut(key) {
+                    for item in batch.iter_mut() {
+                        if let bson::Bson::Document(d) = item {
+                            documents::mask_document(d, &plan, &mut counts);
+                        }
+                    }
+                }
+            }
+        }
+        if !counts.0.is_empty() {
+            self.mask_totals.merge(&counts);
+            self.last_masked = Some(masked_columns(&counts));
+        }
+        Ok(Some(build_op_msg(0, request_id, &new_doc)))
+    }
+
+    /// Session-end aggregate, PG/MySQL parity: one event listing every
+    /// masked field and its total tallies across the whole session, emitted
+    /// once at clean disconnect.
+    fn emit_mask_summary(&self) {
+        if self.mask_totals.0.is_empty() {
+            return;
+        }
+        let mut masked = masked_columns(&self.mask_totals);
+        masked.sort_by(|a, b| a.column.cmp(&b.column));
+        let mut ev = AuditEvent::base(&self.session_id, "mask_summary");
+        ev.engine = Some("mongodb".into());
+        ev.masked = Some(masked);
+        self.shared.audit.emit(ev);
     }
 
     async fn reject(&mut self, msg: &Message, command: &str, db: &str, reason: &str) -> Result<()> {
@@ -497,6 +708,32 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses a `distinct` whose `key` resolves to a masked field for the
+    /// target collection (via the view catalog + mask rules), because
+    /// distinct returns the raw values of `key` inline — forwarding it would
+    /// bypass field masking. Returns `Some(reason)` to refuse, `None` to
+    /// allow. `distinct` on a non-masked field, or with masking off, is
+    /// allowed. A malformed `distinct` (missing `distinct` or `key`) is also
+    /// allowed to relay — the upstream errors on it, so no values leak.
+    fn distinct_refusal_reason(&self, db: &str, doc: &bson::Document) -> Option<String> {
+        if self.shared.settings.masks.is_empty() {
+            return None;
+        }
+        let coll = doc.get_str("distinct").ok()?;
+        let key = doc.get_str("key").ok()?;
+        let plan = crate::mongo::documents::plan_for_collection(
+            &self.shared.settings.masks,
+            db,
+            coll,
+            &self.shared.catalog,
+        );
+        plan.strategy_for(key).map(|_| {
+            format!(
+                "distinct on masked field '{key}' is refused: it would return the field's raw values, bypassing field masking"
+            )
+        })
+    }
+
     fn audit_statement(
         &self,
         command: &str,
@@ -512,6 +749,7 @@ impl Session {
         ev.decision = Some(outcome.decision.to_string());
         ev.reason = outcome.reason;
         ev.duration_ms = Some(outcome.duration_ms);
+        ev.masked = outcome.masked;
         self.shared.audit.emit(ev);
     }
 
@@ -528,6 +766,30 @@ fn is_legacy(doc: &bson::Document) -> bool {
         crate::mongo::wire::command_name(doc),
         Some("isMaster") | Some("ismaster")
     )
+}
+
+/// Converts per-field mask tallies into audit entries. A field whose only
+/// activity was degradation (non-string values forced to null, no string
+/// ever matched) gets the `degraded_to_null` suffix; otherwise the strategy
+/// name alone. `fields` is the total count of values touched (masked +
+/// degraded). Shared by the per-statement `masked` event
+/// (`masked_reply_frame`) and the session-end `mask_summary`
+/// (`emit_mask_summary`) so both report identical wording for the same
+/// tallies.
+fn masked_columns(counts: &documents::MaskCounts) -> Vec<crate::audit::MaskedColumn> {
+    counts
+        .0
+        .iter()
+        .map(|(field, c)| crate::audit::MaskedColumn {
+            column: field.clone(),
+            strategy: if c.degraded > 0 && c.masked == 0 {
+                format!("{} (degraded_to_null: non-string)", c.strategy)
+            } else {
+                c.strategy.to_string()
+            },
+            fields: c.masked + c.degraded,
+        })
+        .collect()
 }
 
 /// The SQL-text analog: command + namespace + the command document as
@@ -598,6 +860,7 @@ mod tests {
                 sasl_mechanisms: vec![],
             },
             deny: vec![],
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
         })
     }
 
@@ -644,6 +907,54 @@ mod tests {
                 sasl_mechanisms: vec![],
             },
             deny: parsed_deny,
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
+        })
+    }
+
+    /// `test_shared`, but with a field-masking rule list parsed the same way
+    /// `Proxy::bind` builds `Shared`'s masks from `settings.masks` strings.
+    fn test_shared_with_masks(audit: crate::audit::AuditHandle, masks: Vec<String>) -> Arc<Shared> {
+        let parsed_masks = masks
+            .iter()
+            .map(|m| crate::masking::MaskRule::parse(m).unwrap())
+            .collect();
+        Arc::new(Shared {
+            settings: Settings {
+                engine: Engine::MongoDb,
+                upstream: UpstreamConfig {
+                    host: "127.0.0.1".into(),
+                    port: 1, // never dialed in these tests
+                    user: "u".into(),
+                    password: "p".into(),
+                    database: "app".into(),
+                    auth_database: None,
+                    sslmode: SslMode::Disable,
+                },
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_remote: false,
+                max_rows: 1000,
+                timeout: std::time::Duration::from_secs(15),
+                deny_tables: vec![],
+                masks: parsed_masks,
+                audit_path: "/dev/null".into(),
+                allow_copy_to: false,
+                layer1_enforce: true,
+                probe_iterations: 1,
+                broker_file: None,
+            },
+            audit,
+            snapshot: ServerSnapshot {
+                version: "8.0-test".into(),
+                max_wire: 25,
+                min_wire: 0,
+                max_bson_object_size: 16777216,
+                max_message_size_bytes: 48000000,
+                max_write_batch_size: 100000,
+                logical_session_timeout_minutes: Some(30),
+                sasl_mechanisms: vec![],
+            },
+            deny: vec![],
+            catalog: crate::mongo::catalog::ViewCatalog::default(),
         })
     }
 
@@ -770,6 +1081,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         // A getMore reply whose nextBatch has a doc named "payments".
@@ -785,6 +1097,57 @@ mod tests {
         assert!(
             out.is_none(),
             "a Data cursor getMore must be forwarded verbatim, not filtered"
+        );
+    }
+
+    #[test]
+    fn distinct_on_masked_field_is_refused() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.ssn:redact".into()]);
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d",
+        );
+        let reason =
+            session.distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "ssn"});
+        assert!(
+            reason.is_some(),
+            "distinct on a masked field must be refused"
+        );
+    }
+
+    #[test]
+    fn distinct_on_unmasked_field_is_allowed() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.ssn:redact".into()]);
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d2",
+        );
+        assert!(
+            session
+                .distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "country"})
+                .is_none(),
+            "distinct on a non-masked field is allowed"
+        );
+    }
+
+    #[test]
+    fn distinct_allowed_when_masking_off() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared(audit); // no masks
+        let session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-d3",
+        );
+        assert!(
+            session
+                .distinct_refusal_reason("app", &doc! {"distinct": "users", "key": "ssn"})
+                .is_none(),
+            "no mask rules → distinct always allowed"
         );
     }
 
@@ -808,6 +1171,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         session.cursors.register(
@@ -815,6 +1179,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         // The client asked to kill both 10 and 20, but the server's reply
@@ -855,6 +1220,7 @@ mod tests {
             crate::mongo::cursors::CursorEntry {
                 db: "app".into(),
                 kind: crate::mongo::cursors::CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         let reply_doc = doc! { "cursorsKilled": [10i64], "ok": 1.0 };
@@ -866,5 +1232,290 @@ mod tests {
         // And it must not have reconciled the registry either — that's
         // relay's job now, not filtered_reply_frame's.
         assert!(session.cursors.contains(10));
+    }
+
+    #[test]
+    fn data_reply_is_masked_when_a_rule_matches() {
+        // find on app.users with a users.email:redact rule → firstBatch masked.
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-mask",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [{"_id": 1i32, "email": "a@b.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        let out = session
+            .masked_reply_frame("find", "app", &doc! {"find":"users"}, 7, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("firstBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn data_reply_streams_verbatim_when_no_rule_matches() {
+        // find on app.logs with a users.email rule → no applicable rule → None (verbatim).
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-nomask",
+        );
+        let reply_doc = doc! {"cursor": {"id": 0i64, "ns": "app.logs",
+        "firstBatch": [{"email": "a@b.com"}]}, "ok": 1.0};
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        assert!(
+            session
+                .masked_reply_frame("find", "app", &doc! {"find":"logs"}, 7, &reply)
+                .unwrap()
+                .is_none(),
+            "no applicable rule → verbatim"
+        );
+    }
+
+    #[test]
+    fn getmore_nextbatch_is_masked_from_stored_cursor_plan() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm",
+        );
+        // A Data cursor on app.users with the email:redact plan, as account_cursor would store.
+        let plan = crate::mongo::documents::plan_for_collection(
+            &session.shared.settings.masks,
+            "app",
+            "users",
+            &session.shared.catalog,
+        );
+        assert!(
+            !plan.is_empty(),
+            "precondition: the rule resolves to a non-empty plan"
+        );
+        session.cursors.register(
+            42,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: plan,
+            },
+        );
+        // A getMore continuation reply carrying nextBatch (NOT firstBatch).
+        let reply_doc = doc! {
+            "cursor": {"id": 42i64, "ns": "app.users", "nextBatch": [{"_id": 2i32, "email": "c@d.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        let out = session
+            .masked_reply_frame("getMore", "app", &doc! {"getMore": 42i64}, 9, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame (stored plan is non-empty)");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("nextBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn getmore_aggregate_lookup_is_masked_from_stored_plan() {
+        // An aggregate on app.orders whose pipeline reads payments via
+        // $lookup must mask payments.card document-wide, INCLUDING in getMore
+        // continuation batches — the plan stored on the cursor (as
+        // account_cursor would compute it, via resolve_data_plan) must be the
+        // SAME plan firstBatch is masked with, not merely
+        // plan_for_collection("orders") alone. This must FAIL if the stored
+        // plan omitted the $lookup union (the getMore-leak class this task
+        // fixes).
+        use crate::masking::Strategy;
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["payments.card:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm-lookup",
+        );
+        let agg_doc = doc! {
+            "aggregate": "orders",
+            "pipeline": [ {"$lookup": {"from": "payments", "as": "p"}} ],
+            "$db": "app",
+        };
+        // The firstBatch reply (ns = app.orders) — resolve_data_plan reads
+        // its ns exactly as account_cursor would from the real reply.
+        let first_reply_doc = doc! {
+            "cursor": {"id": 55i64, "ns": "app.orders", "firstBatch": []},
+            "ok": 1.0,
+        };
+        let first_reply = message_from(build_op_msg(0, 5, &first_reply_doc));
+        let plan = session.resolve_data_plan("aggregate", "app", &agg_doc, &first_reply);
+        assert_eq!(
+            plan.strategy_for("card"),
+            Some(Strategy::Redact),
+            "precondition: the resolved plan includes the $lookup-referenced field"
+        );
+        session.cursors.register(
+            55,
+            crate::mongo::cursors::CursorEntry {
+                db: "app".into(),
+                kind: crate::mongo::cursors::CursorKind::Data,
+                mask: plan,
+            },
+        );
+        // A getMore nextBatch containing a "card" field (looked up from
+        // payments, not orders' own rules) must be masked.
+        let getmore_reply_doc = doc! {
+            "cursor": {"id": 55i64, "ns": "app.orders",
+                       "nextBatch": [{"_id": 2i32, "card": "4111111111111111"}]},
+            "ok": 1.0,
+        };
+        let getmore_reply = message_from(build_op_msg(0, 9, &getmore_reply_doc));
+        let out = session
+            .masked_reply_frame(
+                "getMore",
+                "app",
+                &doc! {"getMore": 55i64},
+                9,
+                &getmore_reply,
+            )
+            .expect("mask ok")
+            .expect("a rewritten frame (stored plan is non-empty)");
+        let parsed = crate::mongo::wire::parse_op_msg(&message_from(out))
+            .unwrap()
+            .doc;
+        let batch = parsed
+            .get_document("cursor")
+            .unwrap()
+            .get_array("nextBatch")
+            .unwrap();
+        assert_eq!(
+            batch[0].as_document().unwrap().get_str("card").unwrap(),
+            "[MASKED]"
+        );
+    }
+
+    #[test]
+    fn getmore_untracked_cursor_forwards_verbatim() {
+        let audit = crate::audit::AuditHandle::disabled();
+        let shared = test_shared_with_masks(audit, vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-gm2",
+        );
+        // Cursor 999 was never registered.
+        let reply_doc = doc! {
+            "cursor": {"id": 999i64, "ns": "app.users", "nextBatch": [{"email": "c@d.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 9, &reply_doc));
+        assert!(
+            session
+                .masked_reply_frame("getMore", "app", &doc! {"getMore": 999i64}, 9, &reply)
+                .unwrap()
+                .is_none(),
+            "an untracked cursor's getMore must forward verbatim (Ok(None))"
+        );
+    }
+
+    #[tokio::test]
+    async fn masked_reply_yields_one_statement_event_and_a_session_end_summary() {
+        // Audit parity (Task 7): masking a reply must NOT emit its own audit
+        // event. It only populates `last_masked` + `mask_totals`, which
+        // `audit_statement` folds into the SAME `statement` event `relay`
+        // already emits for the command, and `emit_mask_summary` rolls up at
+        // session end. Proves the old double-emission (a separate `masked`
+        // statement event per masked reply) is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let shared = test_shared_with_masks(audit.clone(), vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-audit-mask",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [{"_id": 1i32, "email": "a@b.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        session
+            .masked_reply_frame("find", "app", &doc! {"find": "users"}, 7, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame");
+        // No event emitted yet by masked_reply_frame itself.
+        let masked = session.last_masked.take();
+        assert!(
+            masked.is_some(),
+            "masked columns staged for audit_statement"
+        );
+        session.audit_statement(
+            "find",
+            "app",
+            &doc! {"find": "users"},
+            RelayOutcome {
+                decision: "allowed",
+                reason: None,
+                duration_ms: 0,
+                forwarded: None,
+                masked,
+            },
+        );
+        session.emit_mask_summary();
+        audit.flush().await;
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<crate::audit::AuditEvent> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let statements: Vec<_> = events.iter().filter(|e| e.event == "statement").collect();
+        assert_eq!(
+            statements.len(),
+            1,
+            "exactly one statement event per relayed command — no separate masked event"
+        );
+        let masked = statements[0]
+            .masked
+            .as_ref()
+            .expect("masked columns recorded on the statement event");
+        assert_eq!(masked[0].column, "email");
+        assert_eq!(masked[0].strategy, "redact");
+        assert_eq!(masked[0].fields, 1);
+
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == "mask_summary")
+            .collect();
+        assert_eq!(summaries.len(), 1, "one session-end mask_summary");
+        let summary_masked = summaries[0].masked.as_ref().expect("mask_summary columns");
+        assert_eq!(summary_masked[0].column, "email");
+        assert_eq!(summary_masked[0].fields, 1);
     }
 }

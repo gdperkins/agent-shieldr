@@ -650,6 +650,129 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   kind-gate applies to `Data` cursors, not just the command's own target
   collection (`m3_deny_getmore_filters_only_listcollections_not_data`).
 
+## MongoDB engine (M4)
+
+- **View catalog (`src/mongo/catalog.rs`), snapshotted once at preflight**
+  (`listCollections` on `settings.upstream.database`): a query on a **known
+  view** masks the SOURCE collection's rules (view chains flattened
+  transitively, 4-hop cap), a query on a **known plain collection** masks its
+  own collection-scoped + wildcard rules, and a namespace **absent** from the
+  snapshot (created after preflight, possibly an unseen view) is masked
+  **by field name, document-wide** — deny-by-default over-mask, never a leak.
+  An **empty catalog** (preflight `listCollections` failed — logged via
+  `tracing::warn!`) is treated as "everything known" instead: view-source
+  resolution and by-name masking are skipped, but direct + wildcard mask
+  rules still apply. This is a deliberate availability/precision tradeoff —
+  an empty catalog must not force by-name over-masking of every reply — and
+  it stays visible via the warn-log.
+- **`distinct` on a masked-field `key` is refused** (session-side, not in
+  `classify()`): `distinct` returns `{values: [...]}` inline — the field's
+  raw values, no cursor — so forwarding it bypasses name-based masking. The
+  refusal resolves the target collection through the view catalog: a view of
+  a masked collection is refused, and an unknown/post-preflight namespace
+  fails closed by name.
+- **Field masking (`src/mongo/documents.rs::mask_document`) matches by field
+  name at any depth** — top-level fields, subdocuments, arrays of documents
+  (including nested arrays), and a `JavaScriptCodeWithScope`'s scope document
+  — mirroring the PG/MySQL "masking survives structural nesting" invariant in
+  BSON's document-shaped world instead of SQL's flat row shape. A matched
+  **string** value is rewritten through the shared `masking::Strategy`
+  machinery (`redact`/`partial`/`email`/`hash`/`null`); a matched **non-string**
+  value (int, date, bool, …) has no text placeholder to substitute, so it
+  degrades to BSON `null` — audited as `<strategy> (degraded_to_null:
+  non-string)`, the same wording PG/MySQL use for their own non-text
+  degradation case.
+- **The streaming exception is gated on a non-empty resolved `MaskPlan`,
+  decided from a zero-copy `cursor.ns` read (`extract_ns`, `RawDocument`)
+  BEFORE any full parse.** A Data reply (find/aggregate/listIndexes/getMore)
+  with no applicable mask rule is never `parse_op_msg`'d — it streams
+  verbatim, M3 behavior. Only once the namespace resolves to a non-empty plan
+  does `masked_reply_frame` pay for a full parse + in-place mask + re-encode.
+  This is the same "only replies with a masked field are frame-rewritten"
+  exception PG/MySQL document for their own paths, restated for the
+  namespace-then-parse control flow BSON commands require.
+- **`$lookup`/`$graphLookup`/`$unionWith` mask document-wide, unioned into the
+  aggregate's own plan.** An aggregate's resolved `MaskPlan` is the target
+  collection's own rules UNIONED with the plan for every collection its
+  pipeline reads via a join stage (`lookup_referenced_plan`, walking nested
+  pipelines the same way `classify.rs`'s deny-walk does) — because a `$lookup`
+  embeds the *foreign* collection's documents inside the *local* document, and
+  provenance of which sub-field came from which collection is not preserved
+  in the reply. This is a deliberate, safe over-mask: if `payments.card` is
+  masked and an `orders` aggregate embeds `payments` via `$lookup`, `card` is
+  masked wherever it appears in the joined document, even under a field name
+  that also exists (unmasked) natively on `orders`. A same-named field that
+  legitimately means something different on the two collections is masked
+  too — the documented cost of name-based, provenance-free masking.
+- **The stored per-cursor `MaskPlan` (`CursorEntry.mask`), not a
+  per-`getMore` re-resolution, is what a `getMore` reply is masked against.**
+  `account_cursor` resolves the SAME plan `masked_reply_frame` used for
+  `firstBatch` (via the shared `resolve_data_plan`, including the `$lookup`
+  union above) and stores it on the cursor entry at creation time; every
+  later `getMore` reuses that stored plan verbatim. This is what guarantees a
+  continuation batch can never mask *less* than the first — masking
+  determinism across `getMore`, the BSON analog of PG/MySQL's per-statement
+  masking plan staying fixed for the life of a portal/resultset.
+- **Audit parity reconciliation (Task 7): one `statement` event per relayed
+  command, carrying `masked` when a reply was masked, plus one session-end
+  `mask_summary`** — matching the PG/MySQL shape exactly (verified against
+  `src/mysql/proxy/session.rs`'s `note_masked`/`emit_mask_summary`), replacing
+  an earlier draft that emitted a SEPARATE `masked` statement event per masked
+  reply (a double-emission bug caught before M4 shipped, not a behavior
+  change to masking itself — only to the audit record shape).
+  `masked_reply_frame` no longer emits any event itself: it folds the
+  reply's per-field tallies into the session-wide `mask_totals`
+  (`MaskCounts::merge`) and stages the rendered `MaskedColumn` list on
+  `Session::last_masked`, which the relay tail's masked-frame arm `take()`s
+  into the `RelayOutcome` that `audit_statement` turns into the ONE
+  `statement` event's `masked` field. `emit_mask_summary` (mirroring MySQL's)
+  rolls `mask_totals` into a single `mask_summary` event at clean disconnect.
+- **Known limitation, honestly recorded: name-based masking has no column
+  provenance, so a pipeline stage that renames or recomputes a masked field's
+  *value* into a new field name can surface it unmasked.**
+  `{$project: {x: "$ssn"}}` or `{$group: {_id: "$ssn"}}` copies `ssn`'s raw
+  value into a field named `x`/`_id`, which carries no mask rule of its own —
+  BSON replies carry no equivalent of PostgreSQL's RowDescription OID/attnum
+  or MySQL's `ColumnDefinition41 org_name` to trace `x` back to `ssn`, so
+  there is no provenance signal masking could use to catch the rename. `M4`
+  closes the most direct version of this gap by refusing `distinct` on a
+  masked key outright (no rename possible — the value comes back under its
+  own field name, `values`, so it is refused rather than left to leak); the
+  `$group`/`$project` rename/recompute class is accepted as a known
+  limitation, matching the project's careless-agent threat model (masking
+  guards against the ordinary allowed read surface accidentally exposing a
+  sensitive field) rather than a hardened defense against a user who
+  deliberately writes a pipeline to exfiltrate a masked value under a new
+  name. Parallel to the PG decision (above) that a view's expression/function
+  output columns fall back to name-matching or go unmasked — both are the
+  same class of "a value-transforming layer breaks provenance-based masking"
+  limitation, in their respective engines' idiom.
+- **Deferred, non-blocking optimization: post-preflight-namespace refresh.**
+  A view/collection created after dbshield's preflight snapshot is masked
+  fail-closed by name (case above) rather than resolved to its precise
+  view-source rules — safe (never a leak) but can over-mask a same-named
+  field that isn't actually masked on the real source. A one-time
+  between-commands catalog re-snapshot (PG/MySQL parity: see "Unknown
+  relations refresh the catalog BETWEEN commands" above) would upgrade this
+  from over-mask to precise resolution. M4 ships the fail-closed by-name
+  behavior (the safety requirement); the refresh is recorded here as a
+  follow-up optimization, not a gate requirement — the `*.field` wildcard
+  rule form is the escape hatch for a user who wants guaranteed masking of a
+  relation created after startup.
+- **Integration proof** (`tests/integration_mongo.rs`, both `mongo:7.0` and
+  `mongo:8.0`): a field masked at top level and nested inside a subdocument
+  stays masked across `find` + `getMore` continuation batches
+  (`m4_masks_fields_top_level_nested_and_across_getmore`); a masked
+  non-string value comes back `null` while sibling fields are untouched
+  (`m4_non_string_field_degrades_to_null`); a query against a view masks its
+  source collection's rule (`m4_masks_through_a_view`); an `aggregate` with a
+  real `$lookup` (`orders` joined to `payments` on `pid`) masks every
+  looked-up `payments.card` across every `getMore` batch of a 250-document,
+  `batch_size(50)` cursor (`m4_masks_aggregate_lookup_across_getmore`) —
+  closing the gap the unit-only `getmore_aggregate_lookup_is_masked_from_stored_plan`
+  test could not, by driving the real wire path end-to-end instead of calling
+  `resolve_data_plan`/`masked_reply_frame` directly.
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded

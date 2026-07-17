@@ -68,12 +68,18 @@ binary row rewrite, `proxy/` upstream auth + client handshake + session relay.
 stage allowlist + deny-collections + maxTimeMS injection + JS deny-walk,
 `cursors.rs` the per-session cursor registry (`CursorRegistry`) + known-id
 policy (a `getMore` against an id the proxy never registered is refused
-without contacting the upstream), `documents.rs` stateless reply-filter
-helpers (listCollections deny-filtering) + the streaming-safe `cursor.id`
-extractor, `scram.rs` upstream auth core, `proxy/` preflight
-(privilege-verified read-only upstream user — the layer-2 analog) +
-hello-terminating session relay, with the per-session `cursors: CursorRegistry`
-field on `Session` in `proxy/session.rs`.
+without contacting the upstream), `catalog.rs` the preflight-snapshotted view
+catalog (`ViewCatalog`) resolving a view to its source collection (transitive,
+4-hop cap) for both deny-matching and mask-rule resolution, `documents.rs`
+stateless reply-filter helpers (listCollections deny-filtering) + field
+masking (`mask_document`, name-based, any depth — subdocuments, arrays,
+`$lookup`-referenced collections unioned document-wide; non-string matches
+degrade to null; `MaskCounts`/`MaskFieldCount` the per-field audit tallies) +
+the streaming-safe `cursor.id`/namespace extractors, `scram.rs` upstream auth
+core, `proxy/` preflight (privilege-verified read-only upstream user — the
+layer-2 analog) + hello-terminating session relay, with the per-session
+`cursors: CursorRegistry` field (masking plans are stored per cursor entry for
+`getMore` parity) on `Session` in `proxy/session.rs`.
 Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
 connector + stream types; `src/masking.rs` mask strategies + rule
 parsing/matching (both engines); `src/rules.rs` deny-table rules; `src/audit/`

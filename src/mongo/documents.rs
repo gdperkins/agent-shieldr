@@ -5,9 +5,11 @@
 //! filtering; see `Session::cursors`). M4 grows this with field masking
 //! over reply documents.
 
+use crate::masking::{apply_strategy, MaskRule, Strategy};
 use crate::mongo::wire::{Message, HEADER_LEN};
 use crate::rules::DenyTable;
 use bson::{Bson, Document};
+use std::collections::BTreeMap;
 
 /// Removes deny-listed collections from a listCollections/getMore reply's
 /// cursor batch — whichever of `cursor.firstBatch` (listCollections) or
@@ -72,6 +74,154 @@ pub fn extract_cursor_id(reply: &Message) -> Option<i64> {
     cursor.get("id").ok().flatten()?.as_i64()
 }
 
+/// The reply's `cursor.ns` as `(db, collection)`, read WITHOUT materializing
+/// the batch (zero-copy RawDocument). `None` for an inline reply, no ns, or a
+/// value with no `.` separator.
+pub fn extract_ns(reply: &Message) -> Option<(String, String)> {
+    let doc_bytes = op_msg_kind0_slice(reply)?;
+    let raw = bson::RawDocument::from_bytes(doc_bytes).ok()?;
+    let cursor = raw.get("cursor").ok().flatten()?.as_document()?;
+    let ns = cursor.get("ns").ok().flatten()?.as_str()?;
+    let (db, coll) = ns.split_once('.')?;
+    Some((db.to_string(), coll.to_string()))
+}
+
+/// The masking plan for a `(db, collection)` reply, catalog-aware:
+///
+/// 1. A **known view** (present in `catalog`'s view map) → mask the SOURCE
+///    collection's rules — the view reports its own namespace in replies, but
+///    its documents come from the source.
+/// 2. An **unknown namespace** (absent from `catalog.known` while the catalog
+///    is non-empty) — a relation created after preflight, possibly a view
+///    whose source we can't see — fails closed to `plan_by_name`: every mask
+///    rule's field, masked document-wide, regardless of collection. An EMPTY
+///    catalog (e.g. preflight `listCollections` was unavailable) is treated
+///    as "everything known" so this fallback does not fire on every reply;
+///    direct + wildcard rules still apply in that degraded mode.
+/// 3. A **known plain collection** → its own collection-scoped rules first
+///    (highest priority), then `*.field` wildcard rules.
+pub fn plan_for_collection(
+    masks: &[MaskRule],
+    db: &str,
+    collection: &str,
+    catalog: &crate::mongo::catalog::ViewCatalog,
+) -> MaskPlan {
+    if let Some((src_db, src_coll)) = catalog.resolve(db, collection) {
+        return collection_rules(masks, &src_db, &src_coll);
+    }
+    if !catalog.is_empty() && !catalog.is_known(db, collection) {
+        return plan_by_name(masks);
+    }
+    collection_rules(masks, db, collection)
+}
+
+/// Collection-scoped rules first, then `*.field` wildcards.
+fn collection_rules(masks: &[MaskRule], db: &str, collection: &str) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    // Collection-scoped rules first (they win over wildcards on the same field).
+    for rule in masks {
+        if rule.table.is_some() && rule.matches_column(db, collection, &rule.column) {
+            plan.push(&rule.column, rule.strategy);
+        }
+    }
+    // Then `*.field` wildcard rules (table = None → apply to every collection).
+    for rule in masks {
+        if rule.table.is_none() {
+            plan.push(&rule.column, rule.strategy);
+        }
+    }
+    plan
+}
+
+/// Fail-closed: every mask rule's field, masked by name document-wide,
+/// regardless of collection — used for a namespace the catalog can't confirm
+/// (a post-preflight relation, possibly a view). Over-masks; never leaks.
+pub fn plan_by_name(masks: &[MaskRule]) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    for rule in masks {
+        plan.push(&rule.column, rule.strategy);
+    }
+    plan
+}
+
+/// Fields to mask document-wide because the aggregate pipeline pulls documents
+/// from a mask-ruled collection ($lookup/$graphLookup/$unionWith at any
+/// depth). Provenance is not tracked through the pipeline, so every referenced
+/// collection's fields are unioned and applied to the whole reply — over-mask,
+/// never leak.
+pub fn lookup_referenced_plan(
+    masks: &[MaskRule],
+    db: &str,
+    pipeline: &[Bson],
+    catalog: &crate::mongo::catalog::ViewCatalog,
+) -> MaskPlan {
+    let mut plan = MaskPlan::default();
+    let mut refs: Vec<String> = Vec::new();
+    collect_lookup_refs(pipeline, &mut refs);
+    for coll in refs {
+        let sub = plan_for_collection(masks, db, &coll, catalog);
+        // union (dedup by field, first-seen priority)
+        for (field, strat) in sub.into_pairs() {
+            if plan.strategy_for(&field).is_none() {
+                plan.push(&field, strat);
+            }
+        }
+    }
+    plan
+}
+
+/// Recursively collects every collection name referenced by
+/// `$lookup`/`$graphLookup` (`.from`, plus any nested `.pipeline`),
+/// `$unionWith` (string form, or `{coll, pipeline}`), and `$facet` (each
+/// facet's nested pipeline), at any depth. Fail-safe: a non-document stage, a
+/// `$lookup` without `from`, or a `$unionWith` without `coll`/`pipeline` are
+/// skipped without panicking — these fields are pipeline-controlled (server-
+/// or client-supplied) and must never be `.unwrap()`'d.
+fn collect_lookup_refs(pipeline: &[Bson], out: &mut Vec<String>) {
+    for stage in pipeline {
+        let Some(stage) = stage.as_document() else {
+            continue;
+        };
+        for (name, body) in stage {
+            match name.as_str() {
+                "$lookup" | "$graphLookup" => {
+                    if let Some(from) = body.as_document().and_then(|d| d.get_str("from").ok()) {
+                        out.push(from.to_string());
+                    }
+                    if let Some(sub) = body
+                        .as_document()
+                        .and_then(|d| d.get_array("pipeline").ok())
+                    {
+                        collect_lookup_refs(sub, out);
+                    }
+                }
+                "$unionWith" => match body {
+                    Bson::String(s) => out.push(s.clone()),
+                    Bson::Document(d) => {
+                        if let Ok(coll) = d.get_str("coll") {
+                            out.push(coll.to_string());
+                        }
+                        if let Ok(sub) = d.get_array("pipeline") {
+                            collect_lookup_refs(sub, out);
+                        }
+                    }
+                    _ => {}
+                },
+                "$facet" => {
+                    if let Bson::Document(facets) = body {
+                        for (_, sub) in facets {
+                            if let Bson::Array(p) = sub {
+                                collect_lookup_refs(p, out);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Returns the byte slice of the OP_MSG's kind-0 section document (the command
 /// reply document), skipping flags and any optional checksum, WITHOUT parsing
 /// it. `None` if the body is malformed or the first section is not kind 0.
@@ -100,11 +250,304 @@ fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
     Some(&doc[..dlen])
 }
 
+/// A resolved masking plan for one reply/cursor: (field-name-lowercased,
+/// strategy) pairs in priority order (collection-scoped rules before
+/// wildcards). The first pair whose field matches applies.
+#[derive(Debug, Clone, Default)]
+pub struct MaskPlan {
+    rules: Vec<(String, Strategy)>,
+}
+
+impl MaskPlan {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn push(&mut self, field: &str, strategy: Strategy) {
+        self.rules.push((field.to_ascii_lowercase(), strategy));
+    }
+
+    /// The strategy for a field name (case-insensitive), first match wins.
+    pub fn strategy_for(&self, field: &str) -> Option<Strategy> {
+        let lc = field.to_ascii_lowercase();
+        self.rules.iter().find(|(f, _)| *f == lc).map(|(_, s)| *s)
+    }
+
+    /// Consumes the plan, returning its (field, strategy) pairs in priority
+    /// order — used by `lookup_referenced_plan` to union a referenced
+    /// collection's plan into the aggregate's own.
+    pub fn into_pairs(self) -> Vec<(String, Strategy)> {
+        self.rules
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MaskFieldCount {
+    pub strategy: &'static str,
+    pub masked: u64,
+    pub degraded: u64,
+}
+
+/// Per-field masking tallies for the audit trail. Keyed by field name
+/// (BTreeMap for stable audit ordering).
+#[derive(Debug, Default)]
+pub struct MaskCounts(pub BTreeMap<String, MaskFieldCount>);
+
+impl MaskCounts {
+    fn record(&mut self, field: &str, strategy: Strategy, degraded: bool) {
+        let e = self.0.entry(field.to_string()).or_default();
+        e.strategy = strategy.name();
+        if degraded {
+            e.degraded += 1;
+        } else {
+            e.masked += 1;
+        }
+    }
+
+    /// Folds another set of per-field counts into this one (session-wide
+    /// accumulation for the `mask_summary` audit event). Mirrors MySQL's
+    /// `note_masked`: adds each field's `masked`/`degraded` tallies,
+    /// creating the entry if absent, and keeps the strategy name.
+    pub fn merge(&mut self, other: &MaskCounts) {
+        for (field, c) in other.0.iter() {
+            let e = self.0.entry(field.clone()).or_default();
+            e.strategy = c.strategy;
+            e.masked += c.masked;
+            e.degraded += c.degraded;
+        }
+    }
+}
+
+/// Masks matching fields in `doc` in place, recursing into subdocuments and
+/// arrays of subdocuments. A matched string → strategy output (or BSON null
+/// for the Null strategy); a matched non-string → BSON null (degraded); a
+/// matched BSON null stays null (uncounted). A matched field's value is
+/// replaced, not recursed into.
+pub fn mask_document(doc: &mut Document, plan: &MaskPlan, counts: &mut MaskCounts) {
+    if plan.is_empty() {
+        return;
+    }
+    for (key, value) in doc.iter_mut() {
+        if let Some(strategy) = plan.strategy_for(key) {
+            mask_value(value, strategy, key, counts);
+        } else {
+            recurse_value(value, plan, counts);
+        }
+    }
+}
+
+/// Recurses into a non-matched value to mask nested matching fields at any
+/// depth: a document's fields, EVERY element of an array (including nested
+/// arrays), and the scope of a JavaScript-code-with-scope. A non-container
+/// value has nothing to recurse into.
+fn recurse_value(value: &mut Bson, plan: &MaskPlan, counts: &mut MaskCounts) {
+    match value {
+        Bson::Document(d) => mask_document(d, plan, counts),
+        Bson::Array(items) => {
+            for item in items.iter_mut() {
+                recurse_value(item, plan, counts);
+            }
+        }
+        Bson::JavaScriptCodeWithScope(cws) => mask_document(&mut cws.scope, plan, counts),
+        _ => {}
+    }
+}
+
+fn mask_value(value: &mut Bson, strategy: Strategy, key: &str, counts: &mut MaskCounts) {
+    match value {
+        Bson::Null => {} // stays null, uncounted
+        Bson::String(s) => {
+            *value = match apply_strategy(strategy, s.as_bytes()) {
+                Some(bytes) => Bson::String(String::from_utf8_lossy(&bytes).into_owned()),
+                None => Bson::Null,
+            };
+            counts.record(key, strategy, false);
+        }
+        _ => {
+            *value = Bson::Null;
+            counts.record(key, strategy, true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mongo::wire::build_op_msg;
     use bson::doc;
+
+    fn plan(rules: &[(&str, Strategy)]) -> MaskPlan {
+        let mut p = MaskPlan::default();
+        for (f, s) in rules {
+            p.push(f, *s);
+        }
+        p
+    }
+
+    #[test]
+    fn masks_top_level_string_field() {
+        let mut d = doc! {"_id": 1i32, "email": "alice@example.com", "name": "Alice"};
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        assert_eq!(d.get_str("email").unwrap(), "[MASKED]");
+        assert_eq!(d.get_str("name").unwrap(), "Alice"); // untouched
+        assert_eq!(d.get_i32("_id").unwrap(), 1);
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn null_strategy_sets_bson_null_and_bson_null_stays() {
+        let mut d = doc! {"email": "x", "already": Bson::Null};
+        let mut counts = MaskCounts::default();
+        mask_document(
+            &mut d,
+            &plan(&[("email", Strategy::Null), ("already", Strategy::Redact)]),
+            &mut counts,
+        );
+        assert_eq!(d.get("email"), Some(&Bson::Null)); // Null strategy → null
+        assert_eq!(d.get("already"), Some(&Bson::Null)); // was null, stays null
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+        assert!(counts.0.get("already").map(|c| c.masked).unwrap_or(0) == 0); // null not counted
+    }
+
+    #[test]
+    fn non_string_matched_field_degrades_to_null() {
+        // ssn is an int, ObjectId, date, subdoc, array — all degrade to null.
+        let mut d = doc! {
+            "ssn": 123456789i64,
+            "when": bson::DateTime::from_millis(0),
+            "profile": {"inner": "x"},
+            "tags": ["a", "b"],
+        };
+        let mut counts = MaskCounts::default();
+        let p = plan(&[
+            ("ssn", Strategy::Partial),
+            ("when", Strategy::Redact),
+            ("profile", Strategy::Redact),
+            ("tags", Strategy::Redact),
+        ]);
+        mask_document(&mut d, &p, &mut counts);
+        assert_eq!(d.get("ssn"), Some(&Bson::Null));
+        assert_eq!(d.get("when"), Some(&Bson::Null));
+        assert_eq!(d.get("profile"), Some(&Bson::Null)); // whole subdoc degraded, not recursed
+        assert_eq!(d.get("tags"), Some(&Bson::Null));
+        assert_eq!(counts.0.get("ssn").unwrap().degraded, 1);
+        assert_eq!(counts.0.get("profile").unwrap().degraded, 1);
+    }
+
+    #[test]
+    fn masks_nested_and_array_fields_at_any_depth() {
+        let mut d = doc! {
+            "user": {"email": "a@b.com", "meta": {"email": "c@d.com"}},
+            "contacts": [ {"email": "e@f.com"}, {"email": "g@h.com"} ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        assert_eq!(
+            d.get_document("user").unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(
+            d.get_document("user")
+                .unwrap()
+                .get_document("meta")
+                .unwrap()
+                .get_str("email")
+                .unwrap(),
+            "[MASKED]"
+        );
+        let contacts = d.get_array("contacts").unwrap();
+        assert_eq!(
+            contacts[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(
+            contacts[1].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 4);
+    }
+
+    #[test]
+    fn masks_field_in_nested_array_of_arrays() {
+        // Leaking shape from the bug report: an array whose element is
+        // itself an array (not directly a document) must still be
+        // descended so the doubly-nested email is masked, not leaked.
+        let mut d = doc! {
+            "data": [ [ {"email": "x@y.com"} ] ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        let outer = d.get_array("data").unwrap();
+        let inner = outer[0].as_array().unwrap();
+        assert_eq!(
+            inner[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn masks_field_through_mixed_array_document_array_nesting() {
+        // array -> document -> array -> document, alternating container
+        // kinds, must still reach the innermost matching field.
+        let mut d = doc! {
+            "a": [ {"b": [ {"email": "z@z.com"} ]} ],
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        let a = d.get_array("a").unwrap();
+        let inner_doc = a[0].as_document().unwrap();
+        let b = inner_doc.get_array("b").unwrap();
+        assert_eq!(
+            b[0].as_document().unwrap().get_str("email").unwrap(),
+            "[MASKED]"
+        );
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn masks_field_in_javascript_code_with_scope() {
+        // The `scope` document of a JavaScriptCodeWithScope value must be
+        // recursed into just like any other subdocument.
+        let mut d = doc! {
+            "fn": Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f".to_string(),
+                scope: doc! {"email": "j@j.com"},
+            }),
+        };
+        let mut counts = MaskCounts::default();
+        mask_document(&mut d, &plan(&[("email", Strategy::Redact)]), &mut counts);
+        match d.get("fn").unwrap() {
+            Bson::JavaScriptCodeWithScope(cws) => {
+                assert_eq!(cws.scope.get_str("email").unwrap(), "[MASKED]");
+            }
+            other => panic!("expected JavaScriptCodeWithScope, got {other:?}"),
+        }
+        assert_eq!(counts.0.get("email").unwrap().masked, 1);
+    }
+
+    #[test]
+    fn email_strategy_is_deterministic_and_join_safe() {
+        let mut a = doc! {"email": "x@y.com"};
+        let mut b = doc! {"email": "x@y.com"};
+        let mut c = MaskCounts::default();
+        mask_document(&mut a, &plan(&[("email", Strategy::Email)]), &mut c);
+        mask_document(
+            &mut b,
+            &plan(&[("email", Strategy::Email)]),
+            &mut MaskCounts::default(),
+        );
+        assert_eq!(a.get_str("email").unwrap(), b.get_str("email").unwrap());
+        assert!(a.get_str("email").unwrap().ends_with("@masked.local"));
+    }
+
+    #[test]
+    fn strategy_for_is_case_insensitive_first_match() {
+        let p = plan(&[("Email", Strategy::Email), ("email", Strategy::Redact)]);
+        assert_eq!(p.strategy_for("EMAIL"), Some(Strategy::Email)); // first match wins
+        assert_eq!(p.strategy_for("other"), None);
+    }
 
     /// Wraps a raw frame in a `Message`, reading the header fields the same
     /// way the real reader does. Shared by every test in this module that
@@ -215,5 +658,124 @@ mod tests {
         // opCode lives at bytes [12..16].
         frame[12..16].copy_from_slice(&crate::mongo::wire::OP_REPLY.to_le_bytes());
         assert_eq!(extract_cursor_id(&msg(frame.into())), None);
+    }
+
+    #[test]
+    fn extract_ns_reads_db_and_collection() {
+        let reply = doc! {
+            "cursor": {"id": 1i64, "ns": "app.users", "firstBatch": [{"x": 1}]},
+            "ok": 1.0,
+        };
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &reply))),
+            Some(("app".into(), "users".into()))
+        );
+        // collectionless aggregate
+        let agg = doc! {
+            "cursor": {"id": 1i64, "ns": "app.$cmd.aggregate", "firstBatch": []},
+            "ok": 1.0
+        };
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &agg))),
+            Some(("app".into(), "$cmd.aggregate".into()))
+        );
+        // no cursor / no ns
+        assert_eq!(
+            extract_ns(&msg(build_op_msg(1, 0, &doc! {"n": 1i32, "ok": 1.0}))),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_for_collection_scopes_and_wildcards() {
+        let masks = vec![
+            MaskRule::parse("app.users.email:email").unwrap(),
+            MaskRule::parse("*.ssn:partial").unwrap(),
+            MaskRule::parse("other.orders.total:redact").unwrap(),
+        ];
+        // users in app: the app.users.email rule + the *.ssn wildcard apply;
+        // the other.orders rule does not.
+        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
+        let p = plan_for_collection(&masks, "app", "users", &empty_cat);
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Email));
+        assert_eq!(p.strategy_for("ssn"), Some(Strategy::Partial));
+        assert_eq!(p.strategy_for("total"), None);
+        // a different collection in app: only the *.ssn wildcard applies.
+        let p2 = plan_for_collection(&masks, "app", "logs", &empty_cat);
+        assert!(p2.strategy_for("email").is_none());
+        assert_eq!(p2.strategy_for("ssn"), Some(Strategy::Partial));
+        // no rules at all → empty plan
+        assert!(plan_for_collection(&[], "app", "users", &empty_cat).is_empty());
+    }
+
+    #[test]
+    fn plan_unknown_namespace_masks_by_name_when_catalog_nonempty() {
+        // A non-empty catalog that knows about OTHER relations, but not this
+        // one, means this namespace was created after preflight — possibly a
+        // view. Fail closed: mask every rule's field by name, regardless of
+        // collection.
+        let mut cat = crate::mongo::catalog::ViewCatalog::default();
+        cat.insert_known(("app".into(), "users".into()));
+        let masks = vec![
+            MaskRule::parse("app.users.email:redact").unwrap(),
+            MaskRule::parse("other.orders.total:redact").unwrap(),
+        ];
+        let p = plan_for_collection(&masks, "app", "created_after_startup", &cat);
+        // Both rules' fields are masked by name, even though neither is
+        // scoped to app.created_after_startup.
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Redact));
+        assert_eq!(p.strategy_for("total"), Some(Strategy::Redact));
+    }
+
+    #[test]
+    fn plan_empty_catalog_skips_by_name_fallback() {
+        // An empty catalog (e.g. preflight listCollections failed) is treated
+        // as "everything known" so direct + wildcard rules still apply, but
+        // by-name over-masking is skipped.
+        let empty_cat = crate::mongo::catalog::ViewCatalog::default();
+        let masks = vec![MaskRule::parse("other.orders.total:redact").unwrap()];
+        let p = plan_for_collection(&masks, "app", "anything", &empty_cat);
+        assert!(p.strategy_for("total").is_none());
+    }
+
+    #[test]
+    fn lookup_referenced_collections_contribute_their_rules() {
+        use crate::mongo::catalog::ViewCatalog;
+        let cat = ViewCatalog::default();
+        let masks = vec![
+            MaskRule::parse("payments.card:redact").unwrap(),
+            MaskRule::parse("secrets.token:hash").unwrap(),
+        ];
+        // aggregate on users, $lookup from payments, nested $unionWith secrets.
+        let pipeline = vec![
+            bson::bson!({"$match": {}}),
+            bson::bson!({"$lookup": {"from": "payments", "as": "p"}}),
+            bson::bson!({"$facet": {"a": [{"$unionWith": {"coll": "secrets"}}]}}),
+        ];
+        let p = lookup_referenced_plan(&masks, "app", &pipeline, &cat);
+        assert_eq!(p.strategy_for("card"), Some(Strategy::Redact)); // from payments
+        assert_eq!(p.strategy_for("token"), Some(Strategy::Hash)); // from secrets (nested)
+                                                                   // a pipeline with no lookups → empty
+        assert!(
+            lookup_referenced_plan(&masks, "app", &[bson::bson!({"$match": {}})], &cat).is_empty()
+        );
+    }
+
+    #[test]
+    fn plan_resolves_view_source_rules() {
+        use crate::mongo::catalog::ViewCatalog;
+        let mut cat = ViewCatalog::default();
+        cat.insert_view(
+            ("app".into(), "active_users".into()),
+            ("app".into(), "users".into()),
+        );
+        cat.finalize();
+        let masks = vec![MaskRule::parse("app.users.email:redact").unwrap()];
+        // A query on the VIEW active_users masks users.email (the source rule).
+        let p = plan_for_collection(&masks, "app", "active_users", &cat);
+        assert_eq!(p.strategy_for("email"), Some(Strategy::Redact));
+        // A plain collection is unaffected by the catalog.
+        let p2 = plan_for_collection(&masks, "app", "users", &cat);
+        assert_eq!(p2.strategy_for("email"), Some(Strategy::Redact));
     }
 }

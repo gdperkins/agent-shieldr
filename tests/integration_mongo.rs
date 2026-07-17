@@ -523,3 +523,204 @@ async fn m3_deny_getmore_filters_only_listcollections_not_data() {
         );
     }
 }
+
+#[tokio::test]
+async fn m4_masks_fields_top_level_nested_and_across_getmore() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.masks = vec![dbshield::masking::MaskRule::parse("people.email:redact").unwrap()];
+        })
+        .await;
+        let root = root_client(env.db_port).await;
+        // 250 docs so the read spans getMore batches; each has an email +
+        // a nested contact.email.
+        let docs: Vec<_> = (0..250)
+            .map(|i| {
+                doc! {
+                    "i": i, "email": format!("u{i}@x.com"),
+                    "contact": {"email": format!("c{i}@x.com")},
+                }
+            })
+            .collect();
+        root.database("app")
+            .collection::<mongodb::bson::Document>("people")
+            .insert_many(docs)
+            .await
+            .unwrap();
+
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("people")
+            .find(doc! {})
+            .batch_size(50)
+            .await
+            .expect("find");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            let d = d.expect("doc");
+            assert_eq!(
+                d.get_str("email").unwrap(),
+                "[MASKED]",
+                "[{tag}] top-level masked in every batch"
+            );
+            assert_eq!(
+                d.get_document("contact").unwrap().get_str("email").unwrap(),
+                "[MASKED]",
+                "[{tag}] nested masked"
+            );
+            n += 1;
+        }
+        assert_eq!(
+            n, 250,
+            "[{tag}] all docs returned, all masked (incl. getMore batches)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m4_non_string_field_degrades_to_null() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.masks = vec![dbshield::masking::MaskRule::parse("nums.secret:redact").unwrap()];
+        })
+        .await;
+        let root = root_client(env.db_port).await;
+        root.database("app")
+            .collection::<mongodb::bson::Document>("nums")
+            .insert_one(doc! {"secret": 42i64, "ok": "keep"})
+            .await
+            .unwrap();
+        let client = through_proxy(&env).await;
+        let d = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("nums")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(d.get("secret"), Some(mongodb::bson::Bson::Null)),
+            "[{tag}] non-string masked field -> null"
+        );
+        assert_eq!(
+            d.get_str("ok").unwrap(),
+            "keep",
+            "[{tag}] other fields intact"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m4_masks_through_a_view() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.masks = vec![dbshield::masking::MaskRule::parse("app.users.email:redact").unwrap()];
+        })
+        .await;
+        let root = root_client(env.db_port).await;
+        root.database("app")
+            .collection::<mongodb::bson::Document>("users")
+            .insert_one(doc! {"email": "v@x.com", "n": 1i32})
+            .await
+            .unwrap();
+        // create a view active_users on users
+        root.database("app")
+            .run_command(doc! {"create": "active_users", "viewOn": "users", "pipeline": []})
+            .await
+            .unwrap();
+        let client = through_proxy(&env).await;
+        let d = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("active_users")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.get_str("email").unwrap(),
+            "[MASKED]",
+            "[{tag}] view masks the source collection's rule"
+        );
+    }
+}
+
+/// Closes a Task-6 regression-guard gap: drives the REAL `aggregate` +
+/// `$lookup` + `getMore` path end-to-end against a real server (the unit
+/// test `getmore_aggregate_lookup_is_masked_from_stored_plan` proves the
+/// resolver logic alone; this proves the full wire path — including that
+/// `account_cursor` stores the SAME lookup-unioned plan the first batch used,
+/// so every later getMore batch masks identically).
+#[tokio::test]
+async fn m4_masks_aggregate_lookup_across_getmore() {
+    for tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.masks = vec![dbshield::masking::MaskRule::parse("payments.card:redact").unwrap()];
+        })
+        .await;
+        let root = root_client(env.db_port).await;
+
+        // ~250 payment docs, each with a card field, keyed by pid.
+        let payments: Vec<_> = (0..250)
+            .map(|i| doc! {"pid": i, "card": format!("4111-{i:04}")})
+            .collect();
+        root.database("app")
+            .collection::<mongodb::bson::Document>("payments")
+            .insert_many(payments)
+            .await
+            .unwrap();
+        // One order per payment, so $lookup returns exactly one match each —
+        // 250 orders forces the aggregate cursor across multiple getMore
+        // batches at batch_size(50).
+        let orders: Vec<_> = (0..250).map(|i| doc! {"oid": i, "pid": i}).collect();
+        root.database("app")
+            .collection::<mongodb::bson::Document>("orders")
+            .insert_many(orders)
+            .await
+            .unwrap();
+
+        let client = through_proxy(&env).await;
+        use futures_util::StreamExt;
+        let mut cursor = client
+            .database("app")
+            .collection::<mongodb::bson::Document>("orders")
+            .aggregate(vec![doc! {
+                "$lookup": {
+                    "from": "payments",
+                    "localField": "pid",
+                    "foreignField": "pid",
+                    "as": "pmts",
+                },
+            }])
+            .batch_size(50)
+            .await
+            .expect("aggregate");
+        let mut n = 0;
+        while let Some(d) = cursor.next().await {
+            let d = d.expect("doc");
+            let pmts = d.get_array("pmts").expect("pmts array");
+            assert_eq!(
+                pmts.len(),
+                1,
+                "[{tag}] exactly one looked-up payment per order"
+            );
+            for p in pmts {
+                let card = p
+                    .as_document()
+                    .expect("pmts entry is a document")
+                    .get_str("card")
+                    .expect("card field present");
+                assert_eq!(
+                    card, "[MASKED]",
+                    "[{tag}] every $lookup-ed payment.card must be masked, incl. across getMore"
+                );
+            }
+            n += 1;
+        }
+        assert_eq!(
+            n, 250,
+            "[{tag}] all orders returned, all $lookup-ed cards masked (incl. getMore batches)"
+        );
+    }
+}

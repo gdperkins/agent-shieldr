@@ -22,6 +22,11 @@ pub struct CursorEntry {
     /// The database the cursor was created against (deny-filtering + audit).
     pub db: String,
     pub kind: CursorKind,
+    /// M4: the resolved masking plan for this Data cursor's batches (empty for
+    /// listCollections cursors and for Data cursors no rule applies to). A
+    /// getMore reuses this so continuation batches mask identically to the
+    /// first batch, without re-resolving the namespace.
+    pub mask: crate::mongo::documents::MaskPlan,
 }
 
 /// The cursor kind a cursor-creating command produces, or None if the command
@@ -82,6 +87,7 @@ mod tests {
             CursorEntry {
                 db: "app".into(),
                 kind: CursorKind::ListCollections,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         assert!(r.contains(5));
@@ -100,6 +106,7 @@ mod tests {
             CursorEntry {
                 db: "app".into(),
                 kind: CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         assert!(!r.contains(0));
@@ -129,6 +136,7 @@ mod tests {
             CursorEntry {
                 db: "app".into(),
                 kind: CursorKind::Data,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         r.register(
@@ -136,6 +144,7 @@ mod tests {
             CursorEntry {
                 db: "app".into(),
                 kind: CursorKind::ListCollections,
+                mask: crate::mongo::documents::MaskPlan::default(),
             },
         );
         assert_eq!(r.get(1).unwrap().kind, CursorKind::Data);
