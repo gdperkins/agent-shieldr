@@ -839,9 +839,13 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   field masking does NOT flip the decision: it is conveyed by the statement
   event's `reason`/`rows`/`masked` fields, and the event stays `allowed` unless
   the request was also rewritten — so a `getMore` cap-hit audits `allowed` (with
-  `reason`/`rows` set) and a `find` cap-hit audits `rewritten` only because a find
-  always carries a maxTimeMS/`limit` request rewrite, identical to how PG/MySQL
-  audit their own reply-side caps. No code change; M6 records this parity.
+  `reason`/`rows` set), and a `find`/`aggregate` cap-hit usually audits
+  `rewritten` — an unbounded read gets `maxTimeMS`/`limit` injected (a request
+  rewrite) — but a read that already carries a client `maxTimeMS` (at or under
+  the timeout) AND a client `limit` is left un-rewritten and audits `allowed`
+  even on a cap-hit (the cap conveyed by `reason`/`rows`). This mirrors PG/MySQL,
+  whose `decision` likewise reflects only the request-side rewrite. No code
+  change; M6 records this parity.
 - **The row cap counts documents, not bytes (volume-vs-count limitation).** The
   runtime cap counts result documents across `firstBatch`/`nextBatch`; a
   `$group`/`$facet` accumulator that collects many rows into ONE document (e.g.
@@ -875,9 +879,10 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   matrix already runs both mongo images (`.github/workflows/ci.yml` pre-pulls
   `mongo:7.0` + `mongo:8.0` and runs `classifier_mongo` + `integration_mongo`,
   wired in M1). The musl static build already includes the MongoDB engine: `bson`
-  is pure Rust and the `mongodb` driver is a dev-dependency only (it transitively
-  pulls the C `mongocrypt-sys`, absent from the `[[bin]]` release build), so the
-  static binary stays C-toolchain-free — the same posture the MySQL engine's
+  is pure Rust and the `mongodb` driver is a dev-dependency only (its optional C
+  `mongocrypt-sys` backend is not enabled under default features, and is absent
+  from the `[[bin]]` release build regardless), so the static binary stays
+  C-toolchain-free — the same posture the MySQL engine's
   `flate2`/`zlib-rs` pin achieves for `mysql_common`.
 
 **MongoDB parity project complete (M1–M6). dbshield now enforces read-only,
