@@ -288,7 +288,7 @@ view over the MongoDB wire protocol (`OP_MSG`):
 
 ```
 dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" \
-  --deny-table payments
+  --mask "users.email:redact" --deny-table payments
 ```
 
 Supported servers: **MongoDB 7.0+** (wire version 17+; below that, refused at
@@ -335,10 +335,28 @@ left untouched. `getMore` is excluded: the server rejects `maxTimeMS` on a
 getMore for a non-awaitData cursor, and every cursor here is non-awaitData
 (tailable cursors are rejected outright).
 
+**Field masking** (`--mask`) is name-based: a matching field is masked at any
+depth — top level, nested subdocuments, and inside arrays — in `find`,
+`aggregate`, and `listIndexes` replies, including every `getMore` continuation
+batch. A masked field's non-string values degrade to `null` (there's no text
+placeholder for a number/date/etc.). Masking resolves through **views** —
+a query against a known view masks its *source* collection's rules — and
+through **`$lookup`/`$graphLookup`/`$unionWith`**, which mask every
+referenced collection's rules across the whole joined document. `distinct` on
+a masked field is refused outright (it would return the field's raw values
+inline, with no reply document to mask). Because BSON replies carry no
+column provenance (unlike PostgreSQL's RowDescription OID/attnum or MySQL's
+`ColumnDefinition41` `org_name`), masking is inherently name-based: an
+aggregation stage that *renames or recomputes* a masked field into a new
+field name (e.g. `{$project: {x: "$ssn"}}` or `{$group: {_id: "$ssn"}}`) can
+surface it unmasked under the new name — a known limitation matching the
+careless-agent threat model, not a defense against deliberate pipeline-based
+extraction (see `DECISIONS.md`).
+
 Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
-verification) standalone. Column masking and the row-cap/cursor-accounting
-layer are not implemented yet (planned; see `DECISIONS.md`).
+verification) standalone. The row-cap/cursor-accounting layer is not
+implemented yet (planned as M5; see `DECISIONS.md`).
 
 ## Development
 
@@ -378,9 +396,13 @@ cancel.
   contrast, does resolve through views). See `DECISIONS.md`.
 - Masking is not applied inside binary `COPY` streams — `COPY` is blocked while
   masking is configured.
-- MongoDB has no column masking or row-cap/cursor-accounting layer yet
-  (deny-collections and maxTimeMS injection are implemented; see
-  [MongoDB](#mongodb)).
+- MongoDB has no row-cap/cursor-accounting layer yet (field masking,
+  deny-collections, and maxTimeMS injection are implemented; row caps are
+  planned as M5 — see [MongoDB](#mongodb)).
+- MongoDB field masking is name-based (BSON replies carry no column
+  provenance): an aggregation stage that renames or recomputes a masked
+  field's value into a new field name can surface it unmasked. See
+  [MongoDB](#mongodb) and `DECISIONS.md`.
 - One upstream connection per client connection (no pooling).
 
 ## License

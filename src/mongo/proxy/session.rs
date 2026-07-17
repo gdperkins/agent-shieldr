@@ -31,6 +31,15 @@ pub struct Session {
     /// against the db it was issued under and its kind, for reply-side
     /// deny-filtering and the getMore known-id policy.
     cursors: CursorRegistry,
+    /// Session-wide accumulator for the final `mask_summary` event — PG/MySQL
+    /// parity. Folded from each masked reply's per-field counts via
+    /// `MaskCounts::merge`.
+    mask_totals: documents::MaskCounts,
+    /// The masked-column audit entries for the reply currently being sent,
+    /// set by `masked_reply_frame` and consumed (`take`n) by the relay tail's
+    /// masked-frame arm so `audit_statement` can attach them to the single
+    /// per-command `statement` event (no separate masked event).
+    last_masked: Option<Vec<crate::audit::MaskedColumn>>,
 }
 
 /// Outcome fields for `audit_statement`, bundled to keep its argument count
@@ -46,6 +55,11 @@ struct RelayOutcome<'a> {
     reason: Option<String>,
     duration_ms: u64,
     forwarded: Option<&'a bson::Document>,
+    /// Masked-column tallies for this reply, when field masking rewrote it
+    /// (PG/MySQL parity: one `statement` event carries `masked`, rather than
+    /// a separate per-statement masked event). `None` on every non-masked
+    /// path.
+    masked: Option<Vec<crate::audit::MaskedColumn>>,
 }
 
 impl Session {
@@ -58,6 +72,8 @@ impl Session {
             shared,
             session_id: session_id.to_string(),
             cursors: CursorRegistry::default(),
+            mask_totals: documents::MaskCounts::default(),
+            last_masked: None,
         }
     }
 
@@ -69,7 +85,10 @@ impl Session {
         loop {
             let msg = match self.reader.next_message(self.max_len()).await? {
                 Some(m) => m,
-                None => return Ok(()), // clean disconnect
+                None => {
+                    self.emit_mask_summary();
+                    return Ok(()); // clean disconnect
+                }
             };
             match msg.op_code {
                 OP_QUERY => match parse_op_query_handshake(&msg)? {
@@ -148,6 +167,7 @@ impl Session {
                         reason: None,
                         duration_ms: 0,
                         forwarded: None,
+                        masked: None,
                     },
                 );
                 Ok(())
@@ -322,6 +342,7 @@ impl Session {
         match outbound {
             Some(frame) => {
                 self.writer.write_frame(&frame).await?;
+                let masked = self.last_masked.take();
                 self.audit_statement(
                     command,
                     db,
@@ -331,6 +352,7 @@ impl Session {
                         reason: None,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
+                        masked,
                     },
                 );
             }
@@ -345,6 +367,7 @@ impl Session {
                         reason: None,
                         duration_ms: started.elapsed().as_millis() as u64,
                         forwarded: rewrite.as_ref(),
+                        masked: None,
                     },
                 );
             }
@@ -620,35 +643,24 @@ impl Session {
                 }
             }
         }
-        self.emit_mask_audit(command, &counts);
+        if !counts.0.is_empty() {
+            self.mask_totals.merge(&counts);
+            self.last_masked = Some(masked_columns(&counts));
+        }
         Ok(Some(build_op_msg(0, request_id, &new_doc)))
     }
 
-    /// Emits a SEPARATE `masked` statement event carrying the per-field
-    /// counts as `AuditEvent.masked`, in addition to `relay`'s own
-    /// `audit_statement` event for the command itself. Intentional double
-    /// emission for this milestone; a later milestone reconciles the audit
-    /// shape into a single event.
-    fn emit_mask_audit(&self, command: &str, counts: &documents::MaskCounts) {
-        if counts.0.is_empty() {
+    /// Session-end aggregate, PG/MySQL parity: one event listing every
+    /// masked field and its total tallies across the whole session, emitted
+    /// once at clean disconnect.
+    fn emit_mask_summary(&self) {
+        if self.mask_totals.0.is_empty() {
             return;
         }
-        let masked: Vec<crate::audit::MaskedColumn> = counts
-            .0
-            .iter()
-            .map(|(field, c)| crate::audit::MaskedColumn {
-                column: field.clone(),
-                strategy: if c.degraded > 0 && c.masked == 0 {
-                    format!("{} (degraded_to_null: non-string)", c.strategy)
-                } else {
-                    c.strategy.to_string()
-                },
-                fields: c.masked + c.degraded,
-            })
-            .collect();
-        let mut ev = AuditEvent::base(&self.session_id, "statement");
+        let mut masked = masked_columns(&self.mask_totals);
+        masked.sort_by(|a, b| a.column.cmp(&b.column));
+        let mut ev = AuditEvent::base(&self.session_id, "mask_summary");
         ev.engine = Some("mongodb".into());
-        ev.kind = Some(command.to_string());
         ev.masked = Some(masked);
         self.shared.audit.emit(ev);
     }
@@ -737,6 +749,7 @@ impl Session {
         ev.decision = Some(outcome.decision.to_string());
         ev.reason = outcome.reason;
         ev.duration_ms = Some(outcome.duration_ms);
+        ev.masked = outcome.masked;
         self.shared.audit.emit(ev);
     }
 
@@ -753,6 +766,30 @@ fn is_legacy(doc: &bson::Document) -> bool {
         crate::mongo::wire::command_name(doc),
         Some("isMaster") | Some("ismaster")
     )
+}
+
+/// Converts per-field mask tallies into audit entries. A field whose only
+/// activity was degradation (non-string values forced to null, no string
+/// ever matched) gets the `degraded_to_null` suffix; otherwise the strategy
+/// name alone. `fields` is the total count of values touched (masked +
+/// degraded). Shared by the per-statement `masked` event
+/// (`masked_reply_frame`) and the session-end `mask_summary`
+/// (`emit_mask_summary`) so both report identical wording for the same
+/// tallies.
+fn masked_columns(counts: &documents::MaskCounts) -> Vec<crate::audit::MaskedColumn> {
+    counts
+        .0
+        .iter()
+        .map(|(field, c)| crate::audit::MaskedColumn {
+            column: field.clone(),
+            strategy: if c.degraded > 0 && c.masked == 0 {
+                format!("{} (degraded_to_null: non-string)", c.strategy)
+            } else {
+                c.strategy.to_string()
+            },
+            fields: c.masked + c.degraded,
+        })
+        .collect()
 }
 
 /// The SQL-text analog: command + namespace + the command document as
@@ -1400,5 +1437,82 @@ mod tests {
                 .is_none(),
             "an untracked cursor's getMore must forward verbatim (Ok(None))"
         );
+    }
+
+    #[tokio::test]
+    async fn masked_reply_yields_one_statement_event_and_a_session_end_summary() {
+        // Audit parity (Task 7): masking a reply must NOT emit its own audit
+        // event. It only populates `last_masked` + `mask_totals`, which
+        // `audit_statement` folds into the SAME `statement` event `relay`
+        // already emits for the command, and `emit_mask_summary` rolls up at
+        // session end. Proves the old double-emission (a separate `masked`
+        // statement event per masked reply) is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = crate::audit::spawn_writer(&path).await.unwrap();
+        let shared = test_shared_with_masks(audit.clone(), vec!["users.email:redact".into()]);
+        let mut session = Session::new(
+            Box::new(tokio::io::duplex(1 << 16).0) as crate::net::BoxedStream,
+            shared,
+            "s-audit-mask",
+        );
+        let reply_doc = doc! {
+            "cursor": {"id": 0i64, "ns": "app.users",
+                       "firstBatch": [{"_id": 1i32, "email": "a@b.com"}]},
+            "ok": 1.0,
+        };
+        let reply = message_from(build_op_msg(0, 7, &reply_doc));
+        session
+            .masked_reply_frame("find", "app", &doc! {"find": "users"}, 7, &reply)
+            .expect("mask ok")
+            .expect("a rewritten frame");
+        // No event emitted yet by masked_reply_frame itself.
+        let masked = session.last_masked.take();
+        assert!(
+            masked.is_some(),
+            "masked columns staged for audit_statement"
+        );
+        session.audit_statement(
+            "find",
+            "app",
+            &doc! {"find": "users"},
+            RelayOutcome {
+                decision: "allowed",
+                reason: None,
+                duration_ms: 0,
+                forwarded: None,
+                masked,
+            },
+        );
+        session.emit_mask_summary();
+        audit.flush().await;
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<crate::audit::AuditEvent> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let statements: Vec<_> = events.iter().filter(|e| e.event == "statement").collect();
+        assert_eq!(
+            statements.len(),
+            1,
+            "exactly one statement event per relayed command — no separate masked event"
+        );
+        let masked = statements[0]
+            .masked
+            .as_ref()
+            .expect("masked columns recorded on the statement event");
+        assert_eq!(masked[0].column, "email");
+        assert_eq!(masked[0].strategy, "redact");
+        assert_eq!(masked[0].fields, 1);
+
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == "mask_summary")
+            .collect();
+        assert_eq!(summaries.len(), 1, "one session-end mask_summary");
+        let summary_masked = summaries[0].masked.as_ref().expect("mask_summary columns");
+        assert_eq!(summary_masked[0].column, "email");
+        assert_eq!(summary_masked[0].fields, 1);
     }
 }

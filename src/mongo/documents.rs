@@ -303,6 +303,19 @@ impl MaskCounts {
             e.masked += 1;
         }
     }
+
+    /// Folds another set of per-field counts into this one (session-wide
+    /// accumulation for the `mask_summary` audit event). Mirrors MySQL's
+    /// `note_masked`: adds each field's `masked`/`degraded` tallies,
+    /// creating the entry if absent, and keeps the strategy name.
+    pub fn merge(&mut self, other: &MaskCounts) {
+        for (field, c) in other.0.iter() {
+            let e = self.0.entry(field.clone()).or_default();
+            e.strategy = c.strategy;
+            e.masked += c.masked;
+            e.degraded += c.degraded;
+        }
+    }
 }
 
 /// Masks matching fields in `doc` in place, recursing into subdocuments and
