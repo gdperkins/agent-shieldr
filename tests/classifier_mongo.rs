@@ -6,8 +6,10 @@ use dbshield::mongo::classify::{classify, Verdict};
 use dbshield::rules::DenyTable;
 use std::time::Duration;
 
+const CAP: i64 = 1000;
+
 fn classify_t(d: &bson::Document) -> Verdict {
-    classify(d, &[], Duration::from_secs(15))
+    classify(d, &[], Duration::from_secs(15), CAP)
 }
 
 fn relayed(d: bson::Document) {
@@ -233,7 +235,7 @@ fn javascript_escape_hatches_rejected_at_any_depth() {
 }
 
 fn classify_deny(d: &bson::Document, deny: &[DenyTable]) -> Verdict {
-    classify(d, deny, std::time::Duration::from_secs(15))
+    classify(d, deny, std::time::Duration::from_secs(15), CAP)
 }
 fn relayed_deny(d: bson::Document, deny: &[DenyTable]) {
     match classify_deny(&d, deny) {
@@ -324,7 +326,12 @@ fn transaction_and_tailable_surfaces_rejected() {
 }
 
 fn allow_rewrite(d: &bson::Document, timeout_ms: i64) -> Option<bson::Document> {
-    match classify(d, &[], std::time::Duration::from_millis(timeout_ms as u64)) {
+    match classify(
+        d,
+        &[],
+        std::time::Duration::from_millis(timeout_ms as u64),
+        CAP,
+    ) {
         Verdict::AllowRelay { rewrite, .. } => rewrite,
         other => panic!("expected allow for {d:?}, got {other:?}"),
     }
@@ -371,6 +378,7 @@ fn max_time_ms_injected_on_reads() {
         &doc! {"find": "users", "maxTimeMS": 500i64, "$db": "app"},
         &[],
         std::time::Duration::from_millis(15000),
+        CAP,
     ) {
         Verdict::AllowRelay { rewrite, .. } => {
             if let Some(rw) = rewrite {
@@ -398,9 +406,182 @@ fn max_time_ms_not_injected_where_unsupported() {
         doc! {"killCursors": "users", "cursors": [1i64], "$db": "app"},
         doc! {"getMore": 42i64, "collection": "users", "$db": "app"},
     ] {
-        match classify(&d, &[], std::time::Duration::from_millis(15000)) {
+        match classify(&d, &[], std::time::Duration::from_millis(15000), CAP) {
             Verdict::AllowRelay { rewrite, .. } => {
                 assert!(rewrite.is_none(), "{d:?} must not be rewritten")
+            }
+            other => panic!("expected allow for {d:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn m5_limit_injected_on_unbounded_find() {
+    // A find with no client limit gets `limit: max_rows` injected, alongside
+    // the maxTimeMS bound — both request-side rewrites compose.
+    let rw = allow_rewrite(&doc! {"find": "users", "filter": {}, "$db": "app"}, 15000)
+        .expect("rewrite (limit injected)");
+    assert_eq!(rw.get_i64("limit").unwrap(), CAP);
+    assert!(rw.contains_key("maxTimeMS"), "maxTimeMS still injected too");
+    assert_eq!(
+        rw.keys().next().unwrap(),
+        "find",
+        "command name stays first"
+    );
+}
+
+#[test]
+fn m5_find_with_client_limit_left_untouched() {
+    // An existing client `limit` (any value) is left for the runtime layer to
+    // enforce — Layer A does not touch it. (maxTimeMS may still rewrite.)
+    match classify(
+        &doc! {"find": "users", "limit": 5000i64, "$db": "app"},
+        &[],
+        std::time::Duration::from_millis(15000),
+        CAP,
+    ) {
+        Verdict::AllowRelay { rewrite, .. } => {
+            // maxTimeMS is injected, but the client limit is preserved verbatim.
+            let rw = rewrite.expect("maxTimeMS rewrite");
+            assert_eq!(rw.get_i64("limit").unwrap(), 5000, "client limit untouched");
+        }
+        other => panic!("expected allow, got {other:?}"),
+    }
+}
+
+#[test]
+fn m5_find_limit_zero_is_capped() {
+    // MongoDB `limit: 0` == no limit == unbounded → the cap must be injected,
+    // overwriting the 0.
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "filter": {}, "limit": 0i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (limit injected over limit:0)");
+    assert_eq!(
+        rw.get_i64("limit").unwrap(),
+        CAP,
+        "limit:0 (unbounded) capped at max_rows"
+    );
+}
+
+#[test]
+fn m5_find_negative_limit_is_capped() {
+    // A negative client limit is not a valid bound → cap injected (fail closed).
+    let rw = allow_rewrite(
+        &doc! {"find": "users", "filter": {}, "limit": -5i64, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (limit injected over a negative limit)");
+    assert_eq!(
+        rw.get_i64("limit").unwrap(),
+        CAP,
+        "negative limit capped at max_rows"
+    );
+}
+
+#[test]
+fn m5_limit_appended_to_unbounded_aggregate() {
+    // An aggregate with no trailing bounded $limit gets one appended.
+    let rw = allow_rewrite(
+        &doc! {"aggregate": "users", "pipeline": [{"$match": {}}], "cursor": {}, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (\\$limit appended)");
+    let pipeline = rw.get_array("pipeline").unwrap();
+    let last = pipeline.last().unwrap().as_document().unwrap();
+    assert_eq!(
+        last.get_i64("$limit").unwrap(),
+        CAP,
+        "trailing $limit at the cap"
+    );
+    assert!(rw.contains_key("maxTimeMS"));
+    assert_eq!(
+        rw.keys().next().unwrap(),
+        "aggregate",
+        "command name stays first"
+    );
+}
+
+#[test]
+fn m5_aggregate_already_bounded_is_left_untouched() {
+    // A pipeline already ending in a $limit at or under the cap is not
+    // re-bounded by Layer A (only maxTimeMS may rewrite, and the pipeline is
+    // preserved verbatim).
+    let d = doc! {
+        "aggregate": "users",
+        "pipeline": [{"$match": {}}, {"$limit": 10i64}],
+        "cursor": {},
+        "$db": "app",
+    };
+    match classify(&d, &[], std::time::Duration::from_millis(15000), CAP) {
+        Verdict::AllowRelay { rewrite, .. } => {
+            let rw = rewrite.expect("maxTimeMS rewrite");
+            let pipeline = rw.get_array("pipeline").unwrap();
+            assert_eq!(
+                pipeline.len(),
+                2,
+                "no $limit appended to an already-bounded pipeline"
+            );
+            assert_eq!(
+                pipeline
+                    .last()
+                    .unwrap()
+                    .as_document()
+                    .unwrap()
+                    .get_i64("$limit")
+                    .unwrap(),
+                10
+            );
+        }
+        other => panic!("expected allow, got {other:?}"),
+    }
+}
+
+#[test]
+fn m5_aggregate_over_cap_limit_gets_bounded() {
+    // A trailing $limit ABOVE the cap does NOT count as bounded — a cap-level
+    // $limit is appended so the effective output is capped.
+    let rw = allow_rewrite(
+        &doc! {"aggregate": "users", "pipeline": [{"$limit": 100000i64}], "cursor": {}, "$db": "app"},
+        15000,
+    )
+    .expect("rewrite (\\$limit appended over an above-cap limit)");
+    let pipeline = rw.get_array("pipeline").unwrap();
+    assert_eq!(
+        pipeline.len(),
+        2,
+        "cap-level $limit appended after the above-cap one"
+    );
+    assert_eq!(
+        pipeline
+            .last()
+            .unwrap()
+            .as_document()
+            .unwrap()
+            .get_i64("$limit")
+            .unwrap(),
+        CAP
+    );
+}
+
+#[test]
+fn m5_limit_not_injected_on_getmore_count_distinct() {
+    // Only find/aggregate are limit-injected. getMore/count/distinct are not
+    // (getMore continues an already-bounded cursor; count/distinct are inline).
+    for d in [
+        doc! {"getMore": 42i64, "collection": "users", "$db": "app"},
+        doc! {"count": "users", "$db": "app"},
+        doc! {"distinct": "users", "key": "country", "$db": "app"},
+    ] {
+        match classify(&d, &[], std::time::Duration::from_millis(15000), CAP) {
+            Verdict::AllowRelay { rewrite, .. } => {
+                if let Some(rw) = rewrite {
+                    assert!(
+                        !rw.contains_key("limit"),
+                        "{d:?} must not be limit-injected"
+                    );
+                }
             }
             other => panic!("expected allow for {d:?}, got {other:?}"),
         }

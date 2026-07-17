@@ -69,11 +69,91 @@ fn inject_max_time_ms(doc: &Document, canonical: &str, timeout: Duration) -> Opt
     }
 }
 
-/// Allow with maxTimeMS injection applied.
-fn allow_bounded(doc: &Document, canonical: &'static str, timeout: Duration) -> Verdict {
+/// Allow with the composed request-side rewrites applied: maxTimeMS injection
+/// (M2) first, then result-cap limit injection (M5) layered ON TOP of its
+/// output, so a find/aggregate needing both carries both — neither clobbers
+/// the other. Non-find/aggregate commands get only the maxTimeMS behavior.
+fn allow_capped(
+    doc: &Document,
+    canonical: &'static str,
+    timeout: Duration,
+    max_rows: i64,
+) -> Verdict {
+    let timed = inject_max_time_ms(doc, canonical, timeout);
+    let base = timed.as_ref().unwrap_or(doc);
+    let capped = inject_limit(base, canonical, max_rows);
+    // `capped` (if Some) already carries the maxTimeMS injection because it was
+    // built from `base`; otherwise fall back to the maxTimeMS-only rewrite.
+    let rewrite = capped.or(timed);
     Verdict::AllowRelay {
         command: canonical,
-        rewrite: inject_max_time_ms(doc, canonical, timeout),
+        rewrite,
+    }
+}
+
+/// Injects a result-cap limit into an unbounded read. Returns Some(new_doc)
+/// when a limit/$limit was added, None otherwise. Only find and aggregate are
+/// capped this way; an existing client bound is left for the runtime layer.
+fn inject_limit(doc: &Document, canonical: &str, max_rows: i64) -> Option<Document> {
+    match canonical {
+        "find" => {
+            // A client `limit` bounds the read ONLY when positive; MongoDB treats
+            // `limit: 0` (and, defensively, a negative/malformed value) as UNLIMITED,
+            // so those get the cap injected. A positive client limit is left for the
+            // runtime layer (Layer B) to enforce. Mirrors pipeline_bounded_at_or_under
+            // + inject_max_time_ms's `> 0` convention.
+            let client_bounded = doc
+                .get("limit")
+                .and_then(bson_to_i64)
+                .is_some_and(|n| n > 0);
+            if client_bounded {
+                return None;
+            }
+            let mut new = doc.clone();
+            new.insert("limit", max_rows);
+            Some(new)
+        }
+        "aggregate" => {
+            let pipeline = doc.get_array("pipeline").ok()?;
+            if pipeline_bounded_at_or_under(pipeline, max_rows) {
+                return None;
+            }
+            let mut new_pipeline = pipeline.clone();
+            new_pipeline.push(bson::bson!({ "$limit": max_rows }));
+            let mut new = doc.clone();
+            new.insert("pipeline", new_pipeline);
+            Some(new)
+        }
+        _ => None,
+    }
+}
+
+/// True iff the pipeline's LAST stage is `{$limit: n}` with `0 < n <= max_rows`
+/// — the output is already bounded at or under the cap, so no rewrite is
+/// needed. Only a trailing $limit bounds the final document count (an earlier
+/// $limit can be re-expanded by a later $unwind/$lookup), so only the last
+/// stage is inspected.
+fn pipeline_bounded_at_or_under(pipeline: &[Bson], max_rows: i64) -> bool {
+    match pipeline.last().and_then(Bson::as_document) {
+        Some(stage) if stage.len() == 1 => match stage.get("$limit") {
+            Some(v) => bson_to_i64(v)
+                .map(|n| n > 0 && n <= max_rows)
+                .unwrap_or(false),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// A BSON numeric as i64 (int32/int64, or a whole-valued double). None for a
+/// non-numeric or fractional value — such a `$limit` is malformed and treated
+/// as "not bounded" so the cap is applied anyway (fail closed).
+fn bson_to_i64(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(n) => Some(*n as i64),
+        Bson::Int64(n) => Some(*n),
+        Bson::Double(f) if f.fract() == 0.0 => Some(*f as i64),
+        _ => None,
     }
 }
 
@@ -119,10 +199,11 @@ pub const MAX_TIME_MS_COMMANDS: &[&str] = &[
     "explain",
 ];
 
-pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration, max_rows: i64) -> Verdict {
     // `timeout` is consumed by classify_explain's recursion and by maxTimeMS
     // injection (Task 5); `deny` gates target/join-ref rejection below and is
-    // also threaded into classify_explain's recursive call.
+    // also threaded into classify_explain's recursive call. `max_rows` is the
+    // result-cap threaded into allow_capped's limit/$limit injection (M5).
     let Some(name) = command_name(doc) else {
         return reject("(empty)", "empty command document");
     };
@@ -146,7 +227,7 @@ pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdic
         return reject(name, reason);
     }
     if name == "explain" {
-        return classify_explain(doc, deny, timeout);
+        return classify_explain(doc, deny, timeout, max_rows);
     }
     if name == "aggregate" {
         let pipeline = match doc.get_array("pipeline") {
@@ -156,10 +237,10 @@ pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdic
         if let Some(reason) = pipeline_disallowed(pipeline, db, deny) {
             return reject(name, reason);
         }
-        return allow_bounded(doc, "aggregate", timeout);
+        return allow_capped(doc, "aggregate", timeout, max_rows);
     }
     match RELAY.iter().find(|(n, _)| *n == name) {
-        Some((_, canonical)) => allow_bounded(doc, canonical, timeout),
+        Some((_, canonical)) => allow_capped(doc, canonical, timeout, max_rows),
         None => reject(
             name,
             format!("command {name:?} is not permitted (read/metadata commands only)"),
@@ -172,7 +253,12 @@ pub fn classify(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdic
 /// classified as if top-level. explain never executes a write, but a
 /// deny-listed target or a write inner command is rejected for defense +
 /// information-hiding parity with the SQL engines' plain-EXPLAIN policy.
-fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Verdict {
+fn classify_explain(
+    doc: &Document,
+    deny: &[DenyTable],
+    timeout: Duration,
+    max_rows: i64,
+) -> Verdict {
     let Some(inner) = doc.get_document("explain").ok() else {
         return reject("explain", "explain requires an inner command document");
     };
@@ -189,8 +275,8 @@ fn classify_explain(doc: &Document, deny: &[DenyTable], timeout: Duration) -> Ve
             if let Ok(db) = doc.get_str("$db") {
                 inner_with_db.insert("$db", db);
             }
-            match classify(&inner_with_db, deny, timeout) {
-                Verdict::AllowRelay { .. } => allow_bounded(doc, "explain", timeout),
+            match classify(&inner_with_db, deny, timeout, max_rows) {
+                Verdict::AllowRelay { .. } => allow_capped(doc, "explain", timeout, max_rows),
                 Verdict::Reject { reason, .. } => reject(
                     "explain",
                     format!("explain inner command rejected: {reason}"),

@@ -51,6 +51,23 @@ pub fn filter_collections_batch(
     Some(new_reply)
 }
 
+/// Truncates a find/aggregate/getMore reply's result batch (whichever of
+/// `cursor.firstBatch`/`cursor.nextBatch` is present) to `keep` documents and
+/// forces `cursor.id` to 0 so the client sees an exhausted cursor and stops
+/// paging. The real upstream cursor is canceled separately (session-side
+/// killCursors). Only ever called on an overflowing batch — the documented
+/// streaming exception (cap arm).
+pub fn truncate_batch_and_close(reply_doc: &mut Document, keep: u64) {
+    if let Ok(cursor) = reply_doc.get_document_mut("cursor") {
+        for key in ["firstBatch", "nextBatch"] {
+            if let Ok(batch) = cursor.get_array_mut(key) {
+                batch.truncate(keep as usize);
+            }
+        }
+        cursor.insert("id", 0i64);
+    }
+}
+
 /// Reads `cursor.id` from a listCollections/getMore reply: 0 if the cursor is
 /// exhausted, absent, or the reply has no cursor field. Used to decide
 /// whether to register a new listCollections cursor for getMore tracking, or
@@ -84,6 +101,31 @@ pub fn extract_ns(reply: &Message) -> Option<(String, String)> {
     let ns = cursor.get("ns").ok().flatten()?.as_str()?;
     let (db, coll) = ns.split_once('.')?;
     Some((db.to_string(), coll.to_string()))
+}
+
+/// The reply's result-batch length (`cursor.firstBatch` or `cursor.nextBatch`),
+/// read WITHOUT materializing the documents — a zero-copy `RawDocument` scan,
+/// iterating the `RawArray` to count elements (each yields a borrowed
+/// `RawBsonRef`, no allocation). `None` for an inline reply (no cursor batch),
+/// an unparseable body, or a non-array batch. Iteration stops at the first
+/// malformed element (fail-safe: never panics on a hostile reply).
+pub fn count_batch(reply: &Message) -> Option<u64> {
+    let doc_bytes = op_msg_kind0_slice(reply)?;
+    let raw = bson::RawDocument::from_bytes(doc_bytes).ok()?;
+    let cursor = raw.get("cursor").ok().flatten()?.as_document()?;
+    let batch = match cursor.get("firstBatch").ok().flatten() {
+        Some(b) => b,
+        None => cursor.get("nextBatch").ok().flatten()?,
+    };
+    let arr = batch.as_array()?;
+    let mut n: u64 = 0;
+    for item in arr {
+        if item.is_err() {
+            break;
+        }
+        n += 1;
+    }
+    Some(n)
 }
 
 /// The masking plan for a `(db, collection)` reply, catalog-aware:
@@ -578,6 +620,29 @@ mod tests {
     }
 
     #[test]
+    fn truncate_batch_and_close_drops_docs_and_zeroes_id() {
+        let mut d = doc! {
+            "cursor": {"id": 42i64, "ns": "app.users",
+                       "firstBatch": [{"x": 0}, {"x": 1}, {"x": 2}, {"x": 3}, {"x": 4}]},
+            "ok": 1.0,
+        };
+        truncate_batch_and_close(&mut d, 2);
+        let cursor = d.get_document("cursor").unwrap();
+        assert_eq!(cursor.get_array("firstBatch").unwrap().len(), 2);
+        assert_eq!(cursor.get_i64("id").unwrap(), 0, "client cursor closed");
+
+        // nextBatch variant, keep 0.
+        let mut g = doc! {
+            "cursor": {"id": 42i64, "ns": "app.users", "nextBatch": [{"x": 0}, {"x": 1}]},
+            "ok": 1.0,
+        };
+        truncate_batch_and_close(&mut g, 0);
+        let cursor = g.get_document("cursor").unwrap();
+        assert!(cursor.get_array("nextBatch").unwrap().is_empty());
+        assert_eq!(cursor.get_i64("id").unwrap(), 0);
+    }
+
+    #[test]
     fn extract_cursor_id_reads_without_materializing_batch() {
         // A find reply: cursor.id nonzero, firstBatch present.
         let reply = doc! {
@@ -658,6 +723,28 @@ mod tests {
         // opCode lives at bytes [12..16].
         frame[12..16].copy_from_slice(&crate::mongo::wire::OP_REPLY.to_le_bytes());
         assert_eq!(extract_cursor_id(&msg(frame.into())), None);
+    }
+
+    #[test]
+    fn count_batch_counts_first_and_next_batch_zero_copy() {
+        let find = doc! {
+            "cursor": {"id": 7i64, "ns": "app.users",
+                       "firstBatch": [{"x": 1}, {"x": 2}, {"x": 3}]},
+            "ok": 1.0,
+        };
+        assert_eq!(count_batch(&msg(build_op_msg(1, 0, &find))), Some(3));
+        let getmore = doc! {
+            "cursor": {"id": 7i64, "ns": "app.users", "nextBatch": [{"x": 1}, {"x": 2}]},
+            "ok": 1.0,
+        };
+        assert_eq!(count_batch(&msg(build_op_msg(1, 0, &getmore))), Some(2));
+        let empty = doc! {"cursor": {"id": 0i64, "ns": "app.users", "nextBatch": []}, "ok": 1.0};
+        assert_eq!(count_batch(&msg(build_op_msg(1, 0, &empty))), Some(0));
+        // Inline reply (no cursor) → None.
+        assert_eq!(
+            count_batch(&msg(build_op_msg(1, 0, &doc! {"n": 5i32, "ok": 1.0}))),
+            None
+        );
     }
 
     #[test]

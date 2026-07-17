@@ -428,10 +428,6 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         bail!("--allow-copy-to is a PostgreSQL-only flag");
     }
 
-    if engine == Engine::MongoDb {
-        tracing::warn!("MongoDB engine: result caps are not enforced yet (spec milestone M5)");
-    }
-
     Ok(Settings {
         engine,
         upstream,
@@ -1206,5 +1202,20 @@ mod tests {
         assert_eq!(settings.engine, Engine::MongoDb);
         assert_eq!(settings.masks.len(), 1);
         assert_eq!(settings.masks[0].column, "email");
+    }
+
+    #[test]
+    fn mongo_max_rows_resolves_and_no_longer_warns() {
+        // M5 enforces --max-rows for MongoDB (Layer A + Layer B). This guards
+        // that the configured cap reaches Settings for a mongodb:// upstream;
+        // the stale "result caps not enforced (M5)" warn is removed in resolve().
+        let mut args = RunArgs {
+            upstream: Some("mongodb://u:p@h/app".into()),
+            ..RunArgs::default()
+        };
+        args.max_rows = Some(25);
+        let settings = resolve(&args).expect("mongodb resolves with a row cap");
+        assert_eq!(settings.engine, Engine::MongoDb);
+        assert_eq!(settings.max_rows, 25);
     }
 }
