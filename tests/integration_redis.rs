@@ -4,9 +4,16 @@
 //! layer 1, the upstream ACL user (layer 2) refuses writes on its own, the
 //! privileged-user preflight bails, HELLO 3 is downgraded, and the audit trail
 //! records connect/statement/rejected events.
+//!
+//! M5 (masking) tests live at the bottom of this file: field/whole-value
+//! masking end to end against a real server, HVALS over-mask, cap+mask
+//! composition, the audit `masked` tally, and a probe pinning the documented
+//! (Task 13 review) inertness of hash-field rules on stream (`Values`-shape)
+//! replies.
 
 use dbshield::audit::AuditEvent;
 use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
+use dbshield::redis::masks::RedisMaskRule;
 use dbshield::{audit, redis as redis_engine};
 use redis::AsyncCommands;
 use std::net::SocketAddr;
@@ -17,6 +24,11 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
 
 const TAGS: &[&str] = &["7-alpine", "8-alpine"];
+
+/// The M5 mask rule set shared by most masking tests: an `email` field rule
+/// and a `partial` field rule on `user:*` hashes, plus a whole-value
+/// `redact` rule on `session:*` keys.
+const BASE_MASKS: &str = "user:*.email:email,user:*.ssn:partial,session:*:redact";
 
 /// The read-only proxy user recipe (preflight's `READ_ONLY_ACL_RECIPE`, minus
 /// the `ACL SETUSER shield_ro` prefix and with the real password). Fed to the
@@ -674,5 +686,303 @@ async fn scan_budget_zeroes_cursor() {
             root_keys.len() > 100,
             "control: root scan should see the full (>100-key) keyspace (tag {tag})"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M5: masking, live against a real server.
+// ---------------------------------------------------------------------------
+
+/// Shape-checks an `email` strategy result — 8 lowercase hex chars followed
+/// by `@masked.local`. Deliberately does not check the hash's exact value
+/// (it is content-derived and varies per input); only the shape is pinned,
+/// per the M5 brief.
+fn is_email_masked(s: &str) -> bool {
+    match s.strip_suffix("@masked.local") {
+        Some(prefix) => {
+            prefix.len() == 8
+                && prefix
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        None => false,
+    }
+}
+
+/// Recursively collects every bulk-string leaf's UTF-8 (lossy) text from a raw
+/// `redis::Value` tree. Used by the stream probe below instead of the crate's
+/// typed `StreamRangeReply`/`xrange` helpers, which require the `streams`
+/// cargo feature (not enabled here — `Cargo.toml` only turns on `tokio-comp`)
+/// and, in the pinned `redis` 1.4.1, parse a stream entry's field map from the
+/// wrong array slot. Raw `redis::cmd("XRANGE"/"XADD")` sidesteps both issues
+/// and is also the more faithful "what did the wire actually carry" check for
+/// a masking probe.
+fn collect_bulk_strings(v: &redis::Value, out: &mut Vec<String>) {
+    match v {
+        redis::Value::BulkString(b) => out.push(String::from_utf8_lossy(b).into_owned()),
+        redis::Value::Array(items) | redis::Value::Set(items) => {
+            for item in items {
+                collect_bulk_strings(item, out);
+            }
+        }
+        redis::Value::Map(pairs) => {
+            for (k, val) in pairs {
+                collect_bulk_strings(k, out);
+                collect_bulk_strings(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Hash-field masking: `HGETALL`/`HGET`/`HMGET` over `user:1` mask `email`
+/// (shape-checked — the hash varies per value) and `ssn` (deterministic
+/// `partial` output given the fixed seed), while `name` is untouched — no
+/// rule targets it and there is no whole-value rule on `user:*`.
+#[tokio::test]
+async fn hash_field_masking() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list(BASE_MASKS).unwrap();
+        })
+        .await;
+        let mut c = through_proxy(&env).await;
+
+        let map: std::collections::HashMap<String, String> = c.hgetall("user:1").await.unwrap();
+        assert_eq!(map.len(), 3, "tag {tag}: {map:?}");
+        assert_eq!(
+            map.get("name").map(String::as_str),
+            Some("Ada"),
+            "name must be untouched (tag {tag})"
+        );
+        let email = map.get("email").expect("email field present");
+        assert!(
+            is_email_masked(email),
+            "email not shaped as masked: {email} (tag {tag})"
+        );
+        let ssn = map.get("ssn").expect("ssn field present");
+        // "123-45-6789" is 11 chars: 7 stars + the last 4 ("6789").
+        assert_eq!(ssn, "*******6789", "tag {tag}");
+
+        let hget_email: String = c.hget("user:1", "email").await.unwrap();
+        assert!(is_email_masked(&hget_email), "tag {tag}: {hget_email}");
+
+        let hmget: Vec<String> = c.hmget("user:1", &["name", "email"]).await.unwrap();
+        assert_eq!(hmget.len(), 2, "tag {tag}: {hmget:?}");
+        assert_eq!(hmget[0], "Ada", "HMGET position 0 (name) tag {tag}");
+        assert!(
+            is_email_masked(&hmget[1]),
+            "HMGET position 1 (email) not masked: {} (tag {tag})",
+            hmget[1]
+        );
+    }
+}
+
+/// Whole-value masking: `GET`/`MGET` over `session:*` keys are fully
+/// redacted, and `MGET`'s positional mapping survives — the untouched
+/// `greeting` key stays plaintext at its own position.
+#[tokio::test]
+async fn whole_value_masking() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list(BASE_MASKS).unwrap();
+        })
+        .await;
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let _: () = root.set("session:tok1", "opaque-token").await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let v: String = c.get("session:tok1").await.unwrap();
+        assert_eq!(v, "[MASKED]", "tag {tag}");
+
+        let mget: Vec<Option<String>> = c.mget(&["greeting", "session:tok1"]).await.unwrap();
+        assert_eq!(
+            mget,
+            vec![Some("hello".to_string()), Some("[MASKED]".to_string())],
+            "MGET positional integrity (tag {tag})"
+        );
+    }
+}
+
+/// `HVALS` fail-closed over-mask: with no whole-value rule on `user:*` but
+/// two field rules (`email`, `ssn`), every value comes back masked —
+/// including `name`, which has no rule of its own — because an `HVALS` reply
+/// carries no field names to attribute a value to.
+#[tokio::test]
+async fn hvals_overmask() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list(BASE_MASKS).unwrap();
+        })
+        .await;
+        let mut c = through_proxy(&env).await;
+
+        let vals: Vec<String> = c.hvals("user:1").await.unwrap();
+        assert_eq!(vals.len(), 3, "tag {tag}: {vals:?}");
+        for v in &vals {
+            assert_ne!(v, "Ada", "plaintext name leaked via HVALS (tag {tag})");
+            assert_ne!(v, "a@x.com", "plaintext email leaked via HVALS (tag {tag})");
+            assert_ne!(
+                v, "123-45-6789",
+                "plaintext ssn leaked via HVALS (tag {tag})"
+            );
+        }
+    }
+}
+
+/// Cap + mask composition: a 300-element list under a `session:*`-matching
+/// key is both capped to `max_rows` (Layer A clamps the open-ended `LRANGE
+/// 0 -1` to `0 99` before relaying) AND every surviving element is masked —
+/// proving the two mechanisms compose in one pass rather than one silently
+/// undoing the other.
+#[tokio::test]
+async fn masking_survives_caps() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list(BASE_MASKS).unwrap();
+        })
+        .await;
+
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let vals: Vec<String> = (0..300).map(|i| format!("v{i}")).collect();
+        let _: () = root.rpush("session:biglist", vals).await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let got: Vec<String> = c.lrange("session:biglist", 0, -1).await.unwrap();
+        assert_eq!(
+            got.len(),
+            100,
+            "max_rows cap must apply to the masked reply (tag {tag}): got {} elements",
+            got.len()
+        );
+        assert!(
+            got.iter().all(|v| v == "[MASKED]"),
+            "every capped element must also be masked (tag {tag}): {got:?}"
+        );
+    }
+}
+
+/// Audit tally: the `HGETALL` statement event carries `masked` entries keyed
+/// by rule label (`key_glob.field`), one per matching field, each counting
+/// the single value it masked in this 3-field hash.
+#[tokio::test]
+async fn mask_audit_tally() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list(BASE_MASKS).unwrap();
+        })
+        .await;
+        let mut c = through_proxy(&env).await;
+
+        let _: std::collections::HashMap<String, String> = c.hgetall("user:1").await.unwrap();
+
+        let events = read_audit(&env).await;
+        let stmt = events
+            .iter()
+            .find(|e| e.event == "statement" && e.kind.as_deref() == Some("hgetall"))
+            .unwrap_or_else(|| panic!("missing hgetall statement event (tag {tag}): {events:?}"));
+        let masked = stmt
+            .masked
+            .as_ref()
+            .unwrap_or_else(|| panic!("hgetall statement missing masked tallies (tag {tag})"));
+
+        let email_col = masked
+            .iter()
+            .find(|m| m.column == "user:*.email")
+            .unwrap_or_else(|| panic!("missing user:*.email tally (tag {tag}): {masked:?}"));
+        assert_eq!(email_col.fields, 1, "tag {tag}: {masked:?}");
+
+        let ssn_col = masked
+            .iter()
+            .find(|m| m.column == "user:*.ssn")
+            .unwrap_or_else(|| panic!("missing user:*.ssn tally (tag {tag}): {masked:?}"));
+        assert_eq!(ssn_col.fields, 1, "tag {tag}: {masked:?}");
+    }
+}
+
+/// Reviewer-mandated probe (Task 13 self-review): a hash-FIELD rule on a
+/// stream key is inert on `XRANGE` — its reply shape is `Values` (a flat
+/// array of `[id, [field, value, …]]` entries), and `mask_element`'s
+/// `Values` arm only ever consults a key's WHOLE-value rule, never its field
+/// rules (there is no per-field attribution for a stream entry's flattened
+/// field/value list). This test PINS that documented behavior rather than
+/// treating it as a bug: part 1 proves the field rule does nothing (the
+/// seeded plaintext survives); part 2 proves a whole-value rule on the same
+/// glob DOES mask the entry (over-masking the id/field names along with it
+/// is acceptable — only the absence of the plaintext value is asserted).
+#[tokio::test]
+async fn stream_field_rule_inert_probe() {
+    for &tag in TAGS {
+        // Part 1: field rule only — inert.
+        {
+            let env = start_env(tag, |s| {
+                let rule_list = format!("{BASE_MASKS},stream:*.email:redact");
+                s.redis_masks = RedisMaskRule::parse_list(&rule_list).unwrap();
+            })
+            .await;
+            let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+            let mut root = root_conn(db_port).await;
+            let _id: String = redis::cmd("XADD")
+                .arg("stream:s1")
+                .arg("*")
+                .arg("email")
+                .arg("x")
+                .query_async(&mut root)
+                .await
+                .unwrap();
+
+            let mut c = through_proxy(&env).await;
+            let reply: redis::Value = redis::cmd("XRANGE")
+                .arg("stream:s1")
+                .arg("-")
+                .arg("+")
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            let mut strings = Vec::new();
+            collect_bulk_strings(&reply, &mut strings);
+            assert!(
+                strings.iter().any(|s| s == "x"),
+                "a hash-field rule must be inert on XRANGE's Values shape — expected \
+                 plaintext 'x' to survive somewhere in the reply, got {strings:?} (tag {tag})"
+            );
+        }
+
+        // Part 2: whole-value rule on the same key glob — over-masks.
+        {
+            let env = start_env(tag, |s| {
+                let rule_list = format!("{BASE_MASKS},stream:*:redact");
+                s.redis_masks = RedisMaskRule::parse_list(&rule_list).unwrap();
+            })
+            .await;
+            let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+            let mut root = root_conn(db_port).await;
+            let _id: String = redis::cmd("XADD")
+                .arg("stream:s1")
+                .arg("*")
+                .arg("email")
+                .arg("x")
+                .query_async(&mut root)
+                .await
+                .unwrap();
+
+            let mut c = through_proxy(&env).await;
+            let reply: redis::Value = redis::cmd("XRANGE")
+                .arg("stream:s1")
+                .arg("-")
+                .arg("+")
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            let mut strings = Vec::new();
+            collect_bulk_strings(&reply, &mut strings);
+            assert!(
+                !strings.iter().any(|s| s == "x"),
+                "a whole-value rule must mask the email value (over-masking the id/field \
+                 name is acceptable): got {strings:?} (tag {tag})"
+            );
+        }
     }
 }
