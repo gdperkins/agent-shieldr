@@ -1,23 +1,26 @@
 # dbshield
 
-A single-binary read-only **PostgreSQL, MySQL/MariaDB, and MongoDB** proxy for
-AI coding agents. Point it at your real database and hand the agent a
-`localhost` connection string. The agent never sees your credentials and
+A single-binary read-only **PostgreSQL, MySQL/MariaDB, MongoDB, and Redis**
+proxy for AI coding agents. Point it at your real database and hand the agent
+a `localhost` connection string. The agent never sees your credentials and
 **physically cannot write** to the database — writes are blocked by
-independent layers, sensitive columns are masked in-flight (PostgreSQL/
-MySQL), result sizes are capped, and every statement the agent attempts is
-written to a structured audit log.
+independent layers, sensitive columns are masked in-flight, result sizes are
+capped, and every statement the agent attempts is written to a structured
+audit log.
 
 ```
 agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real PostgreSQL
 agent ──mysql wire,    plaintext, 127.0.0.1──▶ dbshield ──TLS, caching_sha2──▶ your real MySQL/MariaDB
 agent ──mongodb wire,  plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real MongoDB
+agent ──RESP2,         plaintext, 127.0.0.1──▶ dbshield ──TLS, AUTH──────────▶ your real Redis
 ```
 
 The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
-`mysql://` (or `mariadb://`) for MySQL/MariaDB, `mongodb://` for MongoDB.
+`mysql://` (or `mariadb://`) for MySQL/MariaDB, `mongodb://` for MongoDB,
+`redis://` (or `rediss://` for TLS) for Redis.
 Everything below applies to all engines unless noted; see
-[MySQL / MariaDB](#mysql--mariadb) and [MongoDB](#mongodb) for the specifics.
+[MySQL / MariaDB](#mysql--mariadb), [MongoDB](#mongodb), and [Redis](#redis)
+for the specifics.
 
 Zero infrastructure changes: no database extensions, no gateway to deploy, no
 accounts, **no telemetry, ever**.
@@ -57,6 +60,8 @@ Try the whole thing end to end (needs Docker + `psql`):
 ```sh
 ./scripts/demo.sh        # PostgreSQL   (also: just demo)
 ./scripts/demo-mysql.sh  # MySQL        (also: just demo-mysql)
+./scripts/demo-mongo.sh  # MongoDB      (also: just demo-mongo)
+./scripts/demo-redis.sh  # Redis        (also: just demo-redis)
 ```
 
 ## Using it — connect your agent
@@ -99,6 +104,20 @@ mongosh "mongodb://127.0.0.1:6432/app?directConnection=true"
 db.users.find().limit(5)                                          // ✅
 db.users.aggregate([{ $group: { _id: null, n: { $sum: 1 } } }])  // ✅
 db.users.insertOne({ email: "x@example.com" })                   // ❌ dbshield: command "insert" is not permitted
+```
+
+**Redis** — `redis-cli`, or any client (dbshield speaks RESP2; a client's
+`HELLO 3` is answered `-NOPROTO` and every mainstream client falls back
+transparently):
+
+```sh
+redis-cli -h 127.0.0.1 -p 6432
+```
+```
+HGETALL user:1000          # ✅ (email masked if a --mask rule matches)
+SCAN 0                     # ✅ (deny-listed keys filtered out)
+SET user:1000 x            # ❌ NOPERM dbshield: command 'set' is not allowed (read-only proxy)
+KEYS *                     # ❌ NOPERM dbshield: KEYS scans and returns the entire keyspace; use SCAN instead
 ```
 
 Every attempt above — allowed or rejected — is written to the audit log.
@@ -157,8 +176,8 @@ Key `run` flags:
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--listen <addr>` | `127.0.0.1:6432` | Agent-facing bind. Non-loopback refused unless `--allow-remote`. |
-| `--mask <rule>[,…]` | — | `table.column`, `schema.table.column`, or `*.column`, each optionally `:null\|redact\|partial\|email\|hash` (default `redact`). Repeatable. |
-| `--deny-table <name>[,…]` | — | Reject any statement referencing the relation (any alias/join/subquery/CTE). Repeatable. |
+| `--mask <rule>[,…]` | — | `table.column`, `schema.table.column`, or `*.column`, each optionally `:null\|redact\|partial\|email\|hash` (default `redact`). Repeatable. Redis uses key-glob rules instead — see [Redis](#redis). |
+| `--deny-table <name>[,…]` | — | Reject any statement referencing the relation (any alias/join/subquery/CTE). Repeatable. Redis: raw key globs, e.g. `'secret:*'` — see [Redis](#redis). |
 | `--max-rows <n>` | `1000` | Row cap per statement. |
 | `--timeout <dur>` | `15s` | Upstream `statement_timeout`. |
 | `--audit <path>` | `./dbshield-YYYY-MM-DD.jsonl` | Audit log location. |
@@ -386,7 +405,101 @@ decisions — a command whose forwarded *request* dbshield rewrote (maxTimeMS
 clamping, `limit`/`$limit` injection) is recorded `rewritten`, matching the
 PG/MySQL engines; a reply-side row-cap truncation or field masking is reported
 via the event's `reason`/`rows`/`masked` fields instead, so `dbshield log`
-reads identically across all three engines.
+reads identically across all engines.
+
+## Redis
+
+Point dbshield at a `redis://` (or `rediss://` for TLS) upstream and it serves
+a read-only, masked, capped, audited view over the Redis protocol (RESP2):
+
+```
+dbshield "redis://shield_ro:${DB_PASSWORD}@db.internal:6379/0" \
+  --mask 'user:*.email:email' --deny-table 'secret:*'
+```
+
+Supported servers: **Redis 7 and 8** (both tested), **standalone only** — a
+cluster-enabled upstream is refused at startup (MOVED/ASK redirects can never
+reach a client through dbshield) and Sentinel discovery is out of scope;
+replica upstreams are fine (reads are valid there). Valkey, KeyDB,
+ElastiCache, and Upstash speak the same protocol and are expected to work but
+are untested and unpromised. dbshield speaks **RESP2 on both sides**: a
+client's `HELLO 3` is answered `-NOPROTO`, the standard downgrade every
+mainstream client follows transparently. Three independent layers apply:
+
+1. **Command classification** — an allowlist over command names with a
+   per-command key-position table, no parser dependency: strings, hashes,
+   lists, sets, sorted sets, non-blocking stream ranges
+   (`XRANGE`/`XREVRANGE`/`XLEN`), bitmaps, `SCAN` discovery, and
+   connection/metadata commands. Everything else is refused with a `-NOPERM`
+   error, with specific reasons for the notable cases: `KEYS` (O(N) over the
+   whole keyspace with no timeout to inject — use `SCAN`, which is
+   cap-accounted), `SORT`/`SORT_RO` (`BY`/`GET` patterns dereference
+   arbitrary keys — a deny-keys bypass), `DUMP` (opaque serialization
+   bypasses masking), `RANDOMKEY`/`SRANDMEMBER`/`ZRANDMEMBER`/`HRANDFIELD`
+   (uncontrolled random disclosure), `XREAD` (blocking), `MULTI`/`EXEC`,
+   all scripting (`EVAL*`/`FCALL*`), all pub/sub, `GETEX`/`GETDEL`
+   (read-shaped writes), `TOUCH` (mutates access clocks), and all
+   admin/introspection (`CONFIG`/`ACL`/`OBJECT`/`DEBUG`/`MONITOR`/…).
+2. **Mandatory verified read-only ACL user** — like MongoDB's privilege
+   preflight (and unlike the PG/MySQL optional-role pattern), dbshield
+   refuses to start unless the upstream user is verified read-only. Redis
+   has no privilege introspection a restricted user may run, so the check is
+   *behavioral*: admin probes (`ACL GETUSER`, `CONFIG GET`) must **fail**,
+   write probes (`DEL`/`EXPIRE` of a random nonexistent key) must **fail**
+   with `NOPERM`, and a `GET` must succeed. Create the user with:
+
+   ```
+   ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo
+   ```
+3. **Deny-keys** — `--deny-table` holds raw Redis key globs (`*`, `?`,
+   `[...]`) for this engine, e.g. `--deny-table 'secret:*'`. A denied key is
+   refused as an argument to any command *and* filtered out of `SCAN`
+   replies (existence-hiding, the `listCollections`-filter analog). Globs
+   apply in every `SELECT`-ed db.
+
+**Masking** (`--mask`) uses Redis-aware rules — `keyglob.field:strategy`
+masks a hash field on matching keys (`user:*.email:email`), a bare
+`keyglob:strategy` masks whole values (`session:*:redact`), covering `GET`/
+`MGET`/`HGETALL`/`HGET`/`HMGET`/`HSCAN`/list/set/zset element replies
+(`WITHSCORES` scores stay intact). Because key names conventionally contain
+`:`, the strategy suffix is split off the last `:` only when it names a real
+strategy; a key glob containing `.` parses as a field rule, so write
+`glob.*` to force whole-value semantics. Fail-closed edges: `HVALS` on a key
+with any matching field rule masks **every** value (field names aren't in
+the reply to match against), and **stream entries only honor whole-value
+rules** — a field rule is inert on `XRANGE` replies (no per-field
+attribution in the entry format), and a whole-value rule over-masks entry
+IDs and field names along with values. Masking is output-only: predicate
+reads against masked values (`SISMEMBER`, `ZSCORE`, `ZRANK`, `LPOS`, …)
+remain possible for allowed keys, the same oracle limitation as filtering on
+a masked column in the SQL engines.
+
+**Reads are row-capped** (`--max-rows`), the same two-layer split as the
+other engines. Layer A rewrites over-cap requests up front: explicit
+`LRANGE`/`ZRANGE`-family ranges are clamped, `SCAN`-family `COUNT` hints are
+clamped, and positional reads (`MGET`/`HMGET`/`SMISMEMBER`/`ZMSCORE`) naming
+more than `max_rows` keys/fields are **refused** rather than truncated — a
+shortened reply would silently misalign values against the requested keys.
+Layer B truncates data-bearing array replies at logical-row boundaries
+(`HGETALL`/`HSCAN`/`WITHSCORES` pairs are never split); metadata replies are
+never capped. `SCAN` iterations are tracked in a per-session registry with a
+cumulative `max_rows` budget: a cursor the proxy didn't itself return is
+refused without contacting the upstream, and when the budget is exhausted
+the returned cursor is rewritten to `0`, cleanly ending the iteration. Note
+the cap bounds what the *client receives*, not what the upstream transmits:
+over-cap elements are read and discarded by the proxy to stay frame-synced
+(Layer A's clamps keep the common cases from over-fetching at all).
+
+The client side is trust-on-loopback like every engine: a client `AUTH` is
+answered `+OK` without being checked or relayed, and `HELLO`/`RESET`/`QUIT`
+are also answered by the proxy directly — these connection-level verbs are
+not audited (every classified command, allowed or refused, is). `dbshield
+check "redis://…"` runs the Redis preflight (connectivity, auth, cluster
+refusal, behavioral read-only verification) standalone. Audit uses the
+shared JSONL schema with `engine: "redis"`: relayed commands log
+`statement` events with rows and mask tallies, refusals log `rejected` with
+the reason, and a Layer B cap firing logs an additional `rewritten`/"row
+cap" event.
 
 ## HTTP secret broker
 
@@ -461,8 +574,10 @@ just lint            # cargo fmt --check && cargo clippy -- -D warnings
 just build-musl      # static x86_64-unknown-linux-musl binary
 ```
 
-Integration tests use `testcontainers` with the pinned image
-`postgres:16-alpine`; Docker must be running.
+Integration tests use `testcontainers` with pinned images
+(`postgres:16-alpine`, `mysql:8.0`, `mariadb:10.6`, `mongo:7.0`/`8.0`,
+`redis:7-alpine`/`8-alpine`, plus the pooler/Supabase images); Docker must be
+running.
 
 ## Security invariants
 
@@ -480,7 +595,7 @@ cancel.
 
 ## Limitations (v1)
 
-- PostgreSQL, MySQL/MariaDB, and MongoDB are all supported. The MySQL X
+- PostgreSQL, MySQL/MariaDB, MongoDB, and Redis are all supported. The MySQL X
   Protocol (`mysqlx`, port 33060) is out of scope — dbshield speaks the
   classic protocol only — and `caching_sha2_password` *full* authentication
   requires TLS (fast-path cached auth works on any channel).
@@ -501,6 +616,19 @@ cancel.
   aggregates many rows into a single document (e.g. `$group` with `$push`) can
   return one large under-cap document, bounded instead by MongoDB's 16 MB
   document limit. See [MongoDB](#mongodb) and `DECISIONS.md`.
+- Redis: standalone only — no Cluster (MOVED/ASK), no Sentinel discovery. No
+  RESP3 (clients are downgraded to RESP2 via `-NOPROTO`), no pub/sub, no
+  `MULTI`/`EXEC`, no scripting, and `KEYS` is denied — use `SCAN`. See
+  [Redis](#redis).
+- Redis masking is output-only: predicate reads against masked values
+  (`SISMEMBER`, `ZSCORE`, `ZRANK`, `LPOS`, …) remain possible for allowed
+  keys — the same oracle limitation as filtering on a masked column in the
+  SQL engines. Stream entries honor whole-value rules only (field rules are
+  inert on `XRANGE` replies). See [Redis](#redis) and `DECISIONS.md`.
+- Redis row caps bound what the client receives, not upstream transmit
+  volume: over-cap elements of a truncated reply are read and discarded by
+  the proxy to stay frame-synced (Layer A request clamps cover the common
+  cases). See `DECISIONS.md`.
 - One upstream connection per client connection (no pooling).
 - The HTTP secret broker is audit-only in v1 — no method/path allowlist,
   response redaction, or rate caps (only unknown-upstream routing is

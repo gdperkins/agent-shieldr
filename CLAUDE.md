@@ -55,7 +55,8 @@ tokio-postgres client (it uses the extended protocol natively).
 ## Layout
 
 Per-engine stacks under `src/pg/` (PostgreSQL), `src/mysql/` (MySQL/MariaDB),
-and `src/mongo/` (MongoDB), selected by the upstream URL scheme in `main.rs`.
+`src/mongo/` (MongoDB), and `src/redis/` (Redis), selected by the upstream URL
+scheme in `main.rs`.
 `src/pg/proxy/` connection
 lifecycle + session state machine; `src/pg/policy/` classify + rewrite (pg_query);
 `src/pg/masking/` rules, catalog OID map, DataRow rewrite. `src/mysql/` mirrors it:
@@ -90,9 +91,35 @@ for `getMore` parity) on `Session` in `proxy/session.rs`, which also enforces
 the Layer B runtime row cap (truncate + mask in one parse) and cancels the
 real upstream cursor with `killCursors` on the session's own connection when
 the cap fires, failing the session closed if the kill itself fails.
+`src/redis/` is likewise command-based (RESP2, no SQL — and no parser or
+runtime dependency): `wire.rs` hand-rolled RESP2 codec (streaming
+reader/writer, request parser, reply value model), `classify.rs` command
+allowlist + per-command key-position specs + deny-key glob refusal + the
+reasoned deny table (KEYS/SORT/DUMP/randoms/XREAD/MULTI/scripting/pub-sub/
+admin) + Layer A clamps via `walk_options`, a per-family option-grammar
+walker (so a key literally named COUNT/LIMIT can never be rewritten;
+positional reads — MGET/HMGET/SMISMEMBER/ZMSCORE — over the cap are refused,
+never truncated), `masks.rs` the iterative O(n·m) glob matcher (shared by
+deny-keys and mask rules) + Redis mask-rule parsing
+(`keyglob[.field][:strategy]`, strategy split off the last `:`) + per-key
+mask-plan resolution (`plan_for_key`/`KeyMaskPlan`), `reply.rs` SCAN reply
+split/filter/rebuild + pair-stride math (`row_stride`/`allowed_elements` —
+truncation never splits a field/value or member/score pair) + per-shape
+`mask_element`/`mask_single` application (HVALS over-mask; field rules
+inert on stream `Values` shapes; HSCAN always Pairs) + `MaskTally` audit
+tallies, `proxy/` behavioral preflight (admin probes must FAIL — the
+inversion — write probes must fail NOPERM, one read must succeed; cluster
+refusal; `READ_ONLY_ACL_RECIPE`) + trust-on-loopback session
+(`proxy/session.rs`) that proxy-terminates AUTH/HELLO/RESET/QUIT (HELLO 3 →
+-NOPROTO), streams replies with Layer B truncation via read-and-discard
+(frame-synced), and keeps the per-session `ScanRegistry` (known-cursor
+policy: a cursor the proxy never returned is refused without contacting the
+upstream; cumulative `max_rows` budget; cursor rewritten to 0 on
+exhaustion).
 Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
-connector + stream types; `src/masking.rs` mask strategies + rule
-parsing/matching (both engines); `src/rules.rs` deny-table rules; `src/audit/`
+connector + stream types; `src/masking.rs` mask strategies (all engines) + the
+`table.column` rule form (PG/MySQL/Mongo; Redis rules live in
+`src/redis/masks.rs`); `src/rules.rs` deny-table rules; `src/audit/`
 JSONL writer + `dbshield log` viewer; `src/config.rs` TOML + flags + profiles +
 engine detection. `src/broker/` HTTP secret broker (hyper reverse proxy):
 `config.rs` env-only secret resolution + upstream validation, `router.rs`
