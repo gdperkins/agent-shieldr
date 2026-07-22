@@ -57,7 +57,7 @@ pub struct ScanRegistry {
 
 /// The result of checking a client-presented SCAN cursor against the
 /// registry.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Admit {
     /// Cursor `0`: a fresh iteration: always admitted, nothing to consume.
     New,
@@ -667,5 +667,163 @@ mod tests {
         assert_eq!(command_name(&[b"GET".to_vec(), b"k".to_vec()]), "get");
         assert_eq!(command_name(&[b"Hello".to_vec()]), "hello");
         assert_eq!(command_name(&[]), "");
+    }
+
+    #[test]
+    fn scan_fingerprints_derive_from_real_plans() {
+        let policy = classify::Policy {
+            deny_keys: &[],
+            max_rows: 1000,
+            layer1_enforce: true,
+        };
+
+        // Test SCAN (no key).
+        let scan_args = vec![b"SCAN".to_vec(), b"0".to_vec()];
+        let scan_verdict = classify::classify(&scan_args, &policy);
+        if let classify::Verdict::Relay(plan) = scan_verdict {
+            let fp = scan_fingerprint(&plan);
+            assert_eq!(fp, b"scan\0".to_vec());
+        } else {
+            panic!("Expected Relay verdict for SCAN");
+        }
+
+        // Test SSCAN (key at position 1, cursor at position 2).
+        let sscan_args = vec![b"SSCAN".to_vec(), b"s".to_vec(), b"0".to_vec()];
+        let sscan_verdict = classify::classify(&sscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = sscan_verdict {
+            let fp = scan_fingerprint(&plan);
+            assert_eq!(fp, b"sscan\0s".to_vec());
+        } else {
+            panic!("Expected Relay verdict for SSCAN");
+        }
+
+        // Test HSCAN (key at position 1, cursor at position 2).
+        let hscan_args = vec![b"HSCAN".to_vec(), b"h".to_vec(), b"0".to_vec()];
+        let hscan_verdict = classify::classify(&hscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = hscan_verdict {
+            let fp = scan_fingerprint(&plan);
+            assert_eq!(fp, b"hscan\0h".to_vec());
+        } else {
+            panic!("Expected Relay verdict for HSCAN");
+        }
+
+        // Test ZSCAN (key at position 1, cursor at position 2).
+        let zscan_args = vec![b"ZSCAN".to_vec(), b"z".to_vec(), b"0".to_vec()];
+        let zscan_verdict = classify::classify(&zscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = zscan_verdict {
+            let fp = scan_fingerprint(&plan);
+            assert_eq!(fp, b"zscan\0z".to_vec());
+        } else {
+            panic!("Expected Relay verdict for ZSCAN");
+        }
+    }
+
+    #[test]
+    fn scan_cursor_index_matches_command_table() {
+        let policy = classify::Policy {
+            deny_keys: &[],
+            max_rows: 1000,
+            layer1_enforce: true,
+        };
+
+        // SCAN: cursor at index 1.
+        let scan_args = vec![b"SCAN".to_vec(), b"0".to_vec()];
+        let scan_verdict = classify::classify(&scan_args, &policy);
+        if let classify::Verdict::Relay(plan) = scan_verdict {
+            assert_eq!(scan_cursor_index(&plan.name), 1);
+            assert_eq!(plan.args[1], b"0".to_vec());
+        } else {
+            panic!("Expected Relay verdict for SCAN");
+        }
+
+        // SSCAN: cursor at index 2.
+        let sscan_args = vec![b"SSCAN".to_vec(), b"s".to_vec(), b"0".to_vec()];
+        let sscan_verdict = classify::classify(&sscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = sscan_verdict {
+            assert_eq!(scan_cursor_index(&plan.name), 2);
+            assert_eq!(plan.args[2], b"0".to_vec());
+        } else {
+            panic!("Expected Relay verdict for SSCAN");
+        }
+
+        // HSCAN: cursor at index 2.
+        let hscan_args = vec![b"HSCAN".to_vec(), b"h".to_vec(), b"0".to_vec()];
+        let hscan_verdict = classify::classify(&hscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = hscan_verdict {
+            assert_eq!(scan_cursor_index(&plan.name), 2);
+            assert_eq!(plan.args[2], b"0".to_vec());
+        } else {
+            panic!("Expected Relay verdict for HSCAN");
+        }
+
+        // ZSCAN: cursor at index 2.
+        let zscan_args = vec![b"ZSCAN".to_vec(), b"z".to_vec(), b"0".to_vec()];
+        let zscan_verdict = classify::classify(&zscan_args, &policy);
+        if let classify::Verdict::Relay(plan) = zscan_verdict {
+            assert_eq!(scan_cursor_index(&plan.name), 2);
+            assert_eq!(plan.args[2], b"0".to_vec());
+        } else {
+            panic!("Expected Relay verdict for ZSCAN");
+        }
+    }
+
+    #[test]
+    fn parse_scan_cursor_rejects_garbage() {
+        // Valid cursor 0.
+        assert_eq!(parse_scan_cursor(&[b"0".to_vec()], 0), Some(0));
+
+        // Valid max u64 cursor.
+        assert_eq!(
+            parse_scan_cursor(&[b"18446744073709551615".to_vec()], 0),
+            Some(18446744073709551615)
+        );
+
+        // Negative number: cannot parse as u64.
+        assert_eq!(parse_scan_cursor(&[b"-1".to_vec()], 0), None);
+
+        // Non-numeric.
+        assert_eq!(parse_scan_cursor(&[b"abc".to_vec()], 0), None);
+
+        // Overflow: exceeds u64::MAX.
+        assert_eq!(
+            parse_scan_cursor(&[b"18446744073709551616".to_vec()], 0),
+            None
+        );
+
+        // Empty string.
+        assert_eq!(parse_scan_cursor(&[b"".to_vec()], 0), None);
+
+        // Non-UTF8 (0xff, 0xfe).
+        assert_eq!(parse_scan_cursor(&[vec![0xff, 0xfe]], 0), None);
+
+        // Index out of bounds.
+        assert_eq!(parse_scan_cursor(&[b"0".to_vec()], 5), None);
+    }
+
+    #[test]
+    fn registry_clear_forgets_everything() {
+        let mut registry = ScanRegistry::default();
+
+        // Register two entries with different fingerprints.
+        registry.register(0, b"scan\0", 123, 10);
+        registry.register(0, b"sscan\0key", 456, 20);
+
+        // Both entries are registered: admit with correct cursor returns Known.
+        assert_eq!(
+            registry.admit(0, b"scan\0", 123),
+            Admit::Known { rows_so_far: 10 }
+        );
+
+        // Recreate registry with both entries (since previous admit consumed one).
+        registry = ScanRegistry::default();
+        registry.register(0, b"scan\0", 123, 10);
+        registry.register(0, b"sscan\0key", 456, 20);
+
+        // Clear all entries.
+        registry.clear();
+
+        // Both admit calls now return Unknown (no entries in registry).
+        assert_eq!(registry.admit(0, b"scan\0", 123), Admit::Unknown);
+        assert_eq!(registry.admit(0, b"sscan\0key", 456), Admit::Unknown);
     }
 }
