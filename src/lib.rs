@@ -12,6 +12,7 @@ pub mod mongo;
 pub mod mysql;
 pub mod net;
 pub mod pg;
+pub mod redis;
 pub mod rules;
 
 pub use config::Settings;

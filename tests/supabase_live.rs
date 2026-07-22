@@ -64,6 +64,7 @@ async fn live_supabase_smoke() {
         masks: vec![
             dbshield::pg::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap(),
         ],
+        redis_masks: vec![],
         audit_path: tmp.path().join("audit.jsonl"),
         allow_copy_to: false,
         layer1_enforce: true,

@@ -43,6 +43,7 @@ async fn run(args: RunArgs) -> Result<()> {
         config::Engine::Postgres => "postgres",
         config::Engine::MySql => "mysql",
         config::Engine::MongoDb => "mongodb",
+        config::Engine::Redis => "redis",
     };
 
     print_banner(&settings);
@@ -94,6 +95,7 @@ async fn run(args: RunArgs) -> Result<()> {
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
         }
+        config::Engine::Redis => anyhow::bail!("redis engine wired in a later task"),
     };
 
     // Wait for the co-launched broker's accept loop to observe the shared
@@ -309,6 +311,7 @@ async fn check(args: CheckArgs) -> Result<()> {
             println!("all checks passed");
             Ok(())
         }
+        config::Engine::Redis => anyhow::bail!("redis engine wired in a later task"),
     }
 }
 
