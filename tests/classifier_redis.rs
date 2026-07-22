@@ -210,6 +210,17 @@ fn zrange_withscores_flag() {
         }
         v => panic!("{v:?}"),
     }
+    // Defect 2 regression: ZRANGE with key named "withscores" at index 1 should not set the flag.
+    match classify(&cmd(&["ZRANGE", "withscores", "0", "-1"]), &pol(&[])) {
+        Verdict::Relay(p) => {
+            assert_eq!(p.shape, ReplyShape::Values);
+            assert!(
+                !p.withscores,
+                "key 'withscores' at index 1 should not trigger WITHSCORES flag"
+            );
+        }
+        v => panic!("{v:?}"),
+    }
 }
 
 #[test]
@@ -262,6 +273,15 @@ fn deny_keys_match_every_key_position() {
     ));
     assert!(matches!(
         classify(&cmd(&["GET", "public:1"]), &pol(&deny)),
+        Verdict::Relay(_)
+    ));
+    // Defect 1 regression: MEMORY USAGE must also run deny-key check.
+    assert!(matches!(
+        classify(&cmd(&["MEMORY", "USAGE", "secret:1"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["MEMORY", "USAGE", "public:1"]), &pol(&deny)),
         Verdict::Relay(_)
     ));
 }

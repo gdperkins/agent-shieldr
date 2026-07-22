@@ -327,11 +327,18 @@ fn relay_opaque(args: &[Vec<u8>], name: impl Into<String>, keys: Vec<Vec<u8>>) -
     })
 }
 
-/// `MEMORY USAGE key` only; any other subcommand refuses.
-fn classify_memory(args: &[Vec<u8>]) -> Verdict {
+/// `MEMORY USAGE key` only; any other subcommand refuses. Runs deny-keys
+/// check before relaying to catch denials that the main path would block.
+fn classify_memory(args: &[Vec<u8>], policy: &Policy) -> Verdict {
     match subcommand(args) {
         Some(sub) if sub == "usage" => match args.get(2) {
-            Some(key) => relay_opaque(args, "memory usage", vec![key.clone()]),
+            Some(key) => {
+                // Check deny-keys before returning relay.
+                if let Some(reason) = deny_key_reason(policy.deny_keys, std::slice::from_ref(key)) {
+                    return Verdict::Refuse(reason);
+                }
+                relay_opaque(args, "memory usage", vec![key.clone()])
+            }
             None => Verdict::Refuse("'memory usage' requires a key argument".to_string()),
         },
         Some(sub) => Verdict::Refuse(format!("'memory {sub}' is not allowed (read-only proxy)")),
@@ -401,7 +408,7 @@ pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict {
     // before the layer1_enforce bypass (their subcommand gating is not part
     // of the write-vs-read allowlist that flag toggles).
     match name.as_str() {
-        "memory" => return classify_memory(args),
+        "memory" => return classify_memory(args, policy),
         "command" => return classify_command(args),
         "client" => return classify_client(args),
         _ => {}
@@ -439,8 +446,11 @@ pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict {
         "hget" | "hmget" => args[2..].to_vec(),
         _ => Vec::new(),
     };
+    // WITHSCORES-family commands have key at index 1, options start at index 4
+    // (indices: 0=cmd, 1=key, 2=start, 3=stop, 4..=options). Scan from index 4
+    // to avoid matching the key if it's literally named "withscores".
     let withscores = WITHSCORES_FAMILY.contains(&name.as_str())
-        && args[1..]
+        && args[4..]
             .iter()
             .any(|a| a.eq_ignore_ascii_case(b"withscores"));
 
