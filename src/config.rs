@@ -1028,8 +1028,11 @@ upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
 # upstream user must be verified read-only — a built-in `read` role, not root:
 # upstream = "mongodb://user:${DB_PASSWORD}@db.internal:27017/app?tls=true&authSource=admin"
 # For Redis, use the redis:// (or rediss:// for TLS) scheme; the path is an
-# optional db index 0-15 (default 0):
-# upstream = "rediss://user:${DB_PASSWORD}@db.internal:6379/0"
+# optional db index 0-15 (default 0). The upstream user is verified
+# behaviorally read-only at startup (admin commands and writes must be
+# denied) — create one with:
+#   ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo
+# upstream = "rediss://shield_ro:${DB_PASSWORD}@db.internal:6379/0"
 listen = "127.0.0.1:6432"
 max_rows = 1000
 timeout = "15s"
@@ -1170,6 +1173,14 @@ mod tests {
         assert!(
             INIT_TEMPLATE.contains("redis://"),
             "init template must document a redis:// example (Redis engine scaffolding)"
+        );
+        assert!(
+            INIT_TEMPLATE.contains("rediss://"),
+            "init template must document rediss:// for TLS"
+        );
+        assert!(
+            INIT_TEMPLATE.contains("ACL SETUSER"),
+            "init template must document the read-only ACL recipe for the upstream user"
         );
     }
 

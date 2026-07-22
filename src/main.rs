@@ -329,7 +329,28 @@ async fn check(args: CheckArgs) -> Result<()> {
             println!("all checks passed");
             Ok(())
         }
-        config::Engine::Redis => anyhow::bail!("redis engine wired in a later task"),
+        config::Engine::Redis => {
+            println!(
+                "connecting to {}:{}/db{} as {} ...",
+                cfg.host, cfg.port, cfg.database, cfg.user
+            );
+            let snapshot = dbshield::redis::proxy::preflight::snapshot(
+                &cfg,
+                std::time::Duration::from_secs(15),
+            )
+            .await
+            .context("Redis preflight failed")?;
+            println!("✓ connected + authenticated");
+            println!(
+                "✓ server {} (role {}, standalone)",
+                snapshot.version, snapshot.role
+            );
+            println!(
+                "✓ upstream user verified read-only (admin refused, write probes denied, read allowed)"
+            );
+            println!("all checks passed");
+            Ok(())
+        }
     }
 }
 
