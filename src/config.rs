@@ -1182,6 +1182,10 @@ mod tests {
             INIT_TEMPLATE.contains("ACL SETUSER"),
             "init template must document the read-only ACL recipe for the upstream user"
         );
+        assert!(
+            INIT_TEMPLATE.contains(crate::redis::proxy::preflight::READ_ONLY_ACL_RECIPE),
+            "init template ACL recipe drifted from READ_ONLY_ACL_RECIPE"
+        );
     }
 
     #[test]

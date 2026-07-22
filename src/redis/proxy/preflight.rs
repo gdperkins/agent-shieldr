@@ -20,8 +20,9 @@ use std::time::Duration;
 /// The documented ACL recipe for a correctly-restricted read-only user.
 /// Referenced by every bail message below so an operator gets one canonical
 /// fix regardless of which check tripped, rather than a different half-
-/// remembered recipe per error site.
-const READ_ONLY_ACL_RECIPE: &str = "ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo";
+/// remembered recipe per error site. **IMPORTANT**: src/config.rs's INIT_TEMPLATE
+/// must contain this recipe verbatim; keep the two in sync.
+pub(crate) const READ_ONLY_ACL_RECIPE: &str = "ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo";
 
 /// Identity captured from `INFO` during preflight.
 #[derive(Debug, Clone)]
