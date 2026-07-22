@@ -585,3 +585,277 @@ fn hello_bad_protover_refuses() {
         Verdict::Refuse(_)
     ));
 }
+
+// --- Layer A request clamps (Task 11) ---
+
+#[test]
+fn layer_a_clamps_ranges_and_counts() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // LRANGE 0 -1 → stop becomes 99
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "0", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[3], b"99".to_vec());
+    // in-cap ranges untouched
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "10", "50"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    // ZRANGE index form clamps; negative starts clamp conservatively to full-cap window
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGE", "z", "0", "5000"]), &p) else {
+        panic!()
+    };
+    assert_eq!(plan.args[3], b"99".to_vec());
+    // SCAN COUNT clamps down, small COUNT untouched
+    let Verdict::Relay(plan) = classify(&cmd(&["SCAN", "0", "COUNT", "100000"]), &p) else {
+        panic!()
+    };
+    assert_eq!(plan.args[3], b"100".to_vec());
+    let Verdict::Relay(plan) = classify(&cmd(&["SCAN", "0", "COUNT", "10"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+}
+
+#[test]
+fn positional_overcap_refused_not_truncated() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 3,
+        layer1_enforce: true,
+    };
+    let mut args = vec!["MGET".to_string()];
+    args.extend((0..5).map(|i| format!("k{i}")));
+    let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert!(matches!(classify(&args, &p), Verdict::Refuse(_)));
+    // HMGET fields count likewise; SMISMEMBER/ZMSCORE member count likewise.
+}
+
+// --- Self-review off-by-one checks (Task 11) ---
+
+#[test]
+fn layer_a_index_range_off_by_one_boundaries() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // ZRANGE 5 5000 max_rows=100 → stop = max(5,0) + 100 - 1 = 104.
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGE", "z", "5", "5000"]), &p) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[3], b"104".to_vec());
+    // Tail window LRANGE -50 -1: 50 elements, at the cap, untouched.
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "-50", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args[3], b"-1".to_vec());
+    // Tail window LRANGE -500 -1: 500 elements > cap → stop = -500 + 100 - 1 = -401.
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "-500", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[3], b"-401".to_vec());
+}
+
+#[test]
+fn layer_a_zrange_byscore_or_bylex_uses_limit_not_index() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // BYSCORE form: args[2]/args[3] are score bounds, not indices — must
+    // NOT be index-clamped even though "5000" alone would trigger the
+    // index-form rule.
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGE", "z", "0", "5000", "BYSCORE"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped); // no LIMIT clause present, so nothing to clamp
+    assert_eq!(plan.args[3], b"5000".to_vec()); // untouched, not treated as an index stop
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGE", "z", "-", "+", "BYLEX"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    // BYSCORE with a present, over-cap LIMIT clause does clamp via LIMIT.
+    let Verdict::Relay(plan) = classify(
+        &cmd(&["ZRANGE", "z", "0", "5000", "BYSCORE", "LIMIT", "0", "9000"]),
+        &p,
+    ) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[7], b"100".to_vec());
+}
+
+#[test]
+fn layer_a_zrangebyscore_limit_clamp_and_neg_one() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 50,
+        layer1_enforce: true,
+    };
+    // LIMIT count == -1 (Redis's "unbounded") clamps down to max_rows.
+    let Verdict::Relay(plan) = classify(
+        &cmd(&["ZRANGEBYSCORE", "z", "-inf", "+inf", "LIMIT", "0", "-1"]),
+        &p,
+    ) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[6], b"50".to_vec());
+    // Absent LIMIT clause is left alone (Layer B truncates).
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGEBYSCORE", "z", "-inf", "+inf"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    // In-cap LIMIT count untouched.
+    let Verdict::Relay(plan) = classify(
+        &cmd(&["ZRANGEBYSCORE", "z", "-inf", "+inf", "LIMIT", "0", "10"]),
+        &p,
+    ) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+}
+
+#[test]
+fn layer_a_xrange_count_clamp() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 10,
+        layer1_enforce: true,
+    };
+    let Verdict::Relay(plan) = classify(&cmd(&["XRANGE", "s", "-", "+", "COUNT", "1000"]), &p)
+    else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[5], b"10".to_vec());
+    // XREVRANGE too.
+    let Verdict::Relay(plan) = classify(&cmd(&["XREVRANGE", "s", "+", "-", "COUNT", "1000"]), &p)
+    else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[5], b"10".to_vec());
+    // Absent COUNT clause is left alone.
+    let Verdict::Relay(plan) = classify(&cmd(&["XRANGE", "s", "-", "+"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+}
+
+#[test]
+fn layer_a_scan_family_count_case_insensitive() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    for (cmd_args, count_idx) in [
+        (vec!["SSCAN", "s", "0", "count", "100000"], 4),
+        (vec!["HSCAN", "h", "0", "Count", "100000"], 4),
+        (vec!["ZSCAN", "z", "0", "COUNT", "100000"], 4),
+    ] {
+        let Verdict::Relay(plan) = classify(&cmd(&cmd_args), &p) else {
+            panic!("{cmd_args:?}")
+        };
+        assert!(plan.clamped, "{cmd_args:?}");
+        assert_eq!(plan.args[count_idx], b"100".to_vec(), "{cmd_args:?}");
+    }
+    // Absent COUNT clause left alone (server default 10).
+    let Verdict::Relay(plan) = classify(&cmd(&["SCAN", "0"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+}
+
+#[test]
+fn layer_a_unparseable_range_left_untouched() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // Non-numeric stop: leave untouched for upstream to reject.
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "0", "nope"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args[3], b"nope".to_vec());
+    // Non-numeric start likewise.
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "nope", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args[3], b"-1".to_vec());
+}
+
+#[test]
+fn layer_a_hmget_field_count_refused() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 3,
+        layer1_enforce: true,
+    };
+    let mut args = vec!["HMGET".to_string(), "h".to_string()];
+    args.extend((0..5).map(|i| format!("f{i}")));
+    let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert!(matches!(classify(&args, &p), Verdict::Refuse(_)));
+    // In-cap field count relays fine.
+    let ok = cmd(&["HMGET", "h", "f0"]);
+    assert!(matches!(classify(&ok, &p), Verdict::Relay(_)));
+}
+
+#[test]
+fn layer_a_smismember_and_zmscore_member_count_refused() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 3,
+        layer1_enforce: true,
+    };
+    let mut args = vec!["SMISMEMBER".to_string(), "s".to_string()];
+    args.extend((0..5).map(|i| format!("m{i}")));
+    let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert!(matches!(classify(&args, &p), Verdict::Refuse(_)));
+
+    let mut args = vec!["ZMSCORE".to_string(), "z".to_string()];
+    args.extend((0..5).map(|i| format!("m{i}")));
+    let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert!(matches!(classify(&args, &p), Verdict::Refuse(_)));
+
+    // In-cap member counts relay fine.
+    let ok = cmd(&["SMISMEMBER", "s", "m0", "m1"]);
+    assert!(matches!(classify(&ok, &p), Verdict::Relay(_)));
+    let ok = cmd(&["ZMSCORE", "z", "m0", "m1"]);
+    assert!(matches!(classify(&ok, &p), Verdict::Relay(_)));
+}
+
+#[test]
+fn layer_a_disabled_when_max_rows_non_positive() {
+    // max_rows <= 0 disables clamping (and positional refusal) entirely —
+    // a defensive fallback since Settings validation elsewhere keeps
+    // max_rows positive in practice.
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 0,
+        layer1_enforce: true,
+    };
+    let Verdict::Relay(plan) = classify(&cmd(&["LRANGE", "l", "0", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args[3], b"-1".to_vec());
+    let mut args = vec!["MGET".to_string()];
+    args.extend((0..5).map(|i| format!("k{i}")));
+    let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert!(matches!(classify(&args, &p), Verdict::Relay(_)));
+}

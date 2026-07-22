@@ -1,7 +1,14 @@
 //! Command allowlist + per-command key-position specs + deny-key glob
-//! matching + Layer A request clamps. Layer A clamps (`RelayPlan::clamped`)
-//! are not implemented yet (a later task adds them) — every accepted
-//! command reports `clamped: false` for now.
+//! matching + Layer A request clamps. Layer A rewrites range/COUNT-bearing
+//! requests down to `Policy::max_rows` *before* relaying — e.g. `LRANGE k 0
+//! -1` becomes `LRANGE k 0 99` under a 100-row cap — so the upstream never
+//! streams more than the cap allows in the first place. Layer B (the
+//! per-command reply truncation elsewhere) still exists for shapes Layer A
+//! can't pre-clamp (an absent `LIMIT`/`COUNT` clause defaults server-side)
+//! or chooses not to (a handful of commands whose replies map
+//! element-for-element to their request args — MGET/HMGET/SMISMEMBER/
+//! ZMSCORE — are refused outright above the cap instead of truncated, since
+//! truncating them would desync the positional mapping).
 //!
 //! `classify` never contacts the upstream: it inspects the client's raw
 //! request array and returns a `Verdict` — `Relay` (forward, carrying the
@@ -46,8 +53,8 @@ pub enum ReplyShape {
 /// A classified, relay-ready command.
 #[derive(Debug, Clone)]
 pub struct RelayPlan {
-    /// Possibly Layer A-rewritten request args (a later task); identical to
-    /// the input for now.
+    /// Possibly Layer A-rewritten request args (see `apply_layer_a`);
+    /// identical to the input unless `clamped` is `true`.
     pub args: Vec<Vec<u8>>,
     /// Canonical lowercase command name; subcommand families are joined
     /// with a space (`"memory usage"`).
@@ -57,7 +64,7 @@ pub struct RelayPlan {
     pub fields: Vec<Vec<u8>>,
     pub shape: ReplyShape,
     pub withscores: bool,
-    /// Layer A rewrote something (a later task). Always `false` for now.
+    /// Layer A rewrote a range/COUNT clause down to the row cap.
     pub clamped: bool,
 }
 
@@ -78,6 +85,12 @@ pub enum Verdict {
 /// Per-session policy inputs to `classify`.
 pub struct Policy<'a> {
     pub deny_keys: &'a [String],
+    /// The row cap Layer A clamps ranges/COUNT clauses to and Layer B
+    /// truncates replies to. Settings validation keeps this positive in
+    /// practice (see `config.rs`); `<= 0` is treated as "no clamping
+    /// possible" here (deny-by-default would refuse everything instead, but
+    /// that's a bigger policy change than this defensive fallback — Layer B
+    /// still caps the reply regardless).
     pub max_rows: i64,
     /// `false` relays every command best-effort (shape `Opaque`, no keys)
     /// so the integration suite can prove layer 2 alone stops writes.
@@ -370,6 +383,179 @@ fn classify_client(args: &[Vec<u8>]) -> Verdict {
     }
 }
 
+/// Parses a decimal i64 out of a raw RESP bulk-string argument. Non-UTF8 or
+/// non-numeric input returns `None` rather than panicking; callers leave the
+/// argument untouched in that case (upstream rejects it; Layer B still caps
+/// the reply).
+fn parse_i64(arg: &[u8]) -> Option<i64> {
+    std::str::from_utf8(arg).ok()?.parse::<i64>().ok()
+}
+
+/// LRANGE/ZREVRANGE and ZRANGE's index form: `args[2]`/`args[3]` are the
+/// `start`/`stop` indices. Clamps an open-ended or over-cap `stop` down so
+/// the reply can never exceed `max_rows` elements. Two windows:
+///   - `start >= 0` or mixed-sign: the window floor is `max(start, 0)`; an
+///     open-ended (`stop < 0`) or over-cap window gets
+///     `stop = max(start, 0) + max_rows - 1`.
+///   - both negative (a tail window, e.g. `LRANGE -50 -1`): clamped only
+///     when the window itself (`stop - start + 1`) exceeds `max_rows`, to
+///     `stop = start + max_rows - 1` — rewriting the floor here would change
+///     which end of the list is windowed, which `max(start, 0)` cannot do
+///     for an all-negative pair.
+///
+/// Unparseable `start`/`stop` are left untouched (upstream rejects; Layer B
+/// still caps). Returns whether a rewrite happened.
+fn clamp_index_range(args: &mut [Vec<u8>], max_rows: i64) -> bool {
+    if max_rows <= 0 || args.len() < 4 {
+        return false;
+    }
+    let (Some(start), Some(stop)) = (parse_i64(&args[2]), parse_i64(&args[3])) else {
+        return false;
+    };
+    let new_stop = if start < 0 && stop < 0 {
+        (stop.saturating_sub(start).saturating_add(1) > max_rows)
+            .then(|| start.saturating_add(max_rows).saturating_sub(1))
+    } else {
+        let floor = start.max(0);
+        (stop < 0 || stop.saturating_sub(floor).saturating_add(1) > max_rows)
+            .then(|| floor.saturating_add(max_rows).saturating_sub(1))
+    };
+    match new_stop {
+        Some(new_stop) => {
+            args[3] = new_stop.to_string().into_bytes();
+            true
+        }
+        None => false,
+    }
+}
+
+/// True when a `ZRANGE` call's trailing options (from index 4 onward, past
+/// `cmd key start stop`) contain `BYSCORE` or `BYLEX` — i.e. it's being used
+/// in its range-by-score/lex form rather than its index form, and so must be
+/// clamped via its `LIMIT` clause (`clamp_limit_count`), not by index
+/// (`clamp_index_range`).
+fn zrange_is_byscore_or_bylex(args: &[Vec<u8>]) -> bool {
+    args.get(4..)
+        .into_iter()
+        .flatten()
+        .any(|a| a.eq_ignore_ascii_case(b"BYSCORE") || a.eq_ignore_ascii_case(b"BYLEX"))
+}
+
+/// `ZRANGEBYSCORE`/`ZRANGEBYLEX`/`ZRANGE ... BYSCORE|BYLEX`'s trailing
+/// `LIMIT offset count` clause. A present clause with `count` over-cap or
+/// `-1` (Redis's "unbounded" sentinel) is rewritten to `max_rows`; an absent
+/// clause is left alone (Layer B truncates the reply instead). Returns
+/// whether a rewrite happened.
+fn clamp_limit_count(args: &mut [Vec<u8>], max_rows: i64) -> bool {
+    if max_rows <= 0 {
+        return false;
+    }
+    let Some(limit_idx) = args.iter().position(|a| a.eq_ignore_ascii_case(b"LIMIT")) else {
+        return false;
+    };
+    let count_idx = limit_idx + 2;
+    let Some(count) = args.get(count_idx).and_then(|a| parse_i64(a)) else {
+        return false;
+    };
+    if count == -1 || count > max_rows {
+        args[count_idx] = max_rows.to_string().into_bytes();
+        true
+    } else {
+        false
+    }
+}
+
+/// A `token COUNT_VALUE` clause (`XRANGE`/`XREVRANGE`'s `COUNT n`, or the
+/// SCAN family's `COUNT n`): clamps `COUNT_VALUE` down to `max_rows` when
+/// it's over-cap, or also when it's `-1` if `treat_neg_one_as_unbounded`
+/// (true for XRANGE/XREVRANGE, whose `COUNT` accepts no such sentinel in
+/// practice but is treated identically to the LIMIT clause for symmetry;
+/// false for SCAN-family COUNT, which is a page-size hint with no unbounded
+/// form — the brief only calls for clamping values that are actually
+/// over-cap there). An absent clause is left alone. Returns whether a
+/// rewrite happened.
+fn clamp_count_token(
+    args: &mut [Vec<u8>],
+    token: &[u8],
+    max_rows: i64,
+    treat_neg_one_as_unbounded: bool,
+) -> bool {
+    if max_rows <= 0 {
+        return false;
+    }
+    let Some(token_idx) = args.iter().position(|a| a.eq_ignore_ascii_case(token)) else {
+        return false;
+    };
+    let count_idx = token_idx + 1;
+    let Some(count) = args.get(count_idx).and_then(|a| parse_i64(a)) else {
+        return false;
+    };
+    if count > max_rows || (treat_neg_one_as_unbounded && count == -1) {
+        args[count_idx] = max_rows.to_string().into_bytes();
+        true
+    } else {
+        false
+    }
+}
+
+/// Layer A request clamps: rewrites the handful of range/COUNT-bearing
+/// commands whose over-cap requests can be safely pre-clamped before
+/// relaying. Every other command (including ones Layer A only partially
+/// covers, like an absent LIMIT/COUNT clause) passes through unclamped —
+/// Layer B still truncates their reply. `max_rows <= 0` disables clamping
+/// entirely (see `Policy::max_rows` doc). Returns the (possibly rewritten)
+/// args and whether a rewrite happened.
+fn apply_layer_a(name: &str, args: &[Vec<u8>], max_rows: i64) -> (Vec<Vec<u8>>, bool) {
+    let mut args = args.to_vec();
+    let clamped = match name {
+        "lrange" | "zrevrange" => clamp_index_range(&mut args, max_rows),
+        "zrange" => {
+            if zrange_is_byscore_or_bylex(&args) {
+                clamp_limit_count(&mut args, max_rows)
+            } else {
+                clamp_index_range(&mut args, max_rows)
+            }
+        }
+        "zrangebyscore" | "zrangebylex" => clamp_limit_count(&mut args, max_rows),
+        "xrange" | "xrevrange" => clamp_count_token(&mut args, b"COUNT", max_rows, true),
+        "scan" | "sscan" | "hscan" | "zscan" => {
+            clamp_count_token(&mut args, b"COUNT", max_rows, false)
+        }
+        _ => false,
+    };
+    (args, clamped)
+}
+
+/// Positional-reply commands (MGET/HMGET/SMISMEMBER/ZMSCORE) map each reply
+/// element to a request arg 1:1; truncating the reply would desync that
+/// mapping, so an over-cap request is refused outright instead of clamped
+/// or truncated. `max_rows <= 0` disables the check (see `Policy::max_rows`
+/// doc) — Layer B has no truncation story for these shapes either way.
+fn positional_overcap_reason(
+    name: &str,
+    args: &[Vec<u8>],
+    keys: &[Vec<u8>],
+    fields: &[Vec<u8>],
+    max_rows: i64,
+) -> Option<String> {
+    if max_rows <= 0 {
+        return None;
+    }
+    let count = match name {
+        "mget" => keys.len(),
+        "hmget" => fields.len(),
+        // key at args[1], members from args[2..].
+        "smismember" | "zmscore" => args.len().saturating_sub(2),
+        _ => return None,
+    };
+    (count as i64 > max_rows).then(|| {
+        format!(
+            "'{name}' requests {count} elements, which exceeds the row cap; \
+             request fewer keys"
+        )
+    })
+}
+
 /// Classifies one client request into a `Verdict`. Never touches the
 /// upstream. See the module doc for the allow/deny model.
 pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict {
@@ -459,14 +645,22 @@ pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict {
         return Verdict::Refuse(reason);
     }
 
-    // Step 9: relay.
+    // Step 9: Layer A positional over-cap refusal — MGET/HMGET/SMISMEMBER/
+    // ZMSCORE replies map element-for-element to the request and can never
+    // be truncated, so an over-cap request is refused rather than relayed.
+    if let Some(reason) = positional_overcap_reason(&name, args, &keys, &fields, policy.max_rows) {
+        return Verdict::Refuse(reason);
+    }
+
+    // Step 10: Layer A range/COUNT clamp, then relay.
+    let (args, clamped) = apply_layer_a(&name, args, policy.max_rows);
     Verdict::Relay(RelayPlan {
-        args: args.to_vec(),
+        args,
         name,
         keys,
         fields,
         shape: cmd.shape,
         withscores,
-        clamped: false,
+        clamped,
     })
 }
