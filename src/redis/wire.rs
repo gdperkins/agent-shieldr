@@ -188,6 +188,43 @@ impl<R: AsyncRead + Unpin + Send> RespReader<R> {
         })
     }
 
+    /// Consumes and discards exactly one full RESP value, streaming any bulk
+    /// bodies through `tokio::io::sink()` so they are never buffered or
+    /// `MAX_BUFFERED_BULK`-capped (unlike `read_value`). Used by the Layer B
+    /// reply-truncation path to drop over-cap array elements while keeping the
+    /// frame boundary exact: the bytes consumed are precisely those of one
+    /// value, so the reader is left positioned at the next value.
+    pub async fn read_value_discard(&mut self) -> Result<()> {
+        self.read_value_discard_depth(0).await
+    }
+
+    fn read_value_discard_depth(
+        &mut self,
+        depth: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            if depth > MAX_DEPTH {
+                bail!("RESP value nesting exceeds MAX_DEPTH ({MAX_DEPTH}) during discard");
+            }
+            match self.read_header().await? {
+                RespHeader::Bulk(n) if n >= 0 => {
+                    // Stream the body into the void — uncapped, unbuffered.
+                    let mut sink = tokio::io::sink();
+                    self.copy_bulk_body(n as usize, &mut sink).await?;
+                }
+                RespHeader::Array(n) if n >= 0 => {
+                    for _ in 0..n {
+                        self.read_value_discard_depth(depth + 1).await?;
+                    }
+                }
+                // Simple/Error/Int and the null bulk/array headers carry no
+                // body — the header line is the whole value.
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
     /// One client request: an array of bulk strings (inline commands are a
     /// protocol error). `Ok(None)` on clean EOF before the leading type
     /// byte — a clean disconnect between requests.
@@ -304,33 +341,41 @@ fn parse_i64(line: &[u8]) -> Result<i64> {
         .with_context(|| format!("{s:?} is not a valid integer"))
 }
 
+/// Encodes the wire bytes for `header` (type byte + content + CRLF) into
+/// `out` — the sync counterpart of `write_header`, used when a caller has
+/// already consumed a header via `read_header` and must re-emit it verbatim
+/// (e.g. the Layer B path forwarding a non-array reply it peeked at).
+pub fn encode_header(header: &RespHeader, out: &mut Vec<u8>) {
+    match header {
+        RespHeader::Simple(s) => {
+            out.push(b'+');
+            out.extend_from_slice(s);
+        }
+        RespHeader::Error(e) => {
+            out.push(b'-');
+            out.extend_from_slice(e);
+        }
+        RespHeader::Int(n) => {
+            out.push(b':');
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+        RespHeader::Bulk(n) => {
+            out.push(b'$');
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+        RespHeader::Array(n) => {
+            out.push(b'*');
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
 /// Writes the wire bytes for `header` (type byte + content + CRLF) to `out`
 /// — used by `relay_raw` to re-emit a header it just read, verbatim.
 async fn write_header<W: AsyncWrite + Unpin>(header: &RespHeader, out: &mut W) -> Result<()> {
     let mut buf = Vec::new();
-    match header {
-        RespHeader::Simple(s) => {
-            buf.push(b'+');
-            buf.extend_from_slice(s);
-        }
-        RespHeader::Error(e) => {
-            buf.push(b'-');
-            buf.extend_from_slice(e);
-        }
-        RespHeader::Int(n) => {
-            buf.push(b':');
-            buf.extend_from_slice(n.to_string().as_bytes());
-        }
-        RespHeader::Bulk(n) => {
-            buf.push(b'$');
-            buf.extend_from_slice(n.to_string().as_bytes());
-        }
-        RespHeader::Array(n) => {
-            buf.push(b'*');
-            buf.extend_from_slice(n.to_string().as_bytes());
-        }
-    }
-    buf.extend_from_slice(b"\r\n");
+    encode_header(header, &mut buf);
     out.write_all(&buf)
         .await
         .context("writing relayed header")?;
@@ -529,6 +574,33 @@ mod tests {
     async fn encode_error_strips_embedded_crlf() {
         let e = encode_error("bad thing\r\ninjected");
         assert_eq!(e, b"-bad thing  injected\r\n".to_vec());
+    }
+
+    #[tokio::test]
+    async fn read_value_discard_consumes_exactly_one_value() {
+        // A nested 3-element array, then a trailing integer. Discarding the
+        // array must consume exactly its bytes and leave the reader positioned
+        // at the integer — the frame-sync guarantee the Layer B truncation
+        // path depends on.
+        let wire = b"*3\r\n$3\r\nfoo\r\n*2\r\n:1\r\n+OK\r\n$-1\r\n:42\r\n";
+        let mut r = RespReader::new(&wire[..]);
+        r.read_value_discard().await.unwrap();
+        assert_eq!(r.read_value().await.unwrap(), RespValue::Int(42));
+    }
+
+    #[tokio::test]
+    async fn read_value_discard_handles_scalars_and_nulls() {
+        // Simple, Int, NullBulk, NullArray each consume only their header line;
+        // after discarding all four the reader is at the trailing bulk.
+        let wire = b"+OK\r\n:7\r\n$-1\r\n*-1\r\n$2\r\nhi\r\n";
+        let mut r = RespReader::new(&wire[..]);
+        for _ in 0..4 {
+            r.read_value_discard().await.unwrap();
+        }
+        assert_eq!(
+            r.read_value().await.unwrap(),
+            RespValue::Bulk(b"hi".to_vec())
+        );
     }
 
     #[test]
