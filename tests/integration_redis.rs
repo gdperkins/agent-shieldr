@@ -315,6 +315,10 @@ async fn scan_all(
             .expect("SCAN must succeed");
         keys.extend(batch);
         iterations += 1;
+        assert!(
+            iterations < 1000,
+            "SCAN-family iteration did not terminate (possible cursor regression)"
+        );
         cursor = next;
         if cursor == 0 {
             break;
@@ -458,6 +462,7 @@ async fn hscan_sscan_relay_intact() {
         // not keys, so the SCAN deny-filter does not apply to them).
         let mut cursor: u64 = 0;
         let mut flat: Vec<String> = Vec::new();
+        let mut hscan_iterations = 0usize;
         loop {
             let (next, batch): (u64, Vec<String>) = redis::cmd("HSCAN")
                 .arg("user:1")
@@ -466,6 +471,11 @@ async fn hscan_sscan_relay_intact() {
                 .await
                 .expect("HSCAN must succeed");
             flat.extend(batch);
+            hscan_iterations += 1;
+            assert!(
+                hscan_iterations < 1000,
+                "SCAN-family iteration did not terminate (possible cursor regression)"
+            );
             cursor = next;
             if cursor == 0 {
                 break;
@@ -484,6 +494,7 @@ async fn hscan_sscan_relay_intact() {
         // Full SSCAN iteration over `tags` returns all 5 members.
         let mut cursor: u64 = 0;
         let mut members: Vec<String> = Vec::new();
+        let mut sscan_iterations = 0usize;
         loop {
             let (next, batch): (u64, Vec<String>) = redis::cmd("SSCAN")
                 .arg("tags")
@@ -492,6 +503,11 @@ async fn hscan_sscan_relay_intact() {
                 .await
                 .expect("SSCAN must succeed");
             members.extend(batch);
+            sscan_iterations += 1;
+            assert!(
+                sscan_iterations < 1000,
+                "SCAN-family iteration did not terminate (possible cursor regression)"
+            );
             cursor = next;
             if cursor == 0 {
                 break;
