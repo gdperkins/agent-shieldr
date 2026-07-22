@@ -258,12 +258,24 @@ fn class_matches(body: &[u8], ch: u8) -> bool {
     matched
 }
 
+/// One resolved mask action: the strategy to apply plus the audit-tally
+/// label identifying the rule that matched — its `key_glob` for a
+/// whole-value rule, `key_glob.field` for a field rule. Labels name the
+/// *rule*, not the concrete key, so tallies aggregate per configured rule
+/// (mirroring how `MaskedColumn.column` names the ruled column on the other
+/// engines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskSpec {
+    pub strategy: Strategy,
+    pub label: String,
+}
+
 /// The resolved set of mask rules that apply to one Redis key: at most one
-/// whole-value strategy, plus zero or more per-hash-field strategies.
+/// whole-value action, plus zero or more per-hash-field actions.
 #[derive(Debug, Clone, Default)]
 pub struct KeyMaskPlan {
-    pub whole: Option<Strategy>,
-    pub fields: Vec<(String, Strategy)>,
+    pub whole: Option<MaskSpec>,
+    pub fields: Vec<(String, MaskSpec)>,
 }
 
 impl KeyMaskPlan {
@@ -273,20 +285,26 @@ impl KeyMaskPlan {
 
     /// Case-insensitive lookup, matching `MaskRule`'s column-name matching.
     pub fn field_strategy(&self, field: &[u8]) -> Option<Strategy> {
+        self.field_mask(field).map(|spec| spec.strategy)
+    }
+
+    /// Case-insensitive lookup of the full mask action (strategy + audit
+    /// label) for `field`.
+    pub fn field_mask(&self, field: &[u8]) -> Option<&MaskSpec> {
         self.fields
             .iter()
             .find(|(name, _)| name.as_bytes().eq_ignore_ascii_case(field))
-            .map(|(_, strategy)| *strategy)
+            .map(|(_, spec)| spec)
     }
 }
 
-/// Resolves the mask plan for `key` against `rules`: `whole` is the
-/// strategy of the first whole-value rule whose glob matches; `fields`
-/// collects every matching field rule, first-wins per field name (mirroring
+/// Resolves the mask plan for `key` against `rules`: `whole` is the action
+/// of the first whole-value rule whose glob matches; `fields` collects
+/// every matching field rule, first-wins per field name (mirroring
 /// `MaskRule`'s precedence).
 pub fn plan_for_key(rules: &[RedisMaskRule], key: &[u8]) -> KeyMaskPlan {
     let mut whole = None;
-    let mut fields: Vec<(String, Strategy)> = Vec::new();
+    let mut fields: Vec<(String, MaskSpec)> = Vec::new();
     for rule in rules {
         if !glob_match(rule.key_glob.as_bytes(), key) {
             continue;
@@ -294,7 +312,10 @@ pub fn plan_for_key(rules: &[RedisMaskRule], key: &[u8]) -> KeyMaskPlan {
         match &rule.field {
             None => {
                 if whole.is_none() {
-                    whole = Some(rule.strategy);
+                    whole = Some(MaskSpec {
+                        strategy: rule.strategy,
+                        label: rule.key_glob.clone(),
+                    });
                 }
             }
             Some(field) => {
@@ -302,7 +323,13 @@ pub fn plan_for_key(rules: &[RedisMaskRule], key: &[u8]) -> KeyMaskPlan {
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case(field));
                 if !already_set {
-                    fields.push((field.clone(), rule.strategy));
+                    fields.push((
+                        field.clone(),
+                        MaskSpec {
+                            strategy: rule.strategy,
+                            label: format!("{}.{}", rule.key_glob, field),
+                        },
+                    ));
                 }
             }
         }

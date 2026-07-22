@@ -3,10 +3,13 @@
 //! key specs, deny-keys, proxy-terminated verbs).
 
 use dbshield::masking::Strategy;
-use dbshield::redis::classify::{classify, Policy, ReplyShape, Verdict};
-use dbshield::redis::masks::{glob_match, plan_for_key, RedisMaskRule};
+use dbshield::redis::classify::{classify, Policy, RelayPlan, ReplyShape, Verdict};
+use dbshield::redis::masks::{glob_match, plan_for_key, KeyMaskPlan, MaskSpec, RedisMaskRule};
 use dbshield::redis::proxy::session::{Admit, ScanRegistry};
-use dbshield::redis::reply::{filter_scan_keys, rebuild_scan_reply, split_scan_reply};
+use dbshield::redis::reply::{
+    filter_scan_keys, mask_element, mask_single, rebuild_scan_reply, split_scan_reply, MaskTally,
+    PairCursor,
+};
 use dbshield::redis::wire::RespValue as V;
 
 #[test]
@@ -63,8 +66,15 @@ fn plan_resolution_first_whole_all_fields() {
     assert_eq!(p.fields.len(), 2);
     assert_eq!(p.field_strategy(b"email"), Some(Strategy::Email));
     assert_eq!(p.field_strategy(b"EMAIL"), Some(Strategy::Email)); // case-insensitive like MaskRule
+    assert_eq!(p.field_mask(b"email").unwrap().label, "user:*.email"); // audit label = key_glob.field
     let p = plan_for_key(&rules, b"session:abc");
-    assert_eq!(p.whole, Some(Strategy::Null));
+    assert_eq!(
+        p.whole,
+        Some(MaskSpec {
+            strategy: Strategy::Null,
+            label: "session:*".to_string(), // audit label = the rule's key_glob
+        })
+    );
     let p = plan_for_key(&rules, b"other");
     assert!(p.is_empty());
 }
@@ -75,7 +85,7 @@ fn plan_resolution_competing_whole_value_rules_first_wins() {
     // the list wins, matching MaskRule's precedence.
     let rules = RedisMaskRule::parse_list("session:*:redact,session:1:null").unwrap();
     let p = plan_for_key(&rules, b"session:1");
-    assert_eq!(p.whole, Some(Strategy::Redact));
+    assert_eq!(p.whole.map(|w| w.strategy), Some(Strategy::Redact));
 }
 
 // --- Extra edge cases beyond the brief (self-review addendum) ---
@@ -163,8 +173,6 @@ fn mask_value_variants() {
 
 #[test]
 fn key_mask_plan_defaults_to_empty() {
-    use dbshield::redis::masks::KeyMaskPlan;
-
     let p = KeyMaskPlan::default();
     assert!(p.is_empty());
     assert_eq!(p.field_strategy(b"anything"), None);
@@ -1027,4 +1035,337 @@ fn layer_a_disabled_when_max_rows_non_positive() {
     args.extend((0..5).map(|i| format!("k{i}")));
     let args: Vec<Vec<u8>> = args.iter().map(|s| s.as_bytes().to_vec()).collect();
     assert!(matches!(classify(&args, &p), Verdict::Relay(_)));
+}
+
+// --- Reply-path masking (Task 13) ---
+//
+// Every `mask_element`/`mask_single` semantics bullet gets a unit test. Plans
+// are built via `classify()` (never hand-assembled) so the reply shapes stay
+// honest, mirroring the Task 9 precedent.
+
+fn relay_plan(parts: &[&str]) -> RelayPlan {
+    match classify(&cmd(parts), &pol(&[])) {
+        Verdict::Relay(p) => p,
+        v => panic!("expected Relay for {parts:?}, got {v:?}"),
+    }
+}
+
+fn rules(list: &str) -> Vec<RedisMaskRule> {
+    RedisMaskRule::parse_list(list).unwrap()
+}
+
+fn plans_for(rules: &[RedisMaskRule], plan: &RelayPlan) -> Vec<KeyMaskPlan> {
+    plan.keys.iter().map(|k| plan_for_key(rules, k)).collect()
+}
+
+fn bulk(s: &str) -> V {
+    V::Bulk(s.as_bytes().to_vec())
+}
+
+fn masked() -> V {
+    V::Bulk(b"[MASKED]".to_vec())
+}
+
+/// Runs `mask_element` over a whole inner array, returning the rewritten
+/// elements and the accumulated tally (the session's per-array loop).
+fn run_elements(plan: &RelayPlan, kps: &[KeyMaskPlan], elems: Vec<V>) -> (Vec<V>, MaskTally) {
+    let mut tally = MaskTally::new();
+    let mut cursor = PairCursor::new();
+    let out = elems
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| mask_element(plan, kps, i as i64, e, &mut tally, &mut cursor))
+        .collect();
+    (out, tally)
+}
+
+#[test]
+fn mask_values_whole_masks_every_element() {
+    // Values + whole-value plan → mask every element.
+    let plan = relay_plan(&["SMEMBERS", "log:1"]);
+    let rs = rules("log:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(&plan, &kps, vec![bulk("a"), bulk("b")]);
+    assert_eq!(out, vec![masked(), masked()]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].column, "log:*"); // whole → key_glob label
+    assert_eq!(audit[0].strategy, "redact");
+    assert_eq!(audit[0].fields, 2);
+}
+
+#[test]
+fn mask_values_withscores_masks_members_not_scores() {
+    // withscores: even indexes = members masked, odd = scores untouched.
+    let plan = relay_plan(&["ZRANGE", "z:1", "0", "-1", "WITHSCORES"]);
+    assert!(plan.withscores);
+    let rs = rules("z:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(
+        &plan,
+        &kps,
+        vec![bulk("m1"), bulk("10"), bulk("m2"), bulk("20")],
+    );
+    assert_eq!(out, vec![masked(), bulk("10"), masked(), bulk("20")]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit[0].column, "z:*");
+    assert_eq!(audit[0].fields, 2); // only the two members counted
+}
+
+#[test]
+fn mask_positional_values_per_key_plan() {
+    // PositionalValues (MGET): element i masked iff key_plans[i].whole set.
+    let plan = relay_plan(&["MGET", "user:1", "user:2"]);
+    let rs = rules("user:1:redact"); // matches only user:1
+    let kps = plans_for(&rs, &plan);
+    assert!(kps[0].whole.is_some());
+    assert!(kps[1].is_empty());
+    let (out, tally) = run_elements(&plan, &kps, vec![bulk("v1"), bulk("v2")]);
+    assert_eq!(out, vec![masked(), bulk("v2")]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].column, "user:1");
+    assert_eq!(audit[0].fields, 1);
+}
+
+#[test]
+fn mask_positional_field_values_by_field() {
+    // PositionalFieldValues (HMGET): element i masked iff field_strategy(fields[i]).
+    let plan = relay_plan(&["HMGET", "user:42", "email", "name"]);
+    let rs = rules("user:*.email:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(&plan, &kps, vec![bulk("x@e.com"), bulk("Bob")]);
+    assert_eq!(out, vec![masked(), bulk("Bob")]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit[0].column, "user:*.email"); // field → key_glob.field label
+    assert_eq!(audit[0].fields, 1);
+}
+
+#[test]
+fn mask_positional_field_values_whole_masks_all() {
+    // A whole-value plan on the key masks every HMGET position.
+    let plan = relay_plan(&["HMGET", "user:42", "email", "name"]);
+    let rs = rules("user:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, _tally) = run_elements(&plan, &kps, vec![bulk("x"), bulk("y")]);
+    assert_eq!(out, vec![masked(), masked()]);
+}
+
+#[test]
+fn mask_pairs_masks_exactly_the_matching_field_value() {
+    // HGETALL {email:x, name:y} with rule user:*.email masks exactly x;
+    // field names themselves are never masked.
+    let plan = relay_plan(&["HGETALL", "user:42"]);
+    let rs = rules("user:*.email:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(
+        &plan,
+        &kps,
+        vec![bulk("email"), bulk("x"), bulk("name"), bulk("y")],
+    );
+    assert_eq!(out, vec![bulk("email"), masked(), bulk("name"), bulk("y")]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].column, "user:*.email");
+    assert_eq!(audit[0].fields, 1);
+}
+
+#[test]
+fn mask_pairs_whole_masks_every_value_position() {
+    // Whole-value plan on the key masks every value position (odd indexes),
+    // never the field names (even indexes).
+    let plan = relay_plan(&["HGETALL", "user:42"]);
+    let rs = rules("user:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(
+        &plan,
+        &kps,
+        vec![bulk("email"), bulk("x"), bulk("name"), bulk("y")],
+    );
+    assert_eq!(out, vec![bulk("email"), masked(), bulk("name"), masked()]);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit[0].column, "user:*"); // whole → key_glob label
+    assert_eq!(audit[0].fields, 2);
+}
+
+#[test]
+fn mask_hashvalues_over_masks_on_any_field_rule() {
+    // HVALS: ANY field rule (or whole rule) on the key ⇒ mask every element
+    // (fail-closed over-mask, since HVALS returns values with no field names).
+    let plan = relay_plan(&["HVALS", "user:42"]);
+    let rs = rules("user:*.email:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, tally) = run_elements(&plan, &kps, vec![bulk("x"), bulk("y"), bulk("z")]);
+    assert_eq!(out, vec![masked(), masked(), masked()]);
+    let audit = tally.into_audit().unwrap();
+    // The triggering field rule's label identifies why HVALS over-masked.
+    assert_eq!(audit[0].column, "user:*.email");
+    assert_eq!(audit[0].fields, 3);
+}
+
+#[test]
+fn mask_scan_sscan_masks_members_under_whole() {
+    // sscan inner → whole-value mask on the key masks members.
+    let plan = relay_plan(&["SSCAN", "s:1", "0"]);
+    let rs = rules("s:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, _tally) = run_elements(&plan, &kps, vec![bulk("a"), bulk("b")]);
+    assert_eq!(out, vec![masked(), masked()]);
+}
+
+#[test]
+fn mask_scan_hscan_uses_pairs_semantics() {
+    // hscan inner → Pairs semantics (field,value): mask only the matching field.
+    let plan = relay_plan(&["HSCAN", "user:42", "0"]);
+    let rs = rules("user:*.email:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, _tally) = run_elements(
+        &plan,
+        &kps,
+        vec![bulk("email"), bulk("x"), bulk("name"), bulk("y")],
+    );
+    assert_eq!(out, vec![bulk("email"), masked(), bulk("name"), bulk("y")]);
+}
+
+#[test]
+fn mask_scan_zscan_masks_members_not_scores() {
+    // zscan inner → member positions (even) masked under whole; scores kept.
+    let plan = relay_plan(&["ZSCAN", "z:1", "0"]);
+    let rs = rules("z:*:redact");
+    let kps = plans_for(&rs, &plan);
+    let (out, _tally) = run_elements(
+        &plan,
+        &kps,
+        vec![bulk("m1"), bulk("10"), bulk("m2"), bulk("20")],
+    );
+    assert_eq!(out, vec![masked(), bulk("10"), masked(), bulk("20")]);
+}
+
+#[test]
+fn mask_scan_plain_never_masks_keys() {
+    // Plain scan inner elements are KEY NAMES, never masked — even when an
+    // (artificial) whole plan is present.
+    let plan = relay_plan(&["SCAN", "0"]);
+    let kps = vec![KeyMaskPlan {
+        whole: Some(MaskSpec {
+            strategy: Strategy::Redact,
+            label: "*".to_string(),
+        }),
+        fields: vec![],
+    }];
+    let (out, tally) = run_elements(&plan, &kps, vec![bulk("user:1"), bulk("user:2")]);
+    assert_eq!(out, vec![bulk("user:1"), bulk("user:2")]);
+    assert!(tally.into_audit().is_none());
+}
+
+#[test]
+fn mask_single_value_whole() {
+    // GET with a whole-value plan masks the value.
+    let plan = relay_plan(&["GET", "user:42"]);
+    let rs = rules("user:*:redact");
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(
+        mask_single(&plan, &kp, bulk("secret"), &mut tally),
+        masked()
+    );
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit[0].column, "user:*");
+    assert_eq!(audit[0].fields, 1);
+
+    // No matching rule → unchanged, empty tally.
+    let rs = rules("other:*:redact");
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(
+        mask_single(&plan, &kp, bulk("secret"), &mut tally),
+        bulk("secret")
+    );
+    assert!(tally.into_audit().is_none());
+}
+
+#[test]
+fn mask_single_value_null_not_counted() {
+    // GET on a missing key → NullBulk; nothing is masked, tally stays empty.
+    let plan = relay_plan(&["GET", "user:42"]);
+    let rs = rules("user:*:redact");
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(
+        mask_single(&plan, &kp, V::NullBulk, &mut tally),
+        V::NullBulk
+    );
+    assert!(tally.into_audit().is_none());
+}
+
+#[test]
+fn mask_single_field_value() {
+    // HGET user:42 email with a field rule masks the value (label key.field).
+    let plan = relay_plan(&["HGET", "user:42", "email"]);
+    let rs = rules("user:*.email:redact");
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(
+        mask_single(&plan, &kp, bulk("x@e.com"), &mut tally),
+        masked()
+    );
+    assert_eq!(tally.into_audit().unwrap()[0].column, "user:*.email");
+
+    // HGET of a non-matching field → unchanged.
+    let plan = relay_plan(&["HGET", "user:42", "name"]);
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(
+        mask_single(&plan, &kp, bulk("Bob"), &mut tally),
+        bulk("Bob")
+    );
+    assert!(tally.into_audit().is_none());
+
+    // A whole-value plan on the key masks HGET too (label key).
+    let plan = relay_plan(&["HGET", "user:42", "name"]);
+    let rs = rules("user:*:redact");
+    let kp = plans_for(&rs, &plan).remove(0);
+    let mut tally = MaskTally::new();
+    assert_eq!(mask_single(&plan, &kp, bulk("Bob"), &mut tally), masked());
+    assert_eq!(tally.into_audit().unwrap()[0].column, "user:*");
+}
+
+#[test]
+fn mask_element_empty_plans_returns_element_unchanged() {
+    // The fast-path invariant: with empty plans, every shape returns the
+    // element verbatim and tallies nothing.
+    for parts in [
+        vec!["SMEMBERS", "k"],
+        vec!["MGET", "a", "b"],
+        vec!["HMGET", "k", "f1", "f2"],
+        vec!["HGETALL", "k"],
+        vec!["HVALS", "k"],
+        vec!["SSCAN", "k", "0"],
+        vec!["HSCAN", "k", "0"],
+        vec!["ZSCAN", "k", "0"],
+    ] {
+        let plan = relay_plan(&parts);
+        let kps = plans_for(&[], &plan);
+        let (out, tally) = run_elements(&plan, &kps, vec![bulk("a"), bulk("b")]);
+        assert_eq!(out, vec![bulk("a"), bulk("b")], "{parts:?}");
+        assert!(tally.into_audit().is_none(), "{parts:?}");
+    }
+}
+
+#[test]
+fn mask_tally_accumulates_and_into_audit() {
+    let mut tally = MaskTally::new();
+    tally.bump("user:1.email", Strategy::Redact);
+    tally.bump("user:1.email", Strategy::Redact);
+    tally.bump("user:2", Strategy::Hash);
+    let audit = tally.into_audit().unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].column, "user:1.email");
+    assert_eq!(audit[0].strategy, "redact");
+    assert_eq!(audit[0].fields, 2);
+    assert_eq!(audit[1].column, "user:2");
+    assert_eq!(audit[1].strategy, "hash");
+    assert_eq!(audit[1].fields, 1);
+    // Empty tally → None.
+    assert!(MaskTally::new().into_audit().is_none());
 }
