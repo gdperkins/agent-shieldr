@@ -1,5 +1,6 @@
 //! Redis mask-rule parsing (`glob[.field][:strategy]`), key-glob matching
-//! (a byte-level port of Redis's own `stringmatchlen`), and per-key mask
+//! (Redis glob semantics — the `stringmatchlen` dialect — via an iterative
+//! O(len(pattern) * len(text)) matcher, no recursion), and per-key mask
 //! plan resolution (which rules apply to a given key, and how).
 
 use crate::errors::DbShieldError;
@@ -99,65 +100,111 @@ impl RedisMaskRule {
     }
 }
 
-/// Matches `text` against a Redis-style glob `pattern` — a byte-level port
-/// of Redis's own `stringmatchlen` (`util.c`): `*` matches any run of bytes
-/// (greedy, with backtracking), `?` matches exactly one byte, `[...]` is a
-/// character class (`^` negates, `a-b` ranges, `\` escapes a byte inside the
-/// class), and `\` outside a class escapes the next byte to match
-/// literally. An unterminated `[` (no closing `]` anywhere in the rest of
-/// the pattern) is treated as a literal `[` rather than the start of a
-/// class.
+/// Matches `text` against a Redis-style glob `pattern`: implements Redis
+/// glob semantics (the `stringmatchlen` dialect) with an iterative
+/// O(len(pattern) * len(text)) matcher — `*` matches any run of bytes,
+/// `?` matches exactly one byte, `[...]` is a character class (`^` negates,
+/// `a-b` ranges, `\` escapes a byte inside the class), and `\` outside a
+/// class escapes the next byte to match literally. An unterminated `[`
+/// (no closing `]` anywhere in the rest of the pattern) is treated as a
+/// literal `[` rather than the start of a class.
+///
+/// Implementation: the classic single-backtrack-point iterative wildcard
+/// matcher. Two cursors (`p` over `pattern`, `t` over `text`) advance
+/// together on a match; on a `*` we remember `(star_p, star_t)` — the
+/// pattern position just past the star and the text position it currently
+/// claims to have matched up to — and on a later mismatch we re-expand
+/// that star by one byte and resume from there. Only the most recent star
+/// is ever remembered (sufficient for glob semantics; no stack), so this
+/// runs in O(len(pattern) * len(text)) with no recursion — unlike a naive
+/// backtracking implementation, it cannot blow up exponentially on inputs
+/// like `a*a*a*a*a*a*a*a*b` against a long run of `a`s.
 pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
+    let mut p = 0usize;
+    let mut t = 0usize;
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            // Collapse a run of consecutive '*' into one and record the
+            // backtrack point just past it.
+            while p < pattern.len() && pattern[p] == b'*' {
+                p += 1;
+            }
+            star_p = Some(p);
+            star_t = t;
+            continue;
+        }
+
+        let step = if p < pattern.len() {
+            let (matches, elem_len) = match_element(pattern, p, text[t]);
+            matches.then_some(elem_len)
+        } else {
+            None
+        };
+
+        match step {
+            Some(elem_len) => {
+                p += elem_len;
+                t += 1;
+            }
+            None => match star_p {
+                // No match at the current position: fall back to the most
+                // recent star and have it claim one more byte of text.
+                Some(sp) => {
+                    star_t += 1;
+                    t = star_t;
+                    p = sp;
+                }
+                None => return false,
+            },
+        }
     }
-    match pattern[0] {
-        b'*' => {
-            // Collapse a run of consecutive '*' into one.
-            let mut i = 0;
-            while i < pattern.len() && pattern[i] == b'*' {
-                i += 1;
+
+    // Text is exhausted; any remaining pattern must be nothing but
+    // trailing '*'s.
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Classifies the pattern "element" at `pattern[p]` (which is never `*` —
+/// the caller handles stars separately) against one text `byte`. Returns
+/// `(matches, element_len)`: whether `byte` satisfies the element, and how
+/// many pattern bytes the element spans (so the caller can advance `p`).
+///
+/// An element is `?` (matches any byte), `\x` (a 2-byte escape matching `x`
+/// literally — a trailing lone `\` with nothing to escape is a 1-byte
+/// element matching `\` itself), `[...]` (a class spanning to its matching
+/// `]`, or a 1-byte literal `[` if unterminated), or a single literal byte.
+fn match_element(pattern: &[u8], p: usize, byte: u8) -> (bool, usize) {
+    match pattern[p] {
+        b'?' => (true, 1),
+        b'[' => match find_class_end(&pattern[p..]) {
+            Some(close_idx) => {
+                let close = p + close_idx;
+                let negated = pattern.get(p + 1) == Some(&b'^');
+                let body_start = p + if negated { 2 } else { 1 };
+                let body = &pattern[body_start..close];
+                let matched = class_matches(body, byte);
+                let hit = if negated { !matched } else { matched };
+                (hit, close - p + 1)
             }
-            let rest = &pattern[i..];
-            if rest.is_empty() {
-                return true; // trailing star matches the rest of the text
-            }
-            for k in 0..=text.len() {
-                if glob_match(rest, &text[k..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        b'?' => !text.is_empty() && glob_match(&pattern[1..], &text[1..]),
-        b'[' => {
-            if text.is_empty() {
-                return false;
-            }
-            match find_class_end(pattern) {
-                Some(close_idx) => {
-                    let negated = pattern.get(1) == Some(&b'^');
-                    let body_start = if negated { 2 } else { 1 };
-                    let body = &pattern[body_start..close_idx];
-                    let matched = class_matches(body, text[0]);
-                    let hit = if negated { !matched } else { matched };
-                    hit && glob_match(&pattern[close_idx + 1..], &text[1..])
-                }
-                // Unterminated class: '[' is a literal character.
-                None => text[0] == b'[' && glob_match(&pattern[1..], &text[1..]),
-            }
-        }
+            // Unterminated class: '[' is a literal character.
+            None => (byte == b'[', 1),
+        },
         b'\\' => {
             // Escape: the next pattern byte matches literally. A trailing
             // lone backslash (nothing to escape) is itself literal.
-            let (literal, rest) = if pattern.len() >= 2 {
-                (pattern[1], &pattern[2..])
+            if p + 1 < pattern.len() {
+                (byte == pattern[p + 1], 2)
             } else {
-                (pattern[0], &pattern[1..])
-            };
-            !text.is_empty() && text[0] == literal && glob_match(rest, &text[1..])
+                (byte == b'\\', 1)
+            }
         }
-        c => !text.is_empty() && text[0] == c && glob_match(&pattern[1..], &text[1..]),
+        c => (byte == c, 1),
     }
 }
 

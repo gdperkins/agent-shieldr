@@ -64,6 +64,15 @@ fn plan_resolution_first_whole_all_fields() {
     assert!(p.is_empty());
 }
 
+#[test]
+fn plan_resolution_competing_whole_value_rules_first_wins() {
+    // Two whole-value rules both match key "session:1"; the first rule in
+    // the list wins, matching MaskRule's precedence.
+    let rules = RedisMaskRule::parse_list("session:*:redact,session:1:null").unwrap();
+    let p = plan_for_key(&rules, b"session:1");
+    assert_eq!(p.whole, Some(Strategy::Redact));
+}
+
 // --- Extra edge cases beyond the brief (self-review addendum) ---
 
 #[test]
@@ -86,6 +95,16 @@ fn glob_edge_cases() {
     // Range class.
     assert!(glob_match(b"[a-c]at", b"bat"));
     assert!(!glob_match(b"[a-c]at", b"dat"));
+}
+
+#[test]
+fn glob_no_pathological_blowup() {
+    // A naive recursive backtracking matcher is exponential on patterns
+    // with several non-trailing stars; the iterative single-backtrack-
+    // point algorithm handles this instantly. A regression to exponential
+    // behavior here hangs the suite (caught by CI timeout).
+    assert!(!glob_match(b"a*a*a*a*a*a*a*a*b", &[b'a'; 80]));
+    assert!(glob_match(b"a*a*a*a*a*a*a*a*b", b"aaaaaaaab"));
 }
 
 #[test]
