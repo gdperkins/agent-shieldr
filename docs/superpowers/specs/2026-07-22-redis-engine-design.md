@@ -46,17 +46,27 @@ user is *required* and *verified* as layer 2.
    honestly in the proxy-built `HELLO` reply).
 3. **Read-only layer 2 is a mandatory, startup-verified read-only ACL user —
    no opt-out** (same posture as MongoDB's `connectionStatus` preflight).
-   Redis has no session read-only mode, so preflight verifies two ways and
-   both must pass:
-   - `ACL GETUSER <user>`: the effective command rules must be deny-first
-     (`-@all` base) with grants limited to read-safe categories/commands
-     (`@read`, `@connection`, and/or explicit commands within the proxy's own
-     allowlist universe).
-   - Behavioral probe: `DEL` of a random 128-bit hex key must fail with
-     `NOPERM`. A successful `DEL` of a nonexistent key mutates nothing but
-     proves write privilege → refuse startup.
-   If ACL introspection is unavailable (pre-6 server, managed restriction),
-   startup fails closed with an actionable "create a `+@read` ACL user" error.
+   Redis has no session read-only mode. `ACL GETUSER` output *parsing* was
+   considered and rejected during planning: a properly restricted user is not
+   permitted to run `ACL GETUSER` at all (admin-gated), so the verification
+   inverts — admin commands *succeeding* is the failure signal. Preflight
+   runs four negative probes and one positive check, all must pass:
+   - `ACL GETUSER <user>` must **fail** — success proves admin privilege →
+     refuse startup.
+   - `CONFIG GET maxmemory` must **fail** — same inversion for the admin
+     escape hatch.
+   - `DEL <random 128-bit hex key>` must fail with `NOPERM` (or `READONLY`
+     on a replica) — a successful `DEL` of a nonexistent key mutates nothing
+     but proves write privilege → refuse.
+   - `EXPIRE <random key> 100` must fail likewise (second, independent
+     `@write`-category probe; also a no-op on a nonexistent key).
+   - `GET <random key>` must **succeed** (null reply) — proves the read
+     grant actually works so sessions won't hit upstream `NOPERM` later.
+   The documented upstream-user recipe (README, demo, tests):
+   `ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read
+   +@connection +info +command +select +dbsize +time +memory|usage
+   +client|setname +client|getname +client|setinfo` — `+@read` for data,
+   the explicit adds covering the proxy's metadata allowlist.
 4. **RESP2 only, both sides.** The proxy never sends `HELLO 3` upstream and
    answers a client's `HELLO 3` with `-NOPROTO` — the standard downgrade path
    every mainstream client follows to RESP2. This halves the reply-type
@@ -127,8 +137,8 @@ src/redis/
                  masking, cursor-id rewrite, MaskCounts tallies
   proxy/
     mod.rs       listener wiring (mirrors mongo/proxy/mod.rs)
-    preflight.rs INFO snapshot, cluster refusal, ACL GETUSER parse,
-                 NOPERM DEL probe
+    preflight.rs INFO snapshot, cluster refusal, admin-succeeds-refuse
+                 inversion checks, NOPERM write probes, read check
     upstream.rs  connect + TLS + AUTH, per-session and preflight
     client_side.rs  trust-on-loopback accept, proxy-terminated
                     HELLO/AUTH/PING-before-state, session hand-off
@@ -319,9 +329,10 @@ the engine tag.
 
 ## Risks & mitigations
 
-- **ACL rule parsing variance** (7 vs 8 `ACL GETUSER` output shapes): parse
-  conservatively; anything unrecognized fails closed. The NOPERM probe is
-  the behavioral backstop either way.
+- **ACL verification robustness**: no `ACL GETUSER` output parsing exists to
+  drift across versions — verification is behavioral (admin commands must
+  fail, write probes must fail, a read must succeed), which holds identically
+  on 7, 8, and managed offerings.
 - **Pair-boundary truncation bugs** (`HGETALL`, `WITHSCORES`): dedicated
   unit tests; truncate only on even boundaries.
 - **Managed-Redis quirks** (Upstash/ElastiCache RESP proxies, restricted
