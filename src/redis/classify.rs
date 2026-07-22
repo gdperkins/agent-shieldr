@@ -547,6 +547,48 @@ fn walk_options(
     true
 }
 
+/// The `(options-start-index, option-grammar)` for a SCAN-family command
+/// (`scan`/`sscan`/`hscan`/`zscan`), or `None` for anything else. The single
+/// source of truth shared by the classify-time unknown-option refusal
+/// (`scan_unknown_option`) and the Layer A clamp walk (`apply_layer_a`), so the
+/// two can never disagree about which trailing tokens are legal options.
+fn scan_option_grammar(name: &str) -> Option<(usize, &'static [OptionSpec])> {
+    match name {
+        "scan" => Some((2, SCAN_OPTS)),
+        "sscan" | "zscan" => Some((3, SSCAN_ZSCAN_OPTS)),
+        "hscan" => Some((3, HSCAN_OPTS)),
+        _ => None,
+    }
+}
+
+/// For the SCAN command family ONLY: walks the trailing option grammar from
+/// `start` and returns the first token that is not a recognized option keyword
+/// at an option-boundary position (lossily decoded), so the caller can refuse
+/// deny-by-default. Unlike the ZRANGE/XRANGE clamp families — whose replies are
+/// flat element arrays that an unrecognized trailing token cannot mis-stride —
+/// a SCAN inner array's *shape* is option-dependent: `ZSCAN … NOSCORES` returns
+/// members only (not member/score pairs) and `HSCAN … NOVALUES` returns field
+/// names only, so an unknown shape-changing option would silently break the
+/// stride the reply masking / row cap assumes and leak plaintext members past
+/// the mask. Recognized options are consumed by their declared arity, so a
+/// MATCH pattern spelled like an option keyword can never be mistaken for one.
+/// A recognized option whose declared arity runs past the end of `args` is
+/// malformed syntax, not an unknown option — left for the upstream to reject
+/// (returns `None`), matching `walk_options`'s truncated-option posture.
+fn scan_unknown_option(args: &[Vec<u8>], start: usize, opts: &[OptionSpec]) -> Option<String> {
+    let mut idx = start;
+    while idx < args.len() {
+        let Some(o) = opts.iter().find(|o| args[idx].eq_ignore_ascii_case(o.name)) else {
+            return Some(String::from_utf8_lossy(&args[idx]).into_owned());
+        };
+        if idx + o.arity > args.len() {
+            return None; // truncated recognized option: malformed, not unknown
+        }
+        idx += o.arity;
+    }
+    None
+}
+
 /// Layer A request clamps: rewrites the handful of range/COUNT-bearing
 /// commands whose over-cap requests can be safely pre-clamped before
 /// relaying, via a per-family option-grammar walk (`walk_options`) so a key
@@ -572,10 +614,13 @@ fn apply_layer_a(name: &str, args: &[Vec<u8>], max_rows: i64) -> (Vec<Vec<u8>>, 
             walk_options(&mut args, 4, ZRANGEBYSCORE_OPTS, max_rows, true)
         }
         "xrange" | "xrevrange" => walk_options(&mut args, 4, XRANGE_OPTS, max_rows, true),
-        "scan" => walk_options(&mut args, 2, SCAN_OPTS, max_rows, false),
-        "sscan" | "zscan" => walk_options(&mut args, 3, SSCAN_ZSCAN_OPTS, max_rows, false),
-        "hscan" => walk_options(&mut args, 3, HSCAN_OPTS, max_rows, false),
-        _ => false,
+        // SCAN family: any unrecognized trailing option was already refused at
+        // classify (`scan_unknown_option`), so the walk only ever sees known
+        // options here — it clamps their COUNT clauses and nothing else.
+        _ => match scan_option_grammar(name) {
+            Some((start, opts)) => walk_options(&mut args, start, opts, max_rows, false),
+            None => false,
+        },
     };
     (args, clamped)
 }
@@ -704,6 +749,21 @@ pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict {
     // be truncated, so an over-cap request is refused rather than relayed.
     if let Some(reason) = positional_overcap_reason(&name, args, &keys, &fields, policy.max_rows) {
         return Verdict::Refuse(reason);
+    }
+
+    // Step 9b: SCAN family — deny-by-default on an unrecognized trailing
+    // option. A shape-changing option (e.g. `ZSCAN … NOSCORES`, which returns
+    // members only instead of member/score pairs) would desync the reply
+    // stride the masking / row cap assumes and forward plaintext members past
+    // the mask. Scoped to the SCAN family only: ZRANGE/XRANGE keep their
+    // relay-on-unknown posture (their replies are flat element arrays a stray
+    // trailing token cannot mis-stride).
+    if let Some((start, opts)) = scan_option_grammar(&name) {
+        if let Some(tok) = scan_unknown_option(args, start, opts) {
+            return Verdict::Refuse(format!(
+                "'{name}' option '{tok}' is not supported by this proxy"
+            ));
+        }
     }
 
     // Step 10: Layer A range/COUNT clamp, then relay.

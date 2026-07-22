@@ -630,6 +630,59 @@ fn layer_a_clamps_ranges_and_counts() {
     assert!(!plan.clamped);
 }
 
+// --- SCAN-family unknown-option deny-by-default (final-review Finding 1) ---
+//
+// A SCAN inner array's shape is option-dependent (`ZSCAN … NOSCORES` returns
+// members only, not member/score pairs; `HSCAN … NOVALUES` returns field names
+// only), so an UNRECOGNIZED trailing option would silently break the reply
+// stride the masking/row-cap logic assumes and leak plaintext past the mask.
+// The SCAN family therefore refuses any trailing token that is not a known
+// option keyword; all recognized options keep working.
+#[test]
+fn scan_family_refuses_unknown_options() {
+    // ZSCAN … NOSCORES (Redis 8, members-only inner array) → Refuse: this is
+    // the masking bypass the finding closes.
+    let v = classify(&cmd(&["ZSCAN", "z", "0", "NOSCORES"]), &pol(&[]));
+    match v {
+        Verdict::Refuse(r) => {
+            assert!(
+                r.contains("NOSCORES") && r.contains("not supported"),
+                "reason should name the rejected option: {r}"
+            );
+        }
+        other => panic!("ZSCAN NOSCORES should Refuse, got {other:?}"),
+    }
+    // Any garbage trailing token on a scan-family command is refused too
+    // (closes future shape-changing options, not just NOSCORES).
+    assert!(matches!(
+        classify(&cmd(&["SSCAN", "s", "0", "GARBAGE"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+}
+
+#[test]
+fn scan_family_relays_all_recognized_options() {
+    // Every option below is recognized for its command → Relay, not Refuse.
+    for c in [
+        vec!["SCAN", "0", "MATCH", "x", "COUNT", "10", "TYPE", "string"],
+        vec!["HSCAN", "h", "0", "NOVALUES"],
+        vec!["HSCAN", "h", "0", "MATCH", "p", "COUNT", "50"],
+        vec!["SSCAN", "s", "0", "MATCH", "m", "COUNT", "20"],
+        vec!["ZSCAN", "z", "0", "MATCH", "m", "COUNT", "20"],
+    ] {
+        assert!(
+            matches!(classify(&cmd(&c), &pol(&[])), Verdict::Relay(_)),
+            "{c:?} should Relay (all options recognized)"
+        );
+    }
+    // A MATCH pattern spelled like an option keyword is a value, not an option
+    // boundary — consumed by MATCH's arity, so it never trips the refusal.
+    assert!(matches!(
+        classify(&cmd(&["SCAN", "0", "MATCH", "NOVALUES"]), &pol(&[])),
+        Verdict::Relay(_)
+    ));
+}
+
 #[test]
 fn positional_overcap_refused_not_truncated() {
     let p = Policy {
