@@ -1,1 +1,5 @@
-//! Listener wiring (mirrors mongo/proxy/mod.rs). Stub — fills in over Tasks 2-8.
+//! Redis engine: listener, connection lifecycle, layer-2 policy.
+pub mod client_side;
+pub mod preflight;
+pub mod session;
+pub mod upstream;
