@@ -231,7 +231,7 @@ impl<R: AsyncRead + Unpin + Send> RespReader<R> {
     /// Copies `len` bytes plus the trailing CRLF to `out` in fixed chunks,
     /// without buffering the whole body. Unlike `read_bulk_body`, not capped
     /// by `MAX_BUFFERED_BULK`.
-    pub async fn copy_bulk_body<W: AsyncWrite + Unpin>(
+    pub async fn copy_bulk_body<W: AsyncWrite + Unpin + Send>(
         &mut self,
         len: usize,
         out: &mut W,
@@ -265,15 +265,15 @@ impl<R: AsyncRead + Unpin + Send> RespReader<R> {
     /// Streams one full value verbatim to `out`: header re-encoded, then the
     /// body (bulk: chunked copy; array: recurse). Does not flush `out` —
     /// that is the caller's job.
-    pub async fn relay_raw<W: AsyncWrite + Unpin>(&mut self, out: &mut W) -> Result<()> {
+    pub async fn relay_raw<W: AsyncWrite + Unpin + Send>(&mut self, out: &mut W) -> Result<()> {
         self.relay_raw_depth(out, 0).await
     }
 
-    fn relay_raw_depth<'a, W: AsyncWrite + Unpin>(
+    fn relay_raw_depth<'a, W: AsyncWrite + Unpin + Send>(
         &'a mut self,
         out: &'a mut W,
         depth: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             if depth > MAX_DEPTH {
                 bail!("RESP value nesting exceeds MAX_DEPTH ({MAX_DEPTH}) during relay");
@@ -529,5 +529,13 @@ mod tests {
     async fn encode_error_strips_embedded_crlf() {
         let e = encode_error("bad thing\r\ninjected");
         assert_eq!(e, b"-bad thing  injected\r\n".to_vec());
+    }
+
+    #[test]
+    fn relay_raw_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let mut r = RespReader::new(&b""[..]);
+        let mut out: Vec<u8> = Vec::new();
+        assert_send(r.relay_raw(&mut out));
     }
 }
