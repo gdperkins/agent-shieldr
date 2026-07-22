@@ -10,6 +10,7 @@ test-unit:
     cargo test --test classifier
     cargo test --test classifier_mysql
     cargo test --test classifier_mongo
+    cargo test --test classifier_redis
 
 # Integration tests (testcontainers; postgres:16-alpine, bitnamilegacy/pgbouncer,
 # supabase/postgres, mysql:8.0, mariadb:10.6). Docker must run.

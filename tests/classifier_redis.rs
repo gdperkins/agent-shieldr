@@ -1,7 +1,9 @@
-//! Redis engine classifier tests: glob matching, mask-rule parsing, and
-//! per-key mask-plan resolution. Command classification tests land in Task 4.
+//! Redis engine classifier tests: glob matching, mask-rule parsing,
+//! per-key mask-plan resolution, and command classification (allowlist,
+//! key specs, deny-keys, proxy-terminated verbs).
 
 use dbshield::masking::Strategy;
+use dbshield::redis::classify::{classify, Policy, ReplyShape, Verdict};
 use dbshield::redis::masks::{glob_match, plan_for_key, RedisMaskRule};
 
 #[test]
@@ -163,4 +165,317 @@ fn key_mask_plan_defaults_to_empty() {
     let p = KeyMaskPlan::default();
     assert!(p.is_empty());
     assert_eq!(p.field_strategy(b"anything"), None);
+}
+
+// --- Command classification (Task 4) ---
+
+fn pol(deny: &[String]) -> Policy<'_> {
+    Policy {
+        deny_keys: deny,
+        max_rows: 1000,
+        layer1_enforce: true,
+    }
+}
+fn cmd(parts: &[&str]) -> Vec<Vec<u8>> {
+    parts.iter().map(|p| p.as_bytes().to_vec()).collect()
+}
+
+#[test]
+fn allows_reads_with_shapes() {
+    for (c, shape) in [
+        (vec!["GET", "user:1"], ReplyShape::Value),
+        (vec!["MGET", "a", "b"], ReplyShape::PositionalValues),
+        (vec!["HGETALL", "user:1"], ReplyShape::Pairs),
+        (vec!["HGET", "user:1", "email"], ReplyShape::FieldValue),
+        (vec!["HVALS", "user:1"], ReplyShape::HashValues),
+        (vec!["LRANGE", "log", "0", "-1"], ReplyShape::Values),
+        (vec!["SCAN", "0"], ReplyShape::Scan),
+        (vec!["TTL", "user:1"], ReplyShape::Opaque),
+        (vec!["INFO"], ReplyShape::Opaque),
+        (vec!["MEMORY", "USAGE", "user:1"], ReplyShape::Opaque),
+    ] {
+        match classify(&cmd(&c), &pol(&[])) {
+            Verdict::Relay(p) => assert_eq!(p.shape, shape, "{c:?}"),
+            v => panic!("{c:?} → {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn zrange_withscores_flag() {
+    match classify(&cmd(&["ZRANGE", "z", "0", "-1", "WITHSCORES"]), &pol(&[])) {
+        Verdict::Relay(p) => {
+            assert_eq!(p.shape, ReplyShape::Values);
+            assert!(p.withscores);
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn denies_writes_admin_and_footguns() {
+    for c in [
+        vec!["SET", "k", "v"],
+        vec!["DEL", "k"],
+        vec!["FLUSHALL"],
+        vec!["KEYS", "*"],
+        vec!["SORT", "l"],
+        vec!["SORT_RO", "l"],
+        vec!["DUMP", "k"],
+        vec!["RANDOMKEY"],
+        vec!["SRANDMEMBER", "s"],
+        vec!["EVAL", "return 1", "0"],
+        vec!["SUBSCRIBE", "ch"],
+        vec!["MULTI"],
+        vec!["CONFIG", "GET", "maxmemory"],
+        vec!["ACL", "WHOAMI"],
+        vec!["GETEX", "k"],
+        vec!["GETDEL", "k"],
+        vec!["TOUCH", "k"],
+        vec!["XREAD", "COUNT", "1", "STREAMS", "s", "0"],
+        vec!["CLIENT", "LIST"],
+        vec!["OBJECT", "ENCODING", "k"],
+        vec!["WAIT", "0", "0"],
+        vec!["NOTACOMMAND"],
+    ] {
+        assert!(
+            matches!(classify(&cmd(&c), &pol(&[])), Verdict::Refuse(_)),
+            "{c:?} must refuse"
+        );
+    }
+}
+
+#[test]
+fn deny_keys_match_every_key_position() {
+    let deny = vec!["secret:*".to_string()];
+    assert!(matches!(
+        classify(&cmd(&["GET", "secret:1"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["MGET", "ok", "secret:1"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["HGETALL", "secret:1"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["GET", "public:1"]), &pol(&deny)),
+        Verdict::Relay(_)
+    ));
+}
+
+#[test]
+fn connection_commands_terminate_at_proxy() {
+    assert!(matches!(
+        classify(&cmd(&["AUTH", "x", "y"]), &pol(&[])),
+        Verdict::Auth
+    ));
+    assert!(matches!(
+        classify(&cmd(&["HELLO"]), &pol(&[])),
+        Verdict::Hello { protover: None }
+    ));
+    assert!(matches!(
+        classify(&cmd(&["HELLO", "3"]), &pol(&[])),
+        Verdict::Hello { protover: Some(3) }
+    ));
+    assert!(matches!(
+        classify(&cmd(&["RESET"]), &pol(&[])),
+        Verdict::Reset
+    ));
+    assert!(matches!(
+        classify(&cmd(&["QUIT"]), &pol(&[])),
+        Verdict::Quit
+    ));
+}
+
+#[test]
+fn subcommand_gating() {
+    assert!(matches!(
+        classify(&cmd(&["CLIENT", "SETNAME", "app"]), &pol(&[])),
+        Verdict::Relay(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["COMMAND", "DOCS", "get"]), &pol(&[])),
+        Verdict::Relay(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["COMMAND", "GETKEYS", "get", "k"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["MEMORY", "DOCTOR"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+}
+
+#[test]
+fn arity_violations_refuse() {
+    assert!(matches!(
+        classify(&cmd(&["GET"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["HGET", "k"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(classify(&cmd(&[]), &pol(&[])), Verdict::Refuse(_)));
+}
+
+#[test]
+fn layer1_disabled_still_blocks_nothing_extra() {
+    // layer1_enforce=false relays even a write (integration proves layer 2 stops it).
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 1000,
+        layer1_enforce: false,
+    };
+    assert!(matches!(
+        classify(&cmd(&["SET", "k", "v"]), &p),
+        Verdict::Relay(_)
+    ));
+}
+
+// --- Extra coverage beyond the brief's excerpts (self-review addendum) ---
+
+#[test]
+fn deny_matrix_covers_every_denied_family() {
+    // Every DENIED_WITH_REASON family, at least one member each — plus the
+    // members `denies_writes_admin_and_footguns` doesn't already touch.
+    for c in [
+        vec!["KEYS", "*"],
+        vec!["SORT", "l"],
+        vec!["SORT_RO", "l"],
+        vec!["DUMP", "k"],
+        vec!["RANDOMKEY"],
+        vec!["SRANDMEMBER", "s"],
+        vec!["ZRANDMEMBER", "z"],
+        vec!["HRANDFIELD", "h"],
+        vec!["XREAD", "STREAMS", "s", "0"],
+        vec!["EVAL", "return 1", "0"],
+        vec!["EVALSHA", "sha", "0"],
+        vec!["EVAL_RO", "return 1", "0"],
+        vec!["EVALSHA_RO", "sha", "0"],
+        vec!["FCALL", "f", "0"],
+        vec!["FCALL_RO", "f", "0"],
+        vec!["SCRIPT", "LOAD", "return 1"],
+        vec!["FUNCTION", "LIST"],
+        vec!["MULTI"],
+        vec!["EXEC"],
+        vec!["WATCH", "k"],
+        vec!["DISCARD"],
+        vec!["SUBSCRIBE", "ch"],
+        vec!["UNSUBSCRIBE", "ch"],
+        vec!["PSUBSCRIBE", "ch*"],
+        vec!["PUNSUBSCRIBE", "ch*"],
+        vec!["PUBLISH", "ch", "msg"],
+        vec!["SPUBLISH", "ch", "msg"],
+        vec!["SSUBSCRIBE", "ch"],
+        vec!["SUNSUBSCRIBE", "ch"],
+        vec!["OBJECT", "ENCODING", "k"],
+        vec!["DEBUG", "SLEEP", "0"],
+        vec!["MONITOR"],
+        vec!["CONFIG", "GET", "maxmemory"],
+        vec!["ACL", "WHOAMI"],
+        vec!["WAIT", "0", "0"],
+        vec!["FAILOVER"],
+        vec!["REPLICAOF", "NO", "ONE"],
+        vec!["SLAVEOF", "NO", "ONE"],
+        vec!["TOUCH", "k"],
+        vec!["GETEX", "k"],
+        vec!["GETDEL", "k"],
+        vec!["FLUSHALL"],
+        vec!["FLUSHDB"],
+    ] {
+        match classify(&cmd(&c), &pol(&[])) {
+            Verdict::Refuse(reason) => {
+                assert!(!reason.is_empty(), "{c:?} refused with empty reason")
+            }
+            v => panic!("{c:?} → {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn deny_reasons_are_specific() {
+    let reason = |c: &[&str]| match classify(&cmd(c), &pol(&[])) {
+        Verdict::Refuse(r) => r,
+        v => panic!("{c:?} → {v:?}"),
+    };
+    assert!(reason(&["KEYS", "*"]).to_lowercase().contains("scan"));
+    assert!(reason(&["SORT", "l"]).to_lowercase().contains("by"));
+    assert!(reason(&["DUMP", "k"]).to_lowercase().contains("mask"));
+    assert!(reason(&["RANDOMKEY"]).to_lowercase().contains("random"));
+    assert!(reason(&["XREAD", "STREAMS", "s", "0"])
+        .to_lowercase()
+        .contains("block"));
+    assert!(reason(&["EVAL", "return 1", "0"])
+        .to_lowercase()
+        .contains("script"));
+    assert!(reason(&["MULTI"]).to_lowercase().contains("transaction"));
+    assert!(reason(&["SUBSCRIBE", "ch"])
+        .to_lowercase()
+        .contains("pub/sub"));
+}
+
+#[test]
+fn malformed_command_name_refuses() {
+    // Invalid UTF-8 in the command name.
+    assert!(matches!(
+        classify(&[vec![0xff, 0xfe]], &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    // Empty command name.
+    assert!(matches!(
+        classify(&[Vec::new()], &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+}
+
+#[test]
+fn positional_shapes_map_by_index() {
+    match classify(&cmd(&["MGET", "a", "b", "c"]), &pol(&[])) {
+        Verdict::Relay(p) => {
+            assert_eq!(p.shape, ReplyShape::PositionalValues);
+            assert_eq!(p.keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        }
+        v => panic!("{v:?}"),
+    }
+    match classify(&cmd(&["HMGET", "h", "f1", "f2"]), &pol(&[])) {
+        Verdict::Relay(p) => {
+            assert_eq!(p.shape, ReplyShape::PositionalFieldValues);
+            assert_eq!(p.keys, vec![b"h".to_vec()]);
+            assert_eq!(p.fields, vec![b"f1".to_vec(), b"f2".to_vec()]);
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn bare_command_and_client_family_edges() {
+    assert!(matches!(
+        classify(&cmd(&["COMMAND"]), &pol(&[])),
+        Verdict::Relay(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["CLIENT"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["MEMORY"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["MEMORY", "USAGE"]), &pol(&[])),
+        Verdict::Refuse(_)
+    )); // missing key arg
+}
+
+#[test]
+fn hello_bad_protover_refuses() {
+    assert!(matches!(
+        classify(&cmd(&["HELLO", "nope"]), &pol(&[])),
+        Verdict::Refuse(_)
+    ));
 }
