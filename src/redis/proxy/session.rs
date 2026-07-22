@@ -5,10 +5,12 @@
 //! in `classify`; layer 2 is the preflight-verified read-only upstream user.
 //!
 //! The data path streams reply frames verbatim (`relay_raw`) — no result set
-//! is ever buffered — with one deliberate exception: a `SELECT` reply is read
-//! buffered (it is tiny) so the session can learn the new db index after the
-//! upstream accepts it. Masking and the runtime row cap arrive in later tasks
-//! (the `ReplyShape` metadata on each `RelayPlan` is carried but unused here).
+//! is ever buffered — with two deliberate exceptions: a `SELECT` reply is
+//! read buffered (it is tiny) so the session can learn the new db index
+//! after the upstream accepts it, and a SCAN-family reply (`ReplyShape::Scan`)
+//! is read buffered so its cursor can be checked against the per-session
+//! `ScanRegistry` and its keys deny-filtered. Masking and the runtime row cap
+//! (beyond SCAN's row *accounting*) arrive in later tasks.
 
 use super::preflight::ServerSnapshot;
 use super::upstream::{self, UpstreamConn};
@@ -16,12 +18,139 @@ use super::Shared;
 use crate::audit::AuditEvent;
 use crate::config::Settings;
 use crate::net::BoxedStream;
-use crate::redis::classify::{self, RelayPlan, Verdict};
+use crate::redis::classify::{self, RelayPlan, ReplyShape, Verdict};
+use crate::redis::reply;
 use crate::redis::wire::{self, RespValue};
 use anyhow::{bail, Context, Result};
 use rand::Rng;
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+
+/// Max entries `ScanRegistry` retains before evicting the oldest on
+/// `register` — bounds memory for a session that opens many SCAN iterations
+/// without ever finishing them.
+const SCAN_REGISTRY_CAPACITY: usize = 128;
+
+/// One in-flight SCAN-family iteration: the cursor the proxy handed the
+/// client, which db/command-shape it belongs to, and the row count
+/// accumulated across prior batches (Layer B's cross-batch accounting; the
+/// cap itself is enforced starting Task 12).
+#[derive(Debug, Clone)]
+struct ScanEntry {
+    db: u32,
+    fingerprint: Vec<u8>,
+    cursor: u64,
+    rows_so_far: i64,
+}
+
+/// The per-session registry of outstanding SCAN-family cursors: a proxy-side
+/// allowlist of "cursors we actually handed out". A `getMore`-style replay
+/// with a cursor the proxy never registered — for this db, this exact
+/// command shape — is refused before the upstream is ever contacted (mirrors
+/// the Mongo engine's `CursorRegistry` known-id policy). Vec-based (no
+/// hashing needed at this scale); bounded at `SCAN_REGISTRY_CAPACITY`,
+/// evicting the oldest entry once full.
+#[derive(Debug, Default)]
+pub struct ScanRegistry {
+    entries: Vec<ScanEntry>,
+}
+
+/// The result of checking a client-presented SCAN cursor against the
+/// registry.
+#[derive(Debug)]
+pub enum Admit {
+    /// Cursor `0`: a fresh iteration: always admitted, nothing to consume.
+    New,
+    /// A registered cursor the client is continuing; the entry is consumed
+    /// (removed) — presenting the same cursor again is a replay and refuses.
+    Known { rows_so_far: i64 },
+    /// No matching entry: never registered, already consumed (replay),
+    /// wrong db, or a fingerprint mismatch (a different command reusing
+    /// another iteration's cursor value).
+    Unknown,
+}
+
+impl ScanRegistry {
+    /// `cursor == 0` is always `New` (the start of a fresh iteration; there
+    /// is nothing to look up). Otherwise the entry matching `db` and
+    /// `fingerprint` and `cursor` exactly is removed and its row count
+    /// returned as `Known`; no match is `Unknown`.
+    pub fn admit(&mut self, db: u32, fingerprint: &[u8], cursor: u64) -> Admit {
+        if cursor == 0 {
+            return Admit::New;
+        }
+        match self
+            .entries
+            .iter()
+            .position(|e| e.db == db && e.fingerprint == fingerprint && e.cursor == cursor)
+        {
+            Some(idx) => {
+                let entry = self.entries.remove(idx);
+                Admit::Known {
+                    rows_so_far: entry.rows_so_far,
+                }
+            }
+            None => Admit::Unknown,
+        }
+    }
+
+    /// Registers the cursor a reply just handed the client as continuable.
+    /// A no-op for `cursor == 0` (iteration complete — nothing to track).
+    /// Evicts the oldest entry once at `SCAN_REGISTRY_CAPACITY`.
+    pub fn register(&mut self, db: u32, fingerprint: &[u8], cursor: u64, rows: i64) {
+        if cursor == 0 {
+            return;
+        }
+        if self.entries.len() >= SCAN_REGISTRY_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push(ScanEntry {
+            db,
+            fingerprint: fingerprint.to_vec(),
+            cursor,
+            rows_so_far: rows,
+        });
+    }
+
+    /// Drops every outstanding cursor — called on `RESET` (a fresh logical
+    /// connection) and would be called on session teardown if the registry
+    /// ever needed to release non-memory resources (it doesn't).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Identifies which SCAN-family iteration a cursor belongs to: the command
+/// name plus the key it scans (empty for plain `SCAN`, which has no key).
+/// Prevents a cursor minted for one `SSCAN user:1 ...` from being replayed
+/// against a different key or command shape.
+pub fn scan_fingerprint(plan: &RelayPlan) -> Vec<u8> {
+    let mut fp = plan.name.clone().into_bytes();
+    fp.push(0u8);
+    if let Some(key) = plan.keys.first() {
+        fp.extend_from_slice(key);
+    }
+    fp
+}
+
+/// The cursor argument's index within a SCAN-family request. `SCAN` has no
+/// key, so its cursor is `args[1]`; `SSCAN`/`HSCAN`/`ZSCAN` have the key at
+/// index 1 and the cursor at index 2.
+fn scan_cursor_index(name: &str) -> usize {
+    if name == "scan" {
+        1
+    } else {
+        2
+    }
+}
+
+/// Parses the decimal cursor at `args[idx]`; `None` on a missing/non-UTF8/
+/// non-numeric argument (a fabricated or malformed cursor — fail closed).
+fn parse_scan_cursor(args: &[Vec<u8>], idx: usize) -> Option<u64> {
+    args.get(idx)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| s.parse::<u64>().ok())
+}
 
 pub struct Session {
     /// RESP request reader over the client stream's read half.
@@ -36,15 +165,16 @@ pub struct Session {
     connection_id: i64,
     /// The db index this session is currently on. Seeded from the upstream
     /// URL's db, advanced by a `SELECT` the upstream accepts, and reset by
-    /// `RESET`. Maintained here so the per-db scan registry (a later task) can
-    /// read it; nothing reads it yet, hence the allow.
-    #[allow(dead_code)]
+    /// `RESET`. Read by `scans` admission/registration so a SCAN cursor
+    /// cannot be replayed against a different logical db.
     db: u32,
     /// Lazily dialed on the first relayed command (mirrors the Mongo engine):
     /// refusals and the proxy-terminated verbs must all work without ever
     /// touching the upstream.
     upstream: Option<UpstreamConn>,
-    // scan registry lives here in a later milestone
+    /// Outstanding SCAN-family cursors this session has handed out. Cleared
+    /// on `RESET` (a fresh logical connection).
+    scans: ScanRegistry,
 }
 
 impl Session {
@@ -60,6 +190,7 @@ impl Session {
             connection_id,
             db,
             upstream: None,
+            scans: ScanRegistry::default(),
         }
     }
 
@@ -91,7 +222,7 @@ impl Session {
                 }
                 Verdict::Reset => {
                     self.db = initial_db(&self.shared.settings);
-                    // scan registry cleared here in a later milestone
+                    self.scans.clear();
                     self.reply_raw(wire::encode_simple("RESET")).await?;
                 }
                 Verdict::Hello { protover } => match protover {
@@ -116,7 +247,15 @@ impl Session {
     /// handling is bounded by `settings.timeout`; on elapse the client gets a
     /// synthetic `-ERR` and the session is torn down (a partially-read reply
     /// leaves the frame boundary unknowable — fail closed).
+    ///
+    /// `ReplyShape::Scan` is handled separately (`relay_scan`): its cursor is
+    /// proxy-managed state that must be checked *before* the upstream is
+    /// contacted, unlike every other shape here, which streams verbatim.
     async fn relay(&mut self, plan: RelayPlan) -> Result<()> {
+        if plan.shape == ReplyShape::Scan {
+            return self.relay_scan(plan).await;
+        }
+
         self.ensure_upstream().await?;
 
         // Write the (possibly Layer-A-rewritten, identical for now) command.
@@ -191,6 +330,106 @@ impl Session {
                 .await
                 .context("flushing relayed reply")?;
         }
+        Ok(())
+    }
+
+    /// Relays one SCAN-family command (`SCAN`/`SSCAN`/`HSCAN`/`ZSCAN`). The
+    /// cursor is proxy-managed state, not opaque pass-through: it is parsed
+    /// and checked against `self.scans` *before* the upstream is ever
+    /// contacted, so a fabricated/replayed/cross-db/wrong-shape cursor is
+    /// refused with no upstream side effect at all. An admitted cursor is
+    /// relayed, the reply is read buffered so it can be deny-filtered
+    /// (plain `SCAN` only) and its returned cursor re-registered with the
+    /// accumulated row count (row-cap *enforcement* is a later task — this
+    /// only accounts rows so far).
+    async fn relay_scan(&mut self, plan: RelayPlan) -> Result<()> {
+        let fingerprint = scan_fingerprint(&plan);
+        let cursor_idx = scan_cursor_index(&plan.name);
+        let Some(cursor) = parse_scan_cursor(&plan.args, cursor_idx) else {
+            return self.refuse(&plan.args, "malformed SCAN cursor").await;
+        };
+
+        let rows_so_far = match self.scans.admit(self.db, &fingerprint, cursor) {
+            Admit::Unknown => return self.refuse(&plan.args, "unknown SCAN cursor").await,
+            Admit::New => 0,
+            Admit::Known { rows_so_far } => rows_so_far,
+        };
+
+        self.ensure_upstream().await?;
+
+        let command = wire::encode_command(&plan.args);
+        {
+            let up = self.upstream.as_mut().expect("ensure_upstream just dialed");
+            up.wr
+                .write_all(&command)
+                .await
+                .context("writing command upstream")?;
+            up.wr.flush().await.context("flushing command upstream")?;
+        }
+
+        let timeout = self.shared.settings.timeout;
+        match tokio::time::timeout(
+            timeout,
+            self.forward_scan_reply(&fingerprint, rows_so_far, &plan),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
+            Err(_elapsed) => {
+                let _ = self
+                    .reply_raw(wire::encode_error("ERR dbshield: upstream timeout"))
+                    .await;
+                bail!("upstream reply timed out for command '{}'", plan.name);
+            }
+        }
+
+        self.audit_statement(&plan);
+        Ok(())
+    }
+
+    /// Reads the buffered SCAN-family reply, deny-filters plain `SCAN`'s
+    /// inner keys, registers the returned cursor (a no-op if it is `0` —
+    /// iteration complete) with the accumulated row count, and forwards the
+    /// rebuilt reply to the client.
+    async fn forward_scan_reply(
+        &mut self,
+        fingerprint: &[u8],
+        rows_so_far: i64,
+        plan: &RelayPlan,
+    ) -> Result<()> {
+        let up = self
+            .upstream
+            .as_mut()
+            .expect("upstream dialed by relay_scan");
+        let reply = up
+            .rd
+            .read_value()
+            .await
+            .context("reading SCAN reply upstream")?;
+        let (new_cursor, inner) = reply::split_scan_reply(reply)?;
+        let kept = if plan.name == "scan" {
+            let (kept, _dropped) =
+                reply::filter_scan_keys(inner, &self.shared.settings.deny_tables);
+            kept
+        } else {
+            inner
+        };
+        if new_cursor != 0 {
+            let rows = rows_so_far + kept.len() as i64;
+            self.scans.register(self.db, fingerprint, new_cursor, rows);
+        }
+        let rebuilt = reply::rebuild_scan_reply(new_cursor, kept);
+        let mut buf = Vec::new();
+        wire::encode_value(&rebuilt, &mut buf);
+        self.client_wr
+            .write_all(&buf)
+            .await
+            .context("forwarding SCAN reply")?;
+        self.client_wr
+            .flush()
+            .await
+            .context("flushing SCAN reply")?;
         Ok(())
     }
 

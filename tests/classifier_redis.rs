@@ -5,6 +5,9 @@
 use dbshield::masking::Strategy;
 use dbshield::redis::classify::{classify, Policy, ReplyShape, Verdict};
 use dbshield::redis::masks::{glob_match, plan_for_key, RedisMaskRule};
+use dbshield::redis::proxy::session::{Admit, ScanRegistry};
+use dbshield::redis::reply::{filter_scan_keys, rebuild_scan_reply, split_scan_reply};
+use dbshield::redis::wire::RespValue as V;
 
 #[test]
 fn glob_semantics() {
@@ -284,6 +287,89 @@ fn deny_keys_match_every_key_position() {
         classify(&cmd(&["MEMORY", "USAGE", "public:1"]), &pol(&deny)),
         Verdict::Relay(_)
     ));
+}
+
+// Self-review addendum (Task 9): a SCAN-family command whose *own* key is
+// denied must already refuse at classify time (deny-keys apply to every
+// extracted key position, `sscan`/`hscan`/`zscan` included) — `reply.rs`'s
+// deny-filtering only ever runs on plain SCAN's keyspace-wide inner keys.
+#[test]
+fn deny_keys_refuse_element_scans_on_their_own_key() {
+    let deny = vec!["secret:*".to_string()];
+    assert!(matches!(
+        classify(&cmd(&["SSCAN", "secret:1", "0"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["HSCAN", "secret:1", "0"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        classify(&cmd(&["ZSCAN", "secret:1", "0"]), &pol(&deny)),
+        Verdict::Refuse(_)
+    ));
+    // A non-denied key still relays, cursor at index 2 as expected.
+    assert!(matches!(
+        classify(&cmd(&["SSCAN", "public:1", "0"]), &pol(&deny)),
+        Verdict::Relay(_)
+    ));
+}
+
+// --- SCAN reply filtering + cursor registry (Task 9) ---
+
+#[test]
+fn scan_filtering_drops_denied_keys() {
+    let inner = vec![
+        V::Bulk(b"user:1".to_vec()),
+        V::Bulk(b"secret:1".to_vec()),
+        V::Bulk(b"user:2".to_vec()),
+    ];
+    let (kept, dropped) = filter_scan_keys(inner, &["secret:*".to_string()]);
+    assert_eq!(dropped, 1);
+    assert_eq!(
+        kept,
+        vec![V::Bulk(b"user:1".to_vec()), V::Bulk(b"user:2".to_vec())]
+    );
+}
+
+#[test]
+fn scan_reply_split_and_rebuild() {
+    let reply = V::Array(vec![
+        V::Bulk(b"42".to_vec()),
+        V::Array(vec![V::Bulk(b"k".to_vec())]),
+    ]);
+    let (cursor, inner) = split_scan_reply(reply).unwrap();
+    assert_eq!(cursor, 42);
+    assert_eq!(inner.len(), 1);
+    let rebuilt = rebuild_scan_reply(0, inner);
+    assert_eq!(split_scan_reply(rebuilt).unwrap().0, 0);
+    assert!(split_scan_reply(V::Int(1)).is_err()); // shape surprise fails closed
+}
+
+#[test]
+fn registry_known_cursor_policy() {
+    let mut r = ScanRegistry::default();
+    assert!(matches!(r.admit(0, b"scan\0", 0), Admit::New));
+    r.register(0, b"scan\0", 42, 10);
+    assert!(matches!(
+        r.admit(0, b"scan\0", 42),
+        Admit::Known { rows_so_far: 10 }
+    ));
+    assert!(matches!(r.admit(0, b"scan\0", 42), Admit::Unknown)); // consumed — replay refused
+    r.register(0, b"scan\0", 43, 10);
+    assert!(matches!(r.admit(1, b"scan\0", 43), Admit::Unknown)); // db mismatch
+    assert!(matches!(r.admit(0, b"sscan\0s", 43), Admit::Unknown)); // fingerprint mismatch
+    assert!(matches!(r.admit(0, b"scan\0", 777), Admit::Unknown)); // fabricated
+}
+
+#[test]
+fn registry_capacity_evicts_oldest() {
+    let mut r = ScanRegistry::default();
+    for i in 0..200u64 {
+        r.register(0, b"scan\0", 1000 + i, 1);
+    }
+    assert!(matches!(r.admit(0, b"scan\0", 1000), Admit::Unknown)); // evicted
+    assert!(matches!(r.admit(0, b"scan\0", 1199), Admit::Known { .. }));
 }
 
 #[test]
