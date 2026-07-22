@@ -56,6 +56,10 @@ demo-mysql:
 demo-mongo:
     ./scripts/demo-mongo.sh
 
+# Run the interactive Redis demo (needs Docker + redis-cli).
+demo-redis:
+    ./scripts/demo-redis.sh
+
 # Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 test-supabase:
