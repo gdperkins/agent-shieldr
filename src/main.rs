@@ -95,7 +95,12 @@ async fn run(args: RunArgs) -> Result<()> {
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
         }
-        config::Engine::Redis => anyhow::bail!("redis engine wired in a later task"),
+        config::Engine::Redis => {
+            let proxy = dbshield::redis::proxy::Proxy::bind(settings, audit).await?;
+            let addr = proxy.local_addr()?;
+            print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
+            proxy.run_until(db_shutdown).await
+        }
     };
 
     // Wait for the co-launched broker's accept loop to observe the shared
@@ -164,16 +169,29 @@ fn print_banner(settings: &config::Settings) {
         "  policy       read-only (3 layers), row cap {}, timeout {:?}",
         settings.max_rows, settings.timeout
     );
-    if settings.deny_tables.is_empty() {
-        println!("  deny-tables  (none)");
+    // Redis keys are a flat namespace, not schema.table, so the deny list is
+    // labeled "deny-keys" there; every other engine keeps "deny-tables".
+    let deny_label = if settings.engine == config::Engine::Redis {
+        "deny-keys"
     } else {
-        println!("  deny-tables  {}", settings.deny_tables.join(", "));
+        "deny-tables"
+    };
+    if settings.deny_tables.is_empty() {
+        println!("  {deny_label:<12} (none)");
+    } else {
+        println!("  {deny_label:<12} {}", settings.deny_tables.join(", "));
     }
-    if settings.masks.is_empty() {
+    // Redis masking rules live in `redis_masks` (its own key-glob/field rule
+    // type); every other engine uses the shared `masks` (MaskRule).
+    let mask_rules: Vec<String> = if settings.engine == config::Engine::Redis {
+        settings.redis_masks.iter().map(|m| m.display()).collect()
+    } else {
+        settings.masks.iter().map(|m| m.display()).collect()
+    };
+    if mask_rules.is_empty() {
         println!("  masking      (none)");
     } else {
-        let rules: Vec<String> = settings.masks.iter().map(|m| m.display()).collect();
-        println!("  masking      {}", rules.join(", "));
+        println!("  masking      {}", mask_rules.join(", "));
     }
     println!(
         "  copy-to      {}",
