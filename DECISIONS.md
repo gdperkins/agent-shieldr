@@ -1034,6 +1034,13 @@ One section because one plan; grouped below.
   ranges (`LRANGE`/`ZRANGE`-family) get their stop rewritten to
   `start + max_rows − 1`; a missing `COUNT` on SCAN defaults to 10
   server-side and is left alone.
+- **Scan-family option denial (deny-by-default).** The scan family
+  (SCAN/SSCAN/HSCAN/ZSCAN) refuses any option token the proxy doesn't
+  recognize — unknown options are rejected rather than relayed. This closes
+  a masking-bypass where an unrecognized option like `NOSCORES` (Redis 8)
+  changes the reply shape (ZSCAN returns members-only instead of
+  member/score pairs), and the mask engine assumes the documented reply
+  shape.
 - **`COUNT`/`LIMIT` values of `-1` are treated as unbounded and clamped.**
   For the `ZRANGEBYSCORE`/`ZRANGEBYLEX` `LIMIT` families `-1` legitimately
   means "all" upstream; for `XRANGE`/`XREVRANGE` `COUNT`, `-1` is an

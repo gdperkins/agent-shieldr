@@ -618,7 +618,8 @@ cancel.
   document limit. See [MongoDB](#mongodb) and `DECISIONS.md`.
 - Redis: standalone only — no Cluster (MOVED/ASK), no Sentinel discovery. No
   RESP3 (clients are downgraded to RESP2 via `-NOPROTO`), no pub/sub, no
-  `MULTI`/`EXEC`, no scripting, and `KEYS` is denied — use `SCAN`. See
+  `MULTI`/`EXEC`, no scripting, and `KEYS` is denied — use `SCAN`. Unrecognized
+  options on SCAN/SSCAN/HSCAN/ZSCAN are refused (deny-by-default). See
   [Redis](#redis).
 - Redis masking is output-only: predicate reads against masked values
   (`SISMEMBER`, `ZSCORE`, `ZRANK`, `LPOS`, …) remain possible for allowed
