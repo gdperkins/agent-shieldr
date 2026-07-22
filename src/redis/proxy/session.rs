@@ -264,6 +264,13 @@ impl Session {
                 }
                 Verdict::Reset => {
                     self.db = initial_db(&self.shared.settings);
+                    // Drop the live upstream so the next relayed command lazily
+                    // re-dials and AUTH+SELECTs the URL's initial db. Resetting
+                    // only `self.db` would leave the still-open connection on
+                    // whatever db a prior `SELECT` last set, so subsequent reads
+                    // would hit the wrong database while the session believed it
+                    // was back on the initial one.
+                    self.upstream = None;
                     self.scans.clear();
                     self.reply_raw(wire::encode_simple("RESET")).await?;
                 }
@@ -279,7 +286,7 @@ impl Session {
                             .await?;
                     }
                 },
-                Verdict::Relay(plan) => self.relay(plan).await?,
+                Verdict::Relay(plan) => self.relay(plan, &args).await?,
             }
         }
     }
@@ -293,7 +300,7 @@ impl Session {
     /// `ReplyShape::Scan` is handled separately (`relay_scan`): its cursor is
     /// proxy-managed state that must be checked *before* the upstream is
     /// contacted, unlike every other shape here, which streams verbatim.
-    async fn relay(&mut self, plan: RelayPlan) -> Result<()> {
+    async fn relay(&mut self, plan: RelayPlan, orig_args: &[Vec<u8>]) -> Result<()> {
         // One mask plan per command key, resolved once per command. All-empty
         // (the usual case) keeps every reply on the streaming fast path.
         let key_plans: Vec<KeyMaskPlan> = plan
@@ -303,7 +310,7 @@ impl Session {
             .collect();
 
         if plan.shape == ReplyShape::Scan {
-            return self.relay_scan(plan, key_plans).await;
+            return self.relay_scan(plan, key_plans, orig_args).await;
         }
 
         self.ensure_upstream().await?;
@@ -337,7 +344,7 @@ impl Session {
                 }
             };
 
-        self.audit_reply(&plan, outcome);
+        self.audit_reply(orig_args, &plan, outcome);
         Ok(())
     }
 
@@ -585,7 +592,12 @@ impl Session {
     /// (plain `SCAN` only), budget-truncated, masked (`SSCAN`/`HSCAN`/`ZSCAN`
     /// inners, per `reply::mask_element`'s Scan semantics), and its returned
     /// cursor re-registered with the accumulated row count.
-    async fn relay_scan(&mut self, plan: RelayPlan, key_plans: Vec<KeyMaskPlan>) -> Result<()> {
+    async fn relay_scan(
+        &mut self,
+        plan: RelayPlan,
+        key_plans: Vec<KeyMaskPlan>,
+        orig_args: &[Vec<u8>],
+    ) -> Result<()> {
         let fingerprint = scan_fingerprint(&plan);
         let cursor_idx = scan_cursor_index(&plan.name);
         let Some(cursor) = parse_scan_cursor(&plan.args, cursor_idx) else {
@@ -627,7 +639,7 @@ impl Session {
             }
         };
 
-        self.audit_reply(&plan, outcome);
+        self.audit_reply(orig_args, &plan, outcome);
         Ok(())
     }
 
@@ -669,6 +681,27 @@ impl Session {
             .read_value()
             .await
             .context("reading SCAN reply upstream")?;
+        // A non-array reply is an upstream error or scalar surprise — most
+        // commonly a WRONGTYPE (`SSCAN` on a string key), or a null. It carries
+        // no cursor+inner to account for, so forward it verbatim and return
+        // without splitting, registering, or truncating — mirroring how
+        // `forward_array_capped` passes a non-array header straight through.
+        // Tearing the session down here (as `split_scan_reply`'s bail would)
+        // would needlessly kill a healthy connection over a client-side type
+        // error.
+        if !matches!(reply, RespValue::Array(_)) {
+            let mut buf = Vec::new();
+            wire::encode_value(&reply, &mut buf);
+            self.client_wr
+                .write_all(&buf)
+                .await
+                .context("forwarding non-array SCAN reply")?;
+            self.client_wr
+                .flush()
+                .await
+                .context("flushing non-array SCAN reply")?;
+            return Ok(ReplyOutcome::passthrough());
+        }
         let (new_cursor, inner) = reply::split_scan_reply(reply)?;
 
         // Plain SCAN: drop denied keys BEFORE any accounting/truncation, so
@@ -770,6 +803,7 @@ impl Session {
         ev.engine = Some("redis".into());
         ev.kind = Some(command_name(args));
         ev.sql = Some(render(args));
+        ev.decision = Some("rejected".into());
         ev.reason = Some(reason.to_string());
         self.shared.audit.emit(ev);
         Ok(())
@@ -781,12 +815,25 @@ impl Session {
     /// truncated the reply it ALSO emits a `rewritten`/"row cap" event —
     /// mirroring how the PG/MySQL engines record a cap firing alongside, not
     /// instead of, the statement.
-    fn audit_reply(&self, plan: &RelayPlan, outcome: ReplyOutcome) {
+    fn audit_reply(&self, orig_args: &[Vec<u8>], plan: &RelayPlan, outcome: ReplyOutcome) {
         let rows = outcome.rows.map(|r| r.max(0) as u64);
         let mut ev = AuditEvent::base(&self.session_id, "statement");
         ev.engine = Some("redis".into());
         ev.kind = Some(plan.name.clone());
-        ev.sql = Some(render(&plan.args));
+        // `decision` drives the audit viewer's per-line color/label, shared with
+        // the PG/MySQL/Mongo engines ("allowed"/"rewritten"/"rejected"). Layer A
+        // clamp parity: when the request was rewritten (a range/COUNT clamped
+        // down to the row cap) log the ORIGINAL client request in `sql` and the
+        // forwarded (clamped) form in `sql_forwarded`, decision "rewritten" —
+        // otherwise decision "allowed" with just the (identical) request in
+        // `sql` and no `sql_forwarded`.
+        ev.sql = Some(render(orig_args));
+        if plan.clamped {
+            ev.sql_forwarded = Some(render(&plan.args));
+            ev.decision = Some("rewritten".into());
+        } else {
+            ev.decision = Some("allowed".into());
+        }
         ev.rows = rows;
         ev.masked = outcome.masked;
         self.shared.audit.emit(ev);
@@ -795,7 +842,8 @@ impl Session {
             let mut cap = AuditEvent::base(&self.session_id, "rewritten");
             cap.engine = Some("redis".into());
             cap.kind = Some(plan.name.clone());
-            cap.sql = Some(render(&plan.args));
+            cap.sql = Some(render(orig_args));
+            cap.decision = Some("rewritten".into());
             cap.reason = Some("row cap".into());
             cap.rows = rows;
             self.shared.audit.emit(cap);

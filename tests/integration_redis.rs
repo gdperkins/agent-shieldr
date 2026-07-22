@@ -689,6 +689,239 @@ async fn scan_budget_zeroes_cursor() {
     }
 }
 
+/// Final-review Finding 1: `ZSCAN key 0 NOSCORES` (a Redis 8 option that makes
+/// the inner array members-only instead of member/score pairs) is refused at
+/// classify — an unrecognized SCAN-family option is deny-by-default, closing
+/// the masking-stride bypass where odd-index members would be forwarded
+/// plaintext. The refusal is in-proxy (never reaches the upstream), so the
+/// error names `dbshield` and the connection stays healthy for a plain ZSCAN.
+#[tokio::test]
+async fn zscan_noscores_refused_no_leak() {
+    for &tag in TAGS {
+        // Whole-value redact rule on the zset key: were NOSCORES to slip
+        // through, the members (odd indexes under the pairs assumption) would
+        // be forwarded UNMASKED — this is exactly the leak the refusal closes.
+        let env = start_env(tag, |s| {
+            s.redis_masks = RedisMaskRule::parse_list("z:redact").unwrap();
+        })
+        .await;
+
+        // Seed a real sorted set (root, bypassing the proxy).
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let _: i64 = redis::cmd("ZADD")
+            .arg("z")
+            .arg(1)
+            .arg("m1")
+            .arg(2)
+            .arg("m2")
+            .arg(3)
+            .arg("m3")
+            .query_async(&mut root)
+            .await
+            .unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let err = redis::cmd("ZSCAN")
+            .arg("z")
+            .arg(0)
+            .arg("NOSCORES")
+            .query_async::<redis::Value>(&mut c)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dbshield"),
+            "ZSCAN NOSCORES must be refused in-proxy (tag {tag}): {err}"
+        );
+
+        // The connection survived the refusal: a plain ZSCAN still succeeds and
+        // its members come back masked (whole-value redact), never plaintext.
+        let (_cur, batch): (u64, Vec<String>) = redis::cmd("ZSCAN")
+            .arg("z")
+            .arg(0)
+            .query_async(&mut c)
+            .await
+            .expect("plain ZSCAN must still succeed after the refusal");
+        assert!(
+            !batch.iter().any(|x| x == "m1" || x == "m2" || x == "m3"),
+            "members must be masked, not plaintext (tag {tag}): {batch:?}"
+        );
+    }
+}
+
+/// Final-review Finding 3: a SCAN-family command that draws an upstream error
+/// (here `SSCAN` on a string key → WRONGTYPE) has that error RELAYED verbatim
+/// to the client instead of tearing the session down — the reply is a
+/// non-array, so the scan path forwards it without splitting. A subsequent GET
+/// on the same connection proves the session survived.
+#[tokio::test]
+async fn sscan_wrongtype_relayed_session_survives() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let mut c = through_proxy(&env).await;
+
+        // `greeting` is a STRING key; SSCAN expects a set → upstream WRONGTYPE.
+        let err = redis::cmd("SSCAN")
+            .arg("greeting")
+            .arg(0)
+            .query_async::<redis::Value>(&mut c)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().to_uppercase().contains("WRONGTYPE"),
+            "upstream WRONGTYPE must be relayed, not swallowed (tag {tag}): {err}"
+        );
+
+        // Session survived the relayed error: the next command still works.
+        let g: String = redis::cmd("GET")
+            .arg("greeting")
+            .query_async(&mut c)
+            .await
+            .expect("session must survive a relayed SCAN-family error");
+        assert_eq!(g, "hello", "tag {tag}");
+    }
+}
+
+/// Final-review Finding 2: `RESET` drops the live upstream connection so the
+/// next command lazily re-dials and returns to the URL's initial db (0) —
+/// resetting only `self.db` would leave the still-open connection on whatever
+/// db a prior `SELECT` set. Proven by SELECTing db 3 (where a distinct key was
+/// seeded), RESETting, then confirming the db-0 key is visible and the
+/// db-3-only key reads as null (we are genuinely back on db 0).
+#[tokio::test]
+async fn reset_restores_initial_db() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+
+        // Seed a key that exists ONLY in db 3 (dedicated root client on db 3).
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let client3 =
+            redis::Client::open(format!("redis://:rootpw@127.0.0.1:{db_port}/3")).unwrap();
+        let mut root3 = client3.get_multiplexed_async_connection().await.unwrap();
+        let _: () = root3.set("db3only", "v3").await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+
+        // SELECT 3 is relayed; the session now tracks db 3 and sees its key.
+        let ok: String = redis::cmd("SELECT")
+            .arg(3)
+            .query_async(&mut c)
+            .await
+            .expect("SELECT 3 must succeed");
+        assert_eq!(ok, "OK", "tag {tag}");
+        let seen: Option<String> = redis::cmd("GET")
+            .arg("db3only")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.as_deref(),
+            Some("v3"),
+            "db-3 key must be visible while on db 3 (tag {tag})"
+        );
+
+        // RESET drops the upstream; the re-dial restores db 0.
+        let reset: String = redis::cmd("RESET")
+            .query_async(&mut c)
+            .await
+            .expect("RESET must reply +RESET");
+        assert_eq!(reset, "RESET", "tag {tag}");
+
+        // Back on db 0: the db-0 key is visible, the db-3-only key is not.
+        let g: Option<String> = redis::cmd("GET")
+            .arg("greeting")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(
+            g.as_deref(),
+            Some("hello"),
+            "db-0 key must be visible after RESET (tag {tag})"
+        );
+        let gone: Option<String> = redis::cmd("GET")
+            .arg("db3only")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(
+            gone, None,
+            "after RESET the session must be back on db 0, not db 3 (tag {tag})"
+        );
+    }
+}
+
+/// Final-review Finding 4: audit parity with the sibling engines. A Layer A
+/// clamp (`LRANGE l 0 -1` rewritten to `0 99` under the 100-row cap) produces a
+/// statement event with decision "rewritten", the ORIGINAL request in `sql`,
+/// and the forwarded (clamped) form in `sql_forwarded`; an unclamped GET
+/// carries decision "allowed" and no `sql_forwarded`.
+#[tokio::test]
+async fn audit_decision_and_forwarded_parity() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+
+        // Seed a list long enough that the clamped `0 99` returns a full 100
+        // elements (so no Layer B truncation muddies the statement event).
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let vals: Vec<String> = (0..150).map(|i| format!("e{i}")).collect();
+        let _: () = root.rpush("l", vals).await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let _: Vec<String> = redis::cmd("LRANGE")
+            .arg("l")
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut c)
+            .await
+            .expect("LRANGE must succeed");
+        let _: String = redis::cmd("GET")
+            .arg("greeting")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+
+        let events = read_audit(&env).await;
+        let lrange = events
+            .iter()
+            .find(|e| e.event == "statement" && e.kind.as_deref() == Some("lrange"))
+            .unwrap_or_else(|| panic!("missing lrange statement event (tag {tag}): {events:?}"));
+        assert_eq!(
+            lrange.decision.as_deref(),
+            Some("rewritten"),
+            "a Layer A clamp must decision=rewritten (tag {tag}): {lrange:?}"
+        );
+        assert!(
+            lrange.sql.as_deref().unwrap_or_default().contains("0 -1"),
+            "sql must log the ORIGINAL request (tag {tag}): {:?}",
+            lrange.sql
+        );
+        assert!(
+            lrange
+                .sql_forwarded
+                .as_deref()
+                .unwrap_or_default()
+                .contains("0 99"),
+            "sql_forwarded must log the clamped request (tag {tag}): {:?}",
+            lrange.sql_forwarded
+        );
+
+        let get = events
+            .iter()
+            .find(|e| e.event == "statement" && e.kind.as_deref() == Some("get"))
+            .unwrap_or_else(|| panic!("missing get statement event (tag {tag}): {events:?}"));
+        assert_eq!(
+            get.decision.as_deref(),
+            Some("allowed"),
+            "an unclamped read must decision=allowed (tag {tag}): {get:?}"
+        );
+        assert!(
+            get.sql_forwarded.is_none(),
+            "an unclamped command carries no sql_forwarded (tag {tag}): {get:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // M5: masking, live against a real server.
 // ---------------------------------------------------------------------------
