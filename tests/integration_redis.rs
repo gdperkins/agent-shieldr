@@ -288,3 +288,221 @@ async fn hello3_downgrade_and_audit_events() {
         );
     }
 }
+
+/// Drives a raw `SCAN <cursor> COUNT <count>` loop to completion (cursor `0`)
+/// over `conn`, collecting every key returned across all batches. Raw
+/// `redis::cmd` (not the crate's `scan`/`Iter` helpers, which manage cursors
+/// internally) so the caller controls the exact cursor value sent each round
+/// — required both to prove the proxy's rewritten cursors round-trip and, in
+/// the fabricated-cursor test, to present an arbitrary one. Returns the
+/// collected keys and the number of round-trips the loop took (a >1 count
+/// proves the known-cursor admit path was actually exercised across
+/// batches, not just on a single-shot reply).
+async fn scan_all(
+    conn: &mut redis::aio::MultiplexedConnection,
+    count: &str,
+) -> (Vec<String>, usize) {
+    let mut cursor: u64 = 0;
+    let mut keys = Vec::new();
+    let mut iterations = 0usize;
+    loop {
+        let (next, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(count)
+            .query_async(conn)
+            .await
+            .expect("SCAN must succeed");
+        keys.extend(batch);
+        iterations += 1;
+        cursor = next;
+        if cursor == 0 {
+            break;
+        }
+    }
+    (keys, iterations)
+}
+
+#[tokio::test]
+async fn deny_keys_refuse_and_filter() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| s.deny_tables = vec!["secret:*".into()]).await;
+        let mut c = through_proxy(&env).await;
+
+        // A direct GET of a denied key is refused in-proxy.
+        let err = redis::cmd("GET")
+            .arg("secret:1")
+            .query_async::<String>(&mut c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dbshield"), "{err}");
+
+        // Full SCAN iteration through the proxy: 300+ `bulk:*` keys plus
+        // `greeting`/`biglist`/`user:1`/`secret:1` guarantee COUNT 10 takes
+        // many round-trips, so this genuinely exercises the known-cursor
+        // admit path across batches, not a single-shot reply.
+        let (keys, iterations) = scan_all(&mut c, "10").await;
+        assert!(
+            iterations > 1,
+            "expected a multi-batch SCAN iteration, got {iterations} (tag {tag})"
+        );
+        assert!(
+            keys.iter().any(|k| k == "bulk:0"),
+            "missing non-denied key bulk:0 (tag {tag})"
+        );
+        assert!(
+            keys.iter().any(|k| k == "greeting"),
+            "missing non-denied key greeting (tag {tag})"
+        );
+        assert!(
+            !keys.iter().any(|k| k.starts_with("secret:")),
+            "denied key leaked through proxy SCAN: {keys:?} (tag {tag})"
+        );
+
+        // Control: the root connection (bypassing the proxy) sees `secret:1`
+        // in its own SCAN — proving the key genuinely exists and it is only
+        // the proxy that filters it out.
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let (root_keys, _) = scan_all(&mut root, "10").await;
+        assert!(
+            root_keys.iter().any(|k| k == "secret:1"),
+            "control failed: root scan should see secret:1 (tag {tag})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fabricated_scan_cursor_refused() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let mut c = through_proxy(&env).await;
+
+        // A cursor the proxy never handed out is refused, with no upstream
+        // contact — the registry rejects it outright.
+        let err = redis::cmd("SCAN")
+            .arg(12345)
+            .query_async::<redis::Value>(&mut c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown SCAN cursor"), "{err}");
+
+        // A legitimate iteration: SCAN 0 COUNT 10 admits (cursor 0 is always
+        // New) and returns a cursor the proxy itself registered. With 300+
+        // seeded keys this is not expected to finish in one round-trip.
+        let (cursor1, _batch1): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(0)
+            .arg("COUNT")
+            .arg("10")
+            .query_async(&mut c)
+            .await
+            .expect("first SCAN must succeed");
+        assert_ne!(
+            cursor1, 0,
+            "expected a multi-batch iteration given 300+ seeded keys (tag {tag})"
+        );
+
+        // Presenting the proxy's own cursor back is admitted (Known) and
+        // succeeds.
+        let (_cursor2, _batch2): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor1)
+            .arg("COUNT")
+            .arg("10")
+            .query_async(&mut c)
+            .await
+            .expect("continuing with the proxy's own cursor must succeed");
+
+        // Replaying the same cursor a second time must be refused:
+        // `admit()` consumes (removes) the entry on the first match, so a
+        // repeat presentation is indistinguishable from a fabricated one.
+        // Sequential on the same connection — no concurrency, no race.
+        let err = redis::cmd("SCAN")
+            .arg(cursor1)
+            .arg("COUNT")
+            .arg("10")
+            .query_async::<redis::Value>(&mut c)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown SCAN cursor"),
+            "replay of a consumed cursor must be refused: {err} (tag {tag})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hscan_sscan_relay_intact() {
+    for &tag in TAGS {
+        let env = start_env(tag, |s| s.deny_tables = vec!["secret:*".into()]).await;
+
+        // Seed a set alongside the existing `user:1` hash (root, bypassing
+        // the proxy — write commands are not relayed).
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let _: i64 = redis::cmd("SADD")
+            .arg("tags")
+            .arg("a")
+            .arg("b")
+            .arg("c")
+            .arg("d")
+            .arg("e")
+            .query_async(&mut root)
+            .await
+            .unwrap();
+
+        let mut c = through_proxy(&env).await;
+
+        // Full HSCAN iteration over `user:1` returns all 3 field/value
+        // pairs, despite deny_tables being set (element scans of a
+        // non-denied key are untouched — HSCAN's inner elements are fields,
+        // not keys, so the SCAN deny-filter does not apply to them).
+        let mut cursor: u64 = 0;
+        let mut flat: Vec<String> = Vec::new();
+        loop {
+            let (next, batch): (u64, Vec<String>) = redis::cmd("HSCAN")
+                .arg("user:1")
+                .arg(cursor)
+                .query_async(&mut c)
+                .await
+                .expect("HSCAN must succeed");
+            flat.extend(batch);
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert_eq!(flat.len(), 6, "expected 3 field/value pairs (tag {tag})");
+        let mut fields = std::collections::HashMap::new();
+        for pair in flat.chunks(2) {
+            fields.insert(pair[0].clone(), pair[1].clone());
+        }
+        assert_eq!(fields.len(), 3, "tag {tag}");
+        assert_eq!(fields.get("email").map(String::as_str), Some("a@x.com"));
+        assert_eq!(fields.get("name").map(String::as_str), Some("Ada"));
+        assert_eq!(fields.get("ssn").map(String::as_str), Some("123-45-6789"));
+
+        // Full SSCAN iteration over `tags` returns all 5 members.
+        let mut cursor: u64 = 0;
+        let mut members: Vec<String> = Vec::new();
+        loop {
+            let (next, batch): (u64, Vec<String>) = redis::cmd("SSCAN")
+                .arg("tags")
+                .arg(cursor)
+                .query_async(&mut c)
+                .await
+                .expect("SSCAN must succeed");
+            members.extend(batch);
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert_eq!(members.len(), 5, "tag {tag}");
+        for m in ["a", "b", "c", "d", "e"] {
+            assert!(
+                members.iter().any(|x| x == m),
+                "missing member {m} (tag {tag})"
+            );
+        }
+    }
+}
