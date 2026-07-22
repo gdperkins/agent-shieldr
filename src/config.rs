@@ -931,6 +931,14 @@ pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
         }
     }
 
+    // rediss:// URLs must guarantee TLS; deny downgrades via query params
+    if secure && matches!(sslmode, SslMode::Disable | SslMode::Prefer) {
+        return Err(invalid(
+            "rediss:// requires TLS (sslmode require or stricter); remove tls=false / sslmode=disable/prefer",
+        )
+        .into());
+    }
+
     Ok(UpstreamConfig {
         host,
         port,
@@ -1352,10 +1360,18 @@ mod tests {
 
     #[test]
     fn rediss_scheme_requires_tls() {
+        // Valid: rediss:// with default or stricter modes
         let (_, cfg) = parse_upstream_url("rediss://u:p@host/0").unwrap();
         assert_eq!(cfg.sslmode, SslMode::Require);
         let (_, cfg) = parse_upstream_url("redis://u:p@host/0?tls=true").unwrap();
         assert_eq!(cfg.sslmode, SslMode::Require);
+        let (_, cfg) = parse_upstream_url("rediss://u:p@host/0?sslmode=verify-full").unwrap();
+        assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+
+        // Invalid: rediss:// with query params trying to downgrade TLS
+        assert!(parse_upstream_url("rediss://u:p@host/0?tls=false").is_err());
+        assert!(parse_upstream_url("rediss://u:p@host/0?sslmode=disable").is_err());
+        assert!(parse_upstream_url("rediss://u:p@host/0?sslmode=prefer").is_err());
     }
 
     #[test]
