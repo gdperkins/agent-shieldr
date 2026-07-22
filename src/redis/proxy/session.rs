@@ -4,13 +4,18 @@
 //! upstream and stream the reply back. Layer 1 (the command allowlist) runs
 //! in `classify`; layer 2 is the preflight-verified read-only upstream user.
 //!
-//! The data path streams reply frames verbatim (`relay_raw`) — no result set
-//! is ever buffered — with two deliberate exceptions: a `SELECT` reply is
-//! read buffered (it is tiny) so the session can learn the new db index
-//! after the upstream accepts it, and a SCAN-family reply (`ReplyShape::Scan`)
-//! is read buffered so its cursor can be checked against the per-session
-//! `ScanRegistry` and its keys deny-filtered. Masking and the runtime row cap
-//! (beyond SCAN's row *accounting*) arrive in later tasks.
+//! The data path never buffers a full result set. Scalar/metadata shapes
+//! (`Opaque`/`Value`/`FieldValue`) are streamed verbatim (`relay_raw`);
+//! array shapes are streamed element-by-element through `forward_array_capped`,
+//! which truncates the reply to `max_rows` in flight (Layer B) — keeping the
+//! leading `allowed_elements` verbatim and discarding the overflow via
+//! `read_value_discard`, so the frame stays byte-synced without ever holding
+//! the array in memory. Two shapes are read buffered by design: a `SELECT`
+//! reply (tiny) so the session can learn the new db index once the upstream
+//! accepts it, and a SCAN-family reply (`ReplyShape::Scan`) so its cursor can
+//! be checked against the per-session `ScanRegistry`, its keys deny-filtered,
+//! and the cross-batch row budget enforced (truncate + zero the cursor when
+//! the cap is reached). Masking arrives in a later task.
 
 use super::preflight::ServerSnapshot;
 use super::upstream::{self, UpstreamConn};
@@ -33,8 +38,9 @@ const SCAN_REGISTRY_CAPACITY: usize = 128;
 
 /// One in-flight SCAN-family iteration: the cursor the proxy handed the
 /// client, which db/command-shape it belongs to, and the row count
-/// accumulated across prior batches (Layer B's cross-batch accounting; the
-/// cap itself is enforced starting Task 12).
+/// accumulated across prior batches (Layer B's cross-batch accounting, used
+/// to enforce the `max_rows` budget over the whole iteration in
+/// `forward_scan_reply`).
 #[derive(Debug, Clone)]
 struct ScanEntry {
     db: u32,
@@ -150,6 +156,28 @@ fn parse_scan_cursor(args: &[Vec<u8>], idx: usize) -> Option<u64> {
     args.get(idx)
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// What forwarding one reply produced, for the audit tail. `rows` is the
+/// logical rows delivered to the client (array elements / stride) for
+/// row-accounted shapes, `None` for scalar/metadata shapes that carry no row
+/// count. `truncated` is set when Layer B dropped over-cap elements (or the
+/// SCAN budget zeroed the cursor), driving the extra `rewritten`/"row cap"
+/// audit event.
+#[derive(Debug, Clone, Copy)]
+struct ReplyOutcome {
+    rows: Option<i64>,
+    truncated: bool,
+}
+
+impl ReplyOutcome {
+    /// A verbatim relay with no row accounting and no truncation.
+    fn passthrough() -> ReplyOutcome {
+        ReplyOutcome {
+            rows: None,
+            truncated: false,
+        }
+    }
 }
 
 pub struct Session {
@@ -271,29 +299,38 @@ impl Session {
 
         let timeout = self.shared.settings.timeout;
         let is_select = plan.name == "select";
-        match tokio::time::timeout(timeout, self.forward_reply(is_select, &plan)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
-            Err(_elapsed) => {
-                // Best-effort notice; the frame boundary is unknowable, so we
-                // cannot keep the session alive regardless of the write result.
-                let _ = self
-                    .reply_raw(wire::encode_error("ERR dbshield: upstream timeout"))
-                    .await;
-                bail!("upstream reply timed out for command '{}'", plan.name);
-            }
-        }
+        let outcome =
+            match tokio::time::timeout(timeout, self.forward_reply(is_select, &plan)).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
+                Err(_elapsed) => {
+                    // Best-effort notice; the frame boundary is unknowable, so we
+                    // cannot keep the session alive regardless of the write result.
+                    let _ = self
+                        .reply_raw(wire::encode_error("ERR dbshield: upstream timeout"))
+                        .await;
+                    bail!("upstream reply timed out for command '{}'", plan.name);
+                }
+            };
 
-        self.audit_statement(&plan);
+        self.audit_reply(&plan, outcome);
         Ok(())
     }
 
-    /// Streams (or, for `SELECT`, buffers) one upstream reply to the client.
-    /// For every command except `SELECT` this is a verbatim `relay_raw` — no
-    /// result set is buffered. `SELECT` is the one exception: its reply is
-    /// tiny, and the session must inspect it to advance `self.db` only when the
-    /// upstream actually accepts the switch (`+OK`).
-    async fn forward_reply(&mut self, is_select: bool, plan: &RelayPlan) -> Result<()> {
+    /// Forwards one upstream reply to the client, dispatching on the command's
+    /// `ReplyShape`:
+    ///   - `SELECT` (checked first, before the shape match): buffered — its
+    ///     reply is tiny and the session must inspect it to advance `self.db`
+    ///     only when the upstream accepts the switch (`+OK`).
+    ///   - `Opaque`/`Value`/`FieldValue`: verbatim `relay_raw`. Metadata and
+    ///     single values are never row-capped (a DECISIONS-noted design); their
+    ///     masking arrives in Task 13.
+    ///   - array shapes (`Values`, `PositionalValues`, `PositionalFieldValues`,
+    ///     `Pairs`, `HashValues`): streamed with Layer B truncation
+    ///     (`forward_array_capped`).
+    ///
+    /// `Scan` never reaches here — it is routed to `relay_scan` in `relay`.
+    async fn forward_reply(&mut self, is_select: bool, plan: &RelayPlan) -> Result<ReplyOutcome> {
         if is_select {
             let up = self.upstream.as_mut().expect("upstream dialed by relay");
             let reply = up
@@ -319,18 +356,126 @@ impl Session {
                     }
                 }
             }
-        } else {
-            let up = self.upstream.as_mut().expect("upstream dialed by relay");
+            return Ok(ReplyOutcome::passthrough());
+        }
+
+        match plan.shape {
+            ReplyShape::Opaque | ReplyShape::Value | ReplyShape::FieldValue => {
+                let up = self.upstream.as_mut().expect("upstream dialed by relay");
+                up.rd
+                    .relay_raw(&mut self.client_wr)
+                    .await
+                    .context("relaying reply to client")?;
+                self.client_wr
+                    .flush()
+                    .await
+                    .context("flushing relayed reply")?;
+                Ok(ReplyOutcome::passthrough())
+            }
+            ReplyShape::Values
+            | ReplyShape::PositionalValues
+            | ReplyShape::PositionalFieldValues
+            | ReplyShape::Pairs
+            | ReplyShape::HashValues => self.forward_array_capped(plan).await,
+            // Scan is intercepted by `relay` and handled in `relay_scan`.
+            ReplyShape::Scan => unreachable!("Scan shape is handled by relay_scan"),
+        }
+    }
+
+    /// Streams an array-shaped reply to the client, truncating it to the row
+    /// cap in flight without ever buffering the result set. Reads the reply
+    /// header: a non-`Array` header (an error, a null, or a scalar surprise)
+    /// is forwarded verbatim and never capped. For `Array(n)`, at most
+    /// `allowed_elements(n, stride, max_rows)` leading elements are relayed
+    /// (pair-aligned via `stride` so a `field,value`/`member,score` pair is
+    /// never split), the remainder discarded through `read_value_discard` so
+    /// the frame stays byte-synced for the next command. A truncation is
+    /// reported back so the caller can emit the `rewritten`/"row cap" audit
+    /// event.
+    async fn forward_array_capped(&mut self, plan: &RelayPlan) -> Result<ReplyOutcome> {
+        let stride = reply::row_stride(plan.shape, &plan.name, plan.withscores);
+        let stride_i = stride as i64;
+        let max_rows = self.shared.settings.max_rows;
+        let up = self.upstream.as_mut().expect("upstream dialed by relay");
+
+        let header = up
+            .rd
+            .read_header()
+            .await
+            .context("reading array reply header")?;
+        let n = match header {
+            wire::RespHeader::Array(n) if n >= 0 => n,
+            // Errors (e.g. WRONGTYPE), null bulk/array, or an unexpected scalar
+            // for a shape we expected to be an array: forward verbatim, never
+            // capped. The header line is already consumed, so re-encode it and
+            // stream a bulk body if one follows; every other header has none.
+            other => {
+                let mut buf = Vec::new();
+                wire::encode_header(&other, &mut buf);
+                self.client_wr
+                    .write_all(&buf)
+                    .await
+                    .context("forwarding non-array reply header")?;
+                if let wire::RespHeader::Bulk(len) = other {
+                    if len >= 0 {
+                        up.rd
+                            .copy_bulk_body(len as usize, &mut self.client_wr)
+                            .await
+                            .context("forwarding non-array bulk body")?;
+                    }
+                }
+                self.client_wr
+                    .flush()
+                    .await
+                    .context("flushing non-array reply")?;
+                return Ok(ReplyOutcome::passthrough());
+            }
+        };
+
+        let keep = reply::allowed_elements(n, stride, max_rows);
+        debug_assert!((0..=n).contains(&keep), "keep {keep} out of 0..={n}");
+        // Positional shapes (MGET/HMGET) map each reply element to a request
+        // arg 1:1; an over-cap request is refused at classify (Layer A), so
+        // truncation here would be a bug (it would desync the mapping).
+        if matches!(
+            plan.shape,
+            ReplyShape::PositionalValues | ReplyShape::PositionalFieldValues
+        ) {
+            debug_assert!(
+                keep == n,
+                "positional shape must be refused over-cap at classify, never truncated here"
+            );
+        }
+
+        // Truncated (or not) array header, then `keep` elements verbatim,
+        // then discard the overflow — one contiguous frame to the client.
+        let mut buf = Vec::new();
+        wire::encode_array_header(keep, &mut buf);
+        self.client_wr
+            .write_all(&buf)
+            .await
+            .context("writing array reply header")?;
+        for _ in 0..keep {
             up.rd
                 .relay_raw(&mut self.client_wr)
                 .await
-                .context("relaying reply to client")?;
-            self.client_wr
-                .flush()
-                .await
-                .context("flushing relayed reply")?;
+                .context("relaying array element")?;
         }
-        Ok(())
+        for _ in keep..n {
+            up.rd
+                .read_value_discard()
+                .await
+                .context("discarding over-cap array element")?;
+        }
+        self.client_wr
+            .flush()
+            .await
+            .context("flushing array reply")?;
+
+        Ok(ReplyOutcome {
+            rows: Some(keep / stride_i),
+            truncated: keep < n,
+        })
     }
 
     /// Relays one SCAN-family command (`SCAN`/`SSCAN`/`HSCAN`/`ZSCAN`). The
@@ -368,13 +513,13 @@ impl Session {
         }
 
         let timeout = self.shared.settings.timeout;
-        match tokio::time::timeout(
+        let outcome = match tokio::time::timeout(
             timeout,
             self.forward_scan_reply(&fingerprint, rows_so_far, &plan),
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(outcome)) => outcome,
             Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
             Err(_elapsed) => {
                 let _ = self
@@ -382,22 +527,37 @@ impl Session {
                     .await;
                 bail!("upstream reply timed out for command '{}'", plan.name);
             }
-        }
+        };
 
-        self.audit_statement(&plan);
+        self.audit_reply(&plan, outcome);
         Ok(())
     }
 
-    /// Reads the buffered SCAN-family reply, deny-filters plain `SCAN`'s
-    /// inner keys, registers the returned cursor (a no-op if it is `0` —
-    /// iteration complete) with the accumulated row count, and forwards the
-    /// rebuilt reply to the client.
+    /// Reads the buffered SCAN-family reply, deny-filters plain `SCAN`'s inner
+    /// keys, applies the Layer B row budget, and forwards the rebuilt reply.
+    ///
+    /// The budget is `max_rows` *total* logical rows across the whole
+    /// iteration: `remaining = max_rows - rows_so_far`. Rows are counted
+    /// stride-correctly — `HSCAN`/`ZSCAN` inner arrays are field,value /
+    /// member,score PAIRS (stride 2), so their element count is halved (the
+    /// M2 accounting counted flat elements and double-counted these). When
+    /// this batch's rows would push the total over the cap, the inner array is
+    /// truncated to the remaining allowance (pair-aligned via
+    /// `allowed_elements`, so a pair is never split) AND the returned cursor is
+    /// rewritten to `0` and NOT registered — the client's iteration ends
+    /// exactly at the cap, unable to ask for more. Otherwise the returned
+    /// cursor is registered (a no-op if it is already `0`) with the
+    /// accumulated total.
     async fn forward_scan_reply(
         &mut self,
         fingerprint: &[u8],
         rows_so_far: i64,
         plan: &RelayPlan,
-    ) -> Result<()> {
+    ) -> Result<ReplyOutcome> {
+        let stride = reply::row_stride(ReplyShape::Scan, &plan.name, false);
+        let stride_i = stride as i64;
+        let max_rows = self.shared.settings.max_rows;
+
         let up = self
             .upstream
             .as_mut()
@@ -408,18 +568,36 @@ impl Session {
             .await
             .context("reading SCAN reply upstream")?;
         let (new_cursor, inner) = reply::split_scan_reply(reply)?;
-        let kept = if plan.name == "scan" {
+
+        // Plain SCAN: drop denied keys BEFORE any accounting/truncation, so
+        // the budget is spent only on keys the client actually receives.
+        let mut kept = if plan.name == "scan" {
             let (kept, _dropped) =
                 reply::filter_scan_keys(inner, &self.shared.settings.deny_tables);
             kept
         } else {
             inner
         };
-        if new_cursor != 0 {
-            let rows = rows_so_far + kept.len() as i64;
-            self.scans.register(self.db, fingerprint, new_cursor, rows);
-        }
-        let rebuilt = reply::rebuild_scan_reply(new_cursor, kept);
+
+        let remaining = (max_rows - rows_so_far).max(0);
+        let keep_elems = reply::allowed_elements(kept.len() as i64, stride, remaining);
+        let truncated = keep_elems < kept.len() as i64;
+        let batch_rows = keep_elems / stride_i;
+
+        let out_cursor = if truncated {
+            // Cap reached: truncate to the remaining allowance and end the
+            // iteration — zero the cursor, do NOT register it.
+            kept.truncate(keep_elems as usize);
+            0
+        } else {
+            if new_cursor != 0 {
+                self.scans
+                    .register(self.db, fingerprint, new_cursor, rows_so_far + batch_rows);
+            }
+            new_cursor
+        };
+
+        let rebuilt = reply::rebuild_scan_reply(out_cursor, kept);
         let mut buf = Vec::new();
         wire::encode_value(&rebuilt, &mut buf);
         self.client_wr
@@ -430,7 +608,11 @@ impl Session {
             .flush()
             .await
             .context("flushing SCAN reply")?;
-        Ok(())
+
+        Ok(ReplyOutcome {
+            rows: Some(batch_rows),
+            truncated,
+        })
     }
 
     /// Dials the upstream on first use (lazy, mirroring the Mongo engine).
@@ -473,14 +655,29 @@ impl Session {
         Ok(())
     }
 
-    /// Audits one relayed command as an allowed `statement`. Row/mask tallies
-    /// are added by later tasks.
-    fn audit_statement(&self, plan: &RelayPlan) {
+    /// Audits one relayed command. Always emits the allowed `statement` event
+    /// (carrying the logical rows delivered, for row-accounted shapes); when
+    /// Layer B truncated the reply it ALSO emits a `rewritten`/"row cap"
+    /// event — mirroring how the PG/MySQL engines record a cap firing
+    /// alongside, not instead of, the statement.
+    fn audit_reply(&self, plan: &RelayPlan, outcome: ReplyOutcome) {
+        let rows = outcome.rows.map(|r| r.max(0) as u64);
         let mut ev = AuditEvent::base(&self.session_id, "statement");
         ev.engine = Some("redis".into());
         ev.kind = Some(plan.name.clone());
         ev.sql = Some(render(&plan.args));
+        ev.rows = rows;
         self.shared.audit.emit(ev);
+
+        if outcome.truncated {
+            let mut cap = AuditEvent::base(&self.session_id, "rewritten");
+            cap.engine = Some("redis".into());
+            cap.kind = Some(plan.name.clone());
+            cap.sql = Some(render(&plan.args));
+            cap.reason = Some("row cap".into());
+            cap.rows = rows;
+            self.shared.audit.emit(cap);
+        }
     }
 
     async fn reply_value(&mut self, value: &RespValue) -> Result<()> {

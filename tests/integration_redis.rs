@@ -330,7 +330,16 @@ async fn scan_all(
 #[tokio::test]
 async fn deny_keys_refuse_and_filter() {
     for &tag in TAGS {
-        let env = start_env(tag, |s| s.deny_tables = vec!["secret:*".into()]).await;
+        // Raise the row cap above the whole seeded keyspace: this test scans
+        // it end to end to prove deny-filtering and multi-batch admit, which
+        // the Layer B cumulative SCAN budget (default 100) would otherwise cut
+        // short before `bulk:0`/`greeting` are guaranteed to appear. The cap
+        // itself is exercised by `scan_budget_zeroes_cursor`.
+        let env = start_env(tag, |s| {
+            s.deny_tables = vec!["secret:*".into()];
+            s.max_rows = 10_000;
+        })
+        .await;
         let mut c = through_proxy(&env).await;
 
         // A direct GET of a denied key is refused in-proxy.
@@ -520,5 +529,150 @@ async fn hscan_sscan_relay_intact() {
                 "missing member {m} (tag {tag})"
             );
         }
+    }
+}
+
+/// Layer A path: an over-cap `LRANGE` whose window is clampable is rewritten
+/// down to `0..max_rows-1` before relaying, so the upstream never streams more
+/// than the cap. The client asks for 201 elements and gets exactly 100 (Layer
+/// A clamped `0 200` to `0 99`); no Layer B truncation is even needed.
+#[tokio::test]
+async fn lrange_capped() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+
+        // Root seeds a 500-element list (bypassing the proxy — writes are
+        // never relayed). One RPUSH with all values keeps the seed fast.
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let vals: Vec<String> = (0..500).map(|i| format!("e{i}")).collect();
+        let _: () = root.rpush("l", vals).await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let got: Vec<String> = c.lrange("l", 0, 200).await.unwrap();
+        assert_eq!(
+            got.len(),
+            100,
+            "LRANGE l 0 200 must be Layer-A clamped to 100 elements (tag {tag})"
+        );
+        // Clamped from the head: the first 100 list elements, in order.
+        assert_eq!(got[0], "e0", "tag {tag}");
+        assert_eq!(got[99], "e99", "tag {tag}");
+    }
+}
+
+/// Layer B path: `SMEMBERS` has no range/COUNT clause for Layer A to clamp, so
+/// an over-cap reply must be truncated in flight. A 300-member set comes back
+/// as exactly 100 members, and a `rewritten`/"row cap" audit event is emitted
+/// alongside the statement.
+#[tokio::test]
+async fn layer_b_truncates_unclampable() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let members: Vec<String> = (0..300).map(|i| format!("m{i}")).collect();
+        let _: () = root.sadd("bigset", members).await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        let got: Vec<String> = c.smembers("bigset").await.unwrap();
+        assert_eq!(
+            got.len(),
+            100,
+            "SMEMBERS of a 300-member set must be Layer-B truncated to the cap (tag {tag})"
+        );
+
+        let events = read_audit(&env).await;
+        assert!(
+            events.iter().any(|e| e.event == "statement"
+                && e.kind.as_deref() == Some("smembers")
+                && e.rows == Some(100)),
+            "statement event must record 100 kept rows (tag {tag}): {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.event == "rewritten"
+                && e.reason.as_deref() == Some("row cap")
+                && e.kind.as_deref() == Some("smembers")
+                && e.rows == Some(100)),
+            "a row-cap rewritten event must accompany the truncated reply (tag {tag}): {events:?}"
+        );
+    }
+}
+
+/// Layer B pair alignment: `HGETALL` returns flat field,value pairs (stride
+/// 2). A 150-field hash (300 array elements) is truncated to exactly 100
+/// *pairs* (200 elements) — never a dangling half-pair — so the redis crate
+/// parses it cleanly into a 100-entry map.
+#[tokio::test]
+async fn hgetall_pair_boundary() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let fields: Vec<(String, String)> = (0..150)
+            .map(|i| (format!("f{i}"), format!("v{i}")))
+            .collect();
+        let _: () = root.hset_multiple("bighash", &fields).await.unwrap();
+
+        let mut c = through_proxy(&env).await;
+        // Parsing into a HashMap requires an even, pair-aligned element count:
+        // a dangling half-pair would make this decode fail.
+        let map: std::collections::HashMap<String, String> = c.hgetall("bighash").await.unwrap();
+        assert_eq!(
+            map.len(),
+            100,
+            "HGETALL of a 150-field hash must truncate to exactly 100 pairs (tag {tag})"
+        );
+        // Every kept entry is a genuine field/value pair from the hash.
+        for (k, v) in &map {
+            let idx = k.strip_prefix('f').expect("field name shape");
+            assert_eq!(v, &format!("v{idx}"), "pair misaligned for {k} (tag {tag})");
+        }
+
+        // Frame sync: a second command on the same connection succeeds right
+        // after the truncated reply (proof the discard left no stray bytes).
+        let pong: String = redis::cmd("PING").query_async(&mut c).await.unwrap();
+        assert_eq!(
+            pong, "PONG",
+            "session desynced after truncated HGETALL (tag {tag})"
+        );
+    }
+}
+
+/// SCAN budget: the cumulative row cap applies across the whole iteration.
+/// Iterating `SCAN COUNT 10` over a keyspace far larger than the cap collects
+/// exactly `max_rows` keys and then terminates because the proxy zeroed the
+/// cursor — even though the root user's own scan sees the full keyspace.
+#[tokio::test]
+async fn scan_budget_zeroes_cursor() {
+    for &tag in TAGS {
+        let env = start_env(tag, |_| {}).await;
+        let mut c = through_proxy(&env).await;
+
+        // The seeded db 0 holds 300 `bulk:*` keys plus greeting/secret:1/
+        // biglist/user:1 — well over the 100-row cap. The iteration must stop
+        // at exactly 100 with a zeroed cursor, regardless of which 100.
+        let (keys, iterations) = scan_all(&mut c, "10").await;
+        assert_eq!(
+            keys.len(),
+            100,
+            "cumulative SCAN budget must cap the iteration at max_rows keys (tag {tag})"
+        );
+        assert!(
+            iterations > 1,
+            "expected a multi-batch iteration before the cap fired (tag {tag})"
+        );
+
+        // Control: the root connection (no proxy, no cap) sees far more than
+        // 100 keys — proving the cap, not a small keyspace, ended the loop.
+        let db_port = env._container.get_host_port_ipv4(6379).await.unwrap();
+        let mut root = root_conn(db_port).await;
+        let (root_keys, _) = scan_all(&mut root, "10").await;
+        assert!(
+            root_keys.len() > 100,
+            "control: root scan should see the full (>100-key) keyspace (tag {tag})"
+        );
     }
 }
