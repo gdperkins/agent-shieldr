@@ -839,6 +839,175 @@ fn layer_a_smismember_and_zmscore_member_count_refused() {
     assert!(matches!(classify(&ok, &p), Verdict::Relay(_)));
 }
 
+// --- Layer A option-grammar walk: no key-name/value collisions (Critical
+// fix regression) ---
+
+#[test]
+fn layer_a_sscan_count_named_key_not_misparsed() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // Key literally named "count" must not be mistaken for the COUNT
+    // keyword — options start at index 3 for SSCAN, well past the key.
+    let Verdict::Relay(plan) = classify(&cmd(&["SSCAN", "count", "500000"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args, cmd(&["SSCAN", "count", "500000"]));
+}
+
+#[test]
+fn layer_a_hscan_count_named_key_not_misparsed() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // Key "COUNT", cursor "123456", then a real (in-cap) COUNT option —
+    // the key/cursor must stay untouched and the real option must still be
+    // reachable.
+    let Verdict::Relay(plan) = classify(&cmd(&["HSCAN", "COUNT", "123456", "COUNT", "5"]), &p)
+    else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args, cmd(&["HSCAN", "COUNT", "123456", "COUNT", "5"]));
+
+    // Same shape, but the real COUNT is over-cap: only the trailing value
+    // is rewritten; the key and cursor are untouched.
+    let Verdict::Relay(plan) = classify(&cmd(&["HSCAN", "COUNT", "123456", "COUNT", "500"]), &p)
+    else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[1], b"COUNT".to_vec());
+    assert_eq!(plan.args[2], b"123456".to_vec());
+    assert_eq!(plan.args[3], b"COUNT".to_vec());
+    assert_eq!(plan.args[4], b"100".to_vec());
+}
+
+#[test]
+fn layer_a_zrangebyscore_limit_named_key_not_misparsed() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // Key literally named "LIMIT" must not be mistaken for the LIMIT
+    // keyword — options start at index 4 for ZRANGEBYSCORE, past key/min/max.
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGEBYSCORE", "LIMIT", "5", "10"]), &p) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(plan.args, cmd(&["ZRANGEBYSCORE", "LIMIT", "5", "10"]));
+
+    // A real, over-cap trailing LIMIT clause still clamps; the earlier
+    // in-cap LIMIT clause (here, key/min/max only look like one) is intact.
+    let Verdict::Relay(plan) = classify(
+        &cmd(&["ZRANGEBYSCORE", "LIMIT", "5", "10", "LIMIT", "0", "500"]),
+        &p,
+    ) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[1], b"LIMIT".to_vec());
+    assert_eq!(plan.args[2], b"5".to_vec());
+    assert_eq!(plan.args[3], b"10".to_vec());
+    assert_eq!(plan.args[4], b"LIMIT".to_vec());
+    assert_eq!(plan.args[5], b"0".to_vec());
+    assert_eq!(plan.args[6], b"100".to_vec());
+}
+
+#[test]
+fn layer_a_scan_match_value_named_count_not_misparsed() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // MATCH's pattern value is literally "COUNT"; the real COUNT clause
+    // follows and must still be reached and clamped.
+    let Verdict::Relay(plan) =
+        classify(&cmd(&["SCAN", "0", "MATCH", "COUNT", "COUNT", "99999"]), &p)
+    else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[2], b"MATCH".to_vec());
+    assert_eq!(plan.args[3], b"COUNT".to_vec()); // MATCH pattern value, untouched
+    assert_eq!(plan.args[4], b"COUNT".to_vec());
+    assert_eq!(plan.args[5], b"100".to_vec()); // the real COUNT, clamped
+}
+
+#[test]
+fn layer_a_zrange_index_form_key_named_byscore_not_rerouted() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // Key literally named "byscore" at index 1 must not reroute ZRANGE
+    // into its by-score LIMIT-clamp path — this is index form, and the
+    // index-clamp applies normally.
+    let Verdict::Relay(plan) = classify(&cmd(&["ZRANGE", "byscore", "0", "-1"]), &p) else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[1], b"byscore".to_vec());
+    assert_eq!(plan.args[3], b"99".to_vec());
+}
+
+#[test]
+fn layer_a_hscan_novalues_and_scan_type_walk_correctly() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // MATCH + NOVALUES walk fully without misparsing; no COUNT present.
+    let Verdict::Relay(plan) = classify(&cmd(&["HSCAN", "h", "0", "MATCH", "x", "NOVALUES"]), &p)
+    else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(
+        plan.args,
+        cmd(&["HSCAN", "h", "0", "MATCH", "x", "NOVALUES"])
+    );
+
+    // TYPE + COUNT walk fully; COUNT gets clamped.
+    let Verdict::Relay(plan) = classify(&cmd(&["SCAN", "0", "TYPE", "string", "COUNT", "500"]), &p)
+    else {
+        panic!()
+    };
+    assert!(plan.clamped);
+    assert_eq!(plan.args[5], b"100".to_vec());
+}
+
+#[test]
+fn layer_a_unknown_option_token_stops_walk_untouched() {
+    let p = Policy {
+        deny_keys: &[],
+        max_rows: 100,
+        layer1_enforce: true,
+    };
+    // A bogus token before COUNT stops the walk entirely — the real COUNT
+    // clause past it is never reached, and nothing is rewritten.
+    let Verdict::Relay(plan) = classify(
+        &cmd(&["XRANGE", "x", "-", "+", "BOGUS", "COUNT", "500"]),
+        &p,
+    ) else {
+        panic!()
+    };
+    assert!(!plan.clamped);
+    assert_eq!(
+        plan.args,
+        cmd(&["XRANGE", "x", "-", "+", "BOGUS", "COUNT", "500"])
+    );
+}
+
 #[test]
 fn layer_a_disabled_when_max_rows_non_positive() {
     // max_rows <= 0 disables clamping (and positional refusal) entirely —

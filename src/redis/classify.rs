@@ -441,86 +441,140 @@ fn zrange_is_byscore_or_bylex(args: &[Vec<u8>]) -> bool {
         .any(|a| a.eq_ignore_ascii_case(b"BYSCORE") || a.eq_ignore_ascii_case(b"BYLEX"))
 }
 
-/// `ZRANGEBYSCORE`/`ZRANGEBYLEX`/`ZRANGE ... BYSCORE|BYLEX`'s trailing
-/// `LIMIT offset count` clause. A present clause with `count` over-cap or
-/// `-1` (Redis's "unbounded" sentinel) is rewritten to `max_rows`; an absent
-/// clause is left alone (Layer B truncates the reply instead). Returns
-/// whether a rewrite happened.
-fn clamp_limit_count(args: &mut [Vec<u8>], max_rows: i64) -> bool {
-    if max_rows <= 0 {
-        return false;
-    }
-    let Some(limit_idx) = args.iter().position(|a| a.eq_ignore_ascii_case(b"LIMIT")) else {
-        return false;
-    };
-    let count_idx = limit_idx + 2;
-    let Some(count) = args.get(count_idx).and_then(|a| parse_i64(a)) else {
-        return false;
-    };
-    if count == -1 || count > max_rows {
-        args[count_idx] = max_rows.to_string().into_bytes();
-        true
-    } else {
-        false
+/// One recognized option token in a per-family option grammar: its
+/// keyword, total arity in tokens (the keyword itself plus its value(s)),
+/// and — for a COUNT/LIMIT-style clamp target — the offset from the
+/// keyword's own index to the count value to inspect/rewrite (1 for
+/// `COUNT n`, 2 for `LIMIT off n`).
+struct OptionSpec {
+    name: &'static [u8],
+    arity: usize,
+    clamp_offset: Option<usize>,
+}
+
+const fn opt(name: &'static [u8], arity: usize, clamp_offset: Option<usize>) -> OptionSpec {
+    OptionSpec {
+        name,
+        arity,
+        clamp_offset,
     }
 }
 
-/// A `token COUNT_VALUE` clause (`XRANGE`/`XREVRANGE`'s `COUNT n`, or the
-/// SCAN family's `COUNT n`): clamps `COUNT_VALUE` down to `max_rows` when
-/// it's over-cap, or also when it's `-1` if `treat_neg_one_as_unbounded`
-/// (true for XRANGE/XREVRANGE, whose `COUNT` accepts no such sentinel in
-/// practice but is treated identically to the LIMIT clause for symmetry;
-/// false for SCAN-family COUNT, which is a page-size hint with no unbounded
-/// form — the brief only calls for clamping values that are actually
-/// over-cap there). An absent clause is left alone. Returns whether a
-/// rewrite happened.
-fn clamp_count_token(
+/// `SCAN`'s option grammar: options start at index 2 (`SCAN cursor ...`).
+const SCAN_OPTS: &[OptionSpec] = &[
+    opt(b"MATCH", 2, None),
+    opt(b"COUNT", 2, Some(1)),
+    opt(b"TYPE", 2, None),
+];
+/// `SSCAN`/`ZSCAN`'s option grammar: options start at index 3
+/// (`{S,Z}SCAN key cursor ...`).
+const SSCAN_ZSCAN_OPTS: &[OptionSpec] = &[opt(b"MATCH", 2, None), opt(b"COUNT", 2, Some(1))];
+/// `HSCAN`'s option grammar: options start at index 3
+/// (`HSCAN key cursor ...`).
+const HSCAN_OPTS: &[OptionSpec] = &[
+    opt(b"MATCH", 2, None),
+    opt(b"COUNT", 2, Some(1)),
+    opt(b"NOVALUES", 1, None),
+];
+/// `ZRANGEBYSCORE`/`ZRANGEBYLEX`'s option grammar: options start at index 4
+/// (`ZRANGEBY{SCORE,LEX} key min max ...`).
+const ZRANGEBYSCORE_OPTS: &[OptionSpec] = &[opt(b"WITHSCORES", 1, None), opt(b"LIMIT", 3, Some(2))];
+/// `ZRANGE`'s option grammar when used in its by-score/by-lex form: options
+/// start at index 4 (`ZRANGE key min max ...`), same as `ZRANGEBYSCORE`
+/// plus the mode/direction flags that only `ZRANGE` itself carries.
+const ZRANGE_RANGE_OPTS: &[OptionSpec] = &[
+    opt(b"WITHSCORES", 1, None),
+    opt(b"LIMIT", 3, Some(2)),
+    opt(b"BYSCORE", 1, None),
+    opt(b"BYLEX", 1, None),
+    opt(b"REV", 1, None),
+];
+/// `XRANGE`/`XREVRANGE`'s option grammar: options start at index 4
+/// (`X{,REV}RANGE key start end ...`).
+const XRANGE_OPTS: &[OptionSpec] = &[opt(b"COUNT", 2, Some(1))];
+
+/// Walks a command family's trailing option grammar starting at `start`,
+/// clamping every COUNT/LIMIT-style value it reaches AS AN OPTION TOKEN
+/// (never a key, cursor, MATCH pattern value, or other option's value) down
+/// to `max_rows`. Consuming each recognized option by its declared arity is
+/// what makes this collision-proof: a MATCH pattern that happens to spell
+/// "COUNT", a key literally named "LIMIT", or a second COUNT clause's value
+/// can never be mistaken for the keyword itself, because the walk only ever
+/// inspects the token at the *start* of an option's arity window.
+///
+/// A token that matches none of `opts`, or a recognized option whose
+/// declared arity runs past the end of `args`, stops the walk immediately
+/// and leaves `args` entirely untouched — fail-safe: no partial rewrite,
+/// upstream errors on the bad syntax, and Layer B still caps the reply
+/// regardless. Multiple over-cap clamp targets in one well-formed walk (a
+/// pathological but not-unknown `COUNT n COUNT m` pair, say) are all
+/// clamped. Returns whether any clamp was applied.
+fn walk_options(
     args: &mut [Vec<u8>],
-    token: &[u8],
+    start: usize,
+    opts: &[OptionSpec],
     max_rows: i64,
-    treat_neg_one_as_unbounded: bool,
+    neg_one_is_unbounded: bool,
 ) -> bool {
     if max_rows <= 0 {
         return false;
     }
-    let Some(token_idx) = args.iter().position(|a| a.eq_ignore_ascii_case(token)) else {
-        return false;
-    };
-    let count_idx = token_idx + 1;
-    let Some(count) = args.get(count_idx).and_then(|a| parse_i64(a)) else {
-        return false;
-    };
-    if count > max_rows || (treat_neg_one_as_unbounded && count == -1) {
-        args[count_idx] = max_rows.to_string().into_bytes();
-        true
-    } else {
-        false
+    let mut idx = start;
+    let mut rewrites: Vec<(usize, i64)> = Vec::new();
+    while idx < args.len() {
+        let Some(o) = opts.iter().find(|o| args[idx].eq_ignore_ascii_case(o.name)) else {
+            return false; // unknown token: leave everything untouched
+        };
+        if idx + o.arity > args.len() {
+            return false; // truncated option: malformed, leave untouched
+        }
+        if let Some(offset) = o.clamp_offset {
+            let count_idx = idx + offset;
+            if let Some(count) = parse_i64(&args[count_idx]) {
+                if count > max_rows || (neg_one_is_unbounded && count == -1) {
+                    rewrites.push((count_idx, max_rows));
+                }
+            }
+        }
+        idx += o.arity;
     }
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (i, v) in rewrites {
+        args[i] = v.to_string().into_bytes();
+    }
+    true
 }
 
 /// Layer A request clamps: rewrites the handful of range/COUNT-bearing
 /// commands whose over-cap requests can be safely pre-clamped before
-/// relaying. Every other command (including ones Layer A only partially
-/// covers, like an absent LIMIT/COUNT clause) passes through unclamped —
-/// Layer B still truncates their reply. `max_rows <= 0` disables clamping
-/// entirely (see `Policy::max_rows` doc). Returns the (possibly rewritten)
-/// args and whether a rewrite happened.
+/// relaying, via a per-family option-grammar walk (`walk_options`) so a key
+/// name, pattern value, or other option's value can never collide with the
+/// COUNT/LIMIT keyword being searched for. Every other command (including
+/// ones Layer A only partially covers, like an absent LIMIT/COUNT clause,
+/// or an option grammar the walk doesn't recognize) passes through
+/// unclamped — Layer B still truncates their reply. `max_rows <= 0`
+/// disables clamping entirely (see `Policy::max_rows` doc). Returns the
+/// (possibly rewritten) args and whether a rewrite happened.
 fn apply_layer_a(name: &str, args: &[Vec<u8>], max_rows: i64) -> (Vec<Vec<u8>>, bool) {
     let mut args = args.to_vec();
     let clamped = match name {
         "lrange" | "zrevrange" => clamp_index_range(&mut args, max_rows),
         "zrange" => {
             if zrange_is_byscore_or_bylex(&args) {
-                clamp_limit_count(&mut args, max_rows)
+                walk_options(&mut args, 4, ZRANGE_RANGE_OPTS, max_rows, true)
             } else {
                 clamp_index_range(&mut args, max_rows)
             }
         }
-        "zrangebyscore" | "zrangebylex" => clamp_limit_count(&mut args, max_rows),
-        "xrange" | "xrevrange" => clamp_count_token(&mut args, b"COUNT", max_rows, true),
-        "scan" | "sscan" | "hscan" | "zscan" => {
-            clamp_count_token(&mut args, b"COUNT", max_rows, false)
+        "zrangebyscore" | "zrangebylex" => {
+            walk_options(&mut args, 4, ZRANGEBYSCORE_OPTS, max_rows, true)
         }
+        "xrange" | "xrevrange" => walk_options(&mut args, 4, XRANGE_OPTS, max_rows, true),
+        "scan" => walk_options(&mut args, 2, SCAN_OPTS, max_rows, false),
+        "sscan" | "zscan" => walk_options(&mut args, 3, SSCAN_ZSCAN_OPTS, max_rows, false),
+        "hscan" => walk_options(&mut args, 3, HSCAN_OPTS, max_rows, false),
         _ => false,
     };
     (args, clamped)
