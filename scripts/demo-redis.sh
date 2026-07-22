@@ -9,8 +9,9 @@
 # redis-cli is used to seed/administer the throwaway container either way
 # (via `docker exec`); for the agent walk-through against the *proxy*, a
 # local `redis-cli` is used if present, otherwise a throwaway
-# `redis:7-alpine` container is used as the client (works on both macOS
-# Docker Desktop and Linux via `--add-host=host.docker.internal:host-gateway`).
+# `redis:7-alpine` container is used as the client: on Linux it uses
+# `--network host` to reach the loopback-bound proxy directly; on macOS
+# Docker Desktop it uses `--add-host=host.docker.internal:host-gateway`.
 set -euo pipefail
 
 BIN="${DBSHIELD_BIN:-target/release/dbshield}"
@@ -34,8 +35,13 @@ if command -v redis-cli >/dev/null 2>&1; then
   CLI=(redis-cli -h 127.0.0.1 -p "$PROXY_PORT")
 else
   echo "note: local redis-cli not found; using a throwaway redis:7-alpine container as the client"
-  CLI=(docker run --rm --add-host=host.docker.internal:host-gateway redis:7-alpine \
-    redis-cli -h host.docker.internal -p "$PROXY_PORT")
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    CLI=(docker run --rm --network host redis:7-alpine \
+      redis-cli -h 127.0.0.1 -p "$PROXY_PORT")
+  else
+    CLI=(docker run --rm --add-host=host.docker.internal:host-gateway redis:7-alpine \
+      redis-cli -h host.docker.internal -p "$PROXY_PORT")
+  fi
 fi
 
 echo "== starting redis:7-alpine =="

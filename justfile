@@ -56,7 +56,7 @@ demo-mysql:
 demo-mongo:
     ./scripts/demo-mongo.sh
 
-# Run the interactive Redis demo (needs Docker + redis-cli).
+# Run the interactive Redis demo (needs Docker; uses redis-cli if present, else a dockerized client).
 demo-redis:
     ./scripts/demo-redis.sh
 
