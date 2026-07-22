@@ -15,15 +15,26 @@
 //! accepts it, and a SCAN-family reply (`ReplyShape::Scan`) so its cursor can
 //! be checked against the per-session `ScanRegistry`, its keys deny-filtered,
 //! and the cross-batch row budget enforced (truncate + zero the cursor when
-//! the cap is reached). Masking arrives in a later task.
+//! the cap is reached).
+//!
+//! Masking: `relay` resolves one `KeyMaskPlan` per command key
+//! (`plan_for_key` over `settings.redis_masks`). When every plan is empty —
+//! the common case, and always when no masks are configured — the streaming
+//! paths above run untouched (the fast path: no per-element buffering). When
+//! any plan is non-empty, the affected reply is read value-by-value (each
+//! element buffered individually, never the whole array), rewritten through
+//! `reply::mask_element`/`mask_single`, and re-encoded — still honoring the
+//! Layer B keep/discard truncation, with the `MaskTally` of forwarded masked
+//! values landing on the statement audit event's `masked` field.
 
 use super::preflight::ServerSnapshot;
 use super::upstream::{self, UpstreamConn};
 use super::Shared;
-use crate::audit::AuditEvent;
+use crate::audit::{AuditEvent, MaskedColumn};
 use crate::config::Settings;
 use crate::net::BoxedStream;
 use crate::redis::classify::{self, RelayPlan, ReplyShape, Verdict};
+use crate::redis::masks::{plan_for_key, KeyMaskPlan};
 use crate::redis::reply;
 use crate::redis::wire::{self, RespValue};
 use anyhow::{bail, Context, Result};
@@ -163,19 +174,22 @@ fn parse_scan_cursor(args: &[Vec<u8>], idx: usize) -> Option<u64> {
 /// row-accounted shapes, `None` for scalar/metadata shapes that carry no row
 /// count. `truncated` is set when Layer B dropped over-cap elements (or the
 /// SCAN budget zeroed the cursor), driving the extra `rewritten`/"row cap"
-/// audit event.
-#[derive(Debug, Clone, Copy)]
+/// audit event. `masked` is the `MaskTally` audit form — per-rule counts of
+/// the masked values actually forwarded — for the statement event.
+#[derive(Debug, Clone)]
 struct ReplyOutcome {
     rows: Option<i64>,
     truncated: bool,
+    masked: Option<Vec<MaskedColumn>>,
 }
 
 impl ReplyOutcome {
-    /// A verbatim relay with no row accounting and no truncation.
+    /// A verbatim relay with no row accounting, no truncation, no masking.
     fn passthrough() -> ReplyOutcome {
         ReplyOutcome {
             rows: None,
             truncated: false,
+            masked: None,
         }
     }
 }
@@ -280,8 +294,16 @@ impl Session {
     /// proxy-managed state that must be checked *before* the upstream is
     /// contacted, unlike every other shape here, which streams verbatim.
     async fn relay(&mut self, plan: RelayPlan) -> Result<()> {
+        // One mask plan per command key, resolved once per command. All-empty
+        // (the usual case) keeps every reply on the streaming fast path.
+        let key_plans: Vec<KeyMaskPlan> = plan
+            .keys
+            .iter()
+            .map(|k| plan_for_key(&self.shared.settings.redis_masks, k))
+            .collect();
+
         if plan.shape == ReplyShape::Scan {
-            return self.relay_scan(plan).await;
+            return self.relay_scan(plan, key_plans).await;
         }
 
         self.ensure_upstream().await?;
@@ -300,7 +322,9 @@ impl Session {
         let timeout = self.shared.settings.timeout;
         let is_select = plan.name == "select";
         let outcome =
-            match tokio::time::timeout(timeout, self.forward_reply(is_select, &plan)).await {
+            match tokio::time::timeout(timeout, self.forward_reply(is_select, &plan, &key_plans))
+                .await
+            {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
                 Err(_elapsed) => {
@@ -322,15 +346,22 @@ impl Session {
     ///   - `SELECT` (checked first, before the shape match): buffered — its
     ///     reply is tiny and the session must inspect it to advance `self.db`
     ///     only when the upstream accepts the switch (`+OK`).
-    ///   - `Opaque`/`Value`/`FieldValue`: verbatim `relay_raw`. Metadata and
-    ///     single values are never row-capped (a DECISIONS-noted design); their
-    ///     masking arrives in Task 13.
+    ///   - `Opaque`: verbatim `relay_raw` — metadata is never capped or masked.
+    ///   - `Value`/`FieldValue`: verbatim `relay_raw` when the key's mask plan
+    ///     is empty (never row-capped, a DECISIONS-noted design); with a
+    ///     non-empty plan the value is read buffered, rewritten via
+    ///     `mask_single`, and re-encoded.
     ///   - array shapes (`Values`, `PositionalValues`, `PositionalFieldValues`,
-    ///     `Pairs`, `HashValues`): streamed with Layer B truncation
-    ///     (`forward_array_capped`).
+    ///     `Pairs`, `HashValues`): streamed with Layer B truncation and
+    ///     per-element masking (`forward_array_capped`).
     ///
     /// `Scan` never reaches here — it is routed to `relay_scan` in `relay`.
-    async fn forward_reply(&mut self, is_select: bool, plan: &RelayPlan) -> Result<ReplyOutcome> {
+    async fn forward_reply(
+        &mut self,
+        is_select: bool,
+        plan: &RelayPlan,
+        key_plans: &[KeyMaskPlan],
+    ) -> Result<ReplyOutcome> {
         if is_select {
             let up = self.upstream.as_mut().expect("upstream dialed by relay");
             let reply = up
@@ -359,6 +390,38 @@ impl Session {
             return Ok(ReplyOutcome::passthrough());
         }
 
+        // Single-value shapes with a non-empty mask plan: read buffered,
+        // rewrite, re-encode. (A >MAX_BUFFERED_BULK value fails the read and
+        // tears the session down — a value that cannot be masked is never
+        // forwarded. Fail closed.)
+        if matches!(plan.shape, ReplyShape::Value | ReplyShape::FieldValue) {
+            if let Some(kp) = key_plans.first().filter(|kp| !kp.is_empty()) {
+                let up = self.upstream.as_mut().expect("upstream dialed by relay");
+                let v = up
+                    .rd
+                    .read_value()
+                    .await
+                    .context("reading single-value reply for masking")?;
+                let mut tally = reply::MaskTally::new();
+                let v = reply::mask_single(plan, kp, v, &mut tally);
+                let mut buf = Vec::new();
+                wire::encode_value(&v, &mut buf);
+                self.client_wr
+                    .write_all(&buf)
+                    .await
+                    .context("writing masked reply")?;
+                self.client_wr
+                    .flush()
+                    .await
+                    .context("flushing masked reply")?;
+                return Ok(ReplyOutcome {
+                    rows: None,
+                    truncated: false,
+                    masked: tally.into_audit(),
+                });
+            }
+        }
+
         match plan.shape {
             ReplyShape::Opaque | ReplyShape::Value | ReplyShape::FieldValue => {
                 let up = self.upstream.as_mut().expect("upstream dialed by relay");
@@ -376,7 +439,7 @@ impl Session {
             | ReplyShape::PositionalValues
             | ReplyShape::PositionalFieldValues
             | ReplyShape::Pairs
-            | ReplyShape::HashValues => self.forward_array_capped(plan).await,
+            | ReplyShape::HashValues => self.forward_array_capped(plan, key_plans).await,
             // Scan is intercepted by `relay` and handled in `relay_scan`.
             ReplyShape::Scan => unreachable!("Scan shape is handled by relay_scan"),
         }
@@ -392,7 +455,18 @@ impl Session {
     /// the frame stays byte-synced for the next command. A truncation is
     /// reported back so the caller can emit the `rewritten`/"row cap" audit
     /// event.
-    async fn forward_array_capped(&mut self, plan: &RelayPlan) -> Result<ReplyOutcome> {
+    ///
+    /// Masking: with all-empty `key_plans` the kept elements are relayed
+    /// verbatim (`relay_raw`, the fast path — no per-element buffering).
+    /// Otherwise each KEPT element is read buffered individually, rewritten
+    /// through `reply::mask_element`, and re-encoded (an unmasked element
+    /// round-trips byte-identically — wire.rs's encode/decode invariant);
+    /// discarded over-cap elements are never masked or tallied.
+    async fn forward_array_capped(
+        &mut self,
+        plan: &RelayPlan,
+        key_plans: &[KeyMaskPlan],
+    ) -> Result<ReplyOutcome> {
         let stride = reply::row_stride(plan.shape, &plan.name, plan.withscores);
         let stride_i = stride as i64;
         let max_rows = self.shared.settings.max_rows;
@@ -447,19 +521,42 @@ impl Session {
             );
         }
 
-        // Truncated (or not) array header, then `keep` elements verbatim,
-        // then discard the overflow — one contiguous frame to the client.
+        // Truncated (or not) array header, then `keep` elements (verbatim on
+        // the fast path, masked otherwise), then discard the overflow — one
+        // contiguous frame to the client.
         let mut buf = Vec::new();
         wire::encode_array_header(keep, &mut buf);
         self.client_wr
             .write_all(&buf)
             .await
             .context("writing array reply header")?;
-        for _ in 0..keep {
-            up.rd
-                .relay_raw(&mut self.client_wr)
-                .await
-                .context("relaying array element")?;
+        let any_masks = key_plans.iter().any(|kp| !kp.is_empty());
+        let mut masked = None;
+        if any_masks {
+            let mut tally = reply::MaskTally::new();
+            let mut pairs = reply::PairCursor::new();
+            for i in 0..keep {
+                let v = up
+                    .rd
+                    .read_value()
+                    .await
+                    .context("reading array element for masking")?;
+                let v = reply::mask_element(plan, key_plans, i, v, &mut tally, &mut pairs);
+                let mut ebuf = Vec::new();
+                wire::encode_value(&v, &mut ebuf);
+                self.client_wr
+                    .write_all(&ebuf)
+                    .await
+                    .context("writing masked array element")?;
+            }
+            masked = tally.into_audit();
+        } else {
+            for _ in 0..keep {
+                up.rd
+                    .relay_raw(&mut self.client_wr)
+                    .await
+                    .context("relaying array element")?;
+            }
         }
         for _ in keep..n {
             up.rd
@@ -475,6 +572,7 @@ impl Session {
         Ok(ReplyOutcome {
             rows: Some(keep / stride_i),
             truncated: keep < n,
+            masked,
         })
     }
 
@@ -483,11 +581,11 @@ impl Session {
     /// and checked against `self.scans` *before* the upstream is ever
     /// contacted, so a fabricated/replayed/cross-db/wrong-shape cursor is
     /// refused with no upstream side effect at all. An admitted cursor is
-    /// relayed, the reply is read buffered so it can be deny-filtered
-    /// (plain `SCAN` only) and its returned cursor re-registered with the
-    /// accumulated row count (row-cap *enforcement* is a later task — this
-    /// only accounts rows so far).
-    async fn relay_scan(&mut self, plan: RelayPlan) -> Result<()> {
+    /// relayed; the reply is read buffered so it can be deny-filtered
+    /// (plain `SCAN` only), budget-truncated, masked (`SSCAN`/`HSCAN`/`ZSCAN`
+    /// inners, per `reply::mask_element`'s Scan semantics), and its returned
+    /// cursor re-registered with the accumulated row count.
+    async fn relay_scan(&mut self, plan: RelayPlan, key_plans: Vec<KeyMaskPlan>) -> Result<()> {
         let fingerprint = scan_fingerprint(&plan);
         let cursor_idx = scan_cursor_index(&plan.name);
         let Some(cursor) = parse_scan_cursor(&plan.args, cursor_idx) else {
@@ -515,7 +613,7 @@ impl Session {
         let timeout = self.shared.settings.timeout;
         let outcome = match tokio::time::timeout(
             timeout,
-            self.forward_scan_reply(&fingerprint, rows_so_far, &plan),
+            self.forward_scan_reply(&fingerprint, rows_so_far, &plan, &key_plans),
         )
         .await
         {
@@ -534,7 +632,10 @@ impl Session {
     }
 
     /// Reads the buffered SCAN-family reply, deny-filters plain `SCAN`'s inner
-    /// keys, applies the Layer B row budget, and forwards the rebuilt reply.
+    /// keys, applies the Layer B row budget, masks the surviving inner
+    /// elements (after truncation, so the tally counts only forwarded
+    /// values; a no-op for all-empty plans and for plain `SCAN`, whose
+    /// elements are key names), and forwards the rebuilt reply.
     ///
     /// The budget is `max_rows` *total* logical rows across the whole
     /// iteration: `remaining = max_rows - rows_so_far`. Rows are counted
@@ -553,6 +654,7 @@ impl Session {
         fingerprint: &[u8],
         rows_so_far: i64,
         plan: &RelayPlan,
+        key_plans: &[KeyMaskPlan],
     ) -> Result<ReplyOutcome> {
         let stride = reply::row_stride(ReplyShape::Scan, &plan.name, false);
         let stride_i = stride as i64;
@@ -597,6 +699,23 @@ impl Session {
             new_cursor
         };
 
+        // Mask AFTER truncation so only forwarded values are rewritten and
+        // tallied. All-empty plans (always the case for plain SCAN, which has
+        // no key) skip the pass entirely.
+        let mut masked = None;
+        if key_plans.iter().any(|kp| !kp.is_empty()) {
+            let mut tally = reply::MaskTally::new();
+            let mut pairs = reply::PairCursor::new();
+            kept = kept
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    reply::mask_element(plan, key_plans, i as i64, v, &mut tally, &mut pairs)
+                })
+                .collect();
+            masked = tally.into_audit();
+        }
+
         let rebuilt = reply::rebuild_scan_reply(out_cursor, kept);
         let mut buf = Vec::new();
         wire::encode_value(&rebuilt, &mut buf);
@@ -612,6 +731,7 @@ impl Session {
         Ok(ReplyOutcome {
             rows: Some(batch_rows),
             truncated,
+            masked,
         })
     }
 
@@ -656,10 +776,11 @@ impl Session {
     }
 
     /// Audits one relayed command. Always emits the allowed `statement` event
-    /// (carrying the logical rows delivered, for row-accounted shapes); when
-    /// Layer B truncated the reply it ALSO emits a `rewritten`/"row cap"
-    /// event — mirroring how the PG/MySQL engines record a cap firing
-    /// alongside, not instead of, the statement.
+    /// (carrying the logical rows delivered, for row-accounted shapes, and
+    /// the per-rule mask tallies when any value was masked); when Layer B
+    /// truncated the reply it ALSO emits a `rewritten`/"row cap" event —
+    /// mirroring how the PG/MySQL engines record a cap firing alongside, not
+    /// instead of, the statement.
     fn audit_reply(&self, plan: &RelayPlan, outcome: ReplyOutcome) {
         let rows = outcome.rows.map(|r| r.max(0) as u64);
         let mut ev = AuditEvent::base(&self.session_id, "statement");
@@ -667,6 +788,7 @@ impl Session {
         ev.kind = Some(plan.name.clone());
         ev.sql = Some(render(&plan.args));
         ev.rows = rows;
+        ev.masked = outcome.masked;
         self.shared.audit.emit(ev);
 
         if outcome.truncated {
