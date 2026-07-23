@@ -75,7 +75,7 @@ impl ViewCatalog {
     /// a longer or cyclic chain stops at the 4th hop — over-resolution is
     /// harmless, the by-name fallback covers anything past it).
     pub fn finalize(&mut self) {
-        for (view, _) in self.raw.iter() {
+        for view in self.raw.keys() {
             let mut cur = view.clone();
             for _ in 0..4 {
                 match self.raw.get(&cur) {
