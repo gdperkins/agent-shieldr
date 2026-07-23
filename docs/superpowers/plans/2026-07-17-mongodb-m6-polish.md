@@ -51,7 +51,7 @@ In `ARCHITECTURE.md` §1, the opening paragraph currently reads "… the Postgre
 Replace:
 
 ```
-dbshield is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
+agent-shieldr is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
 a parallel per-engine stack, the MySQL/MariaDB classic protocol — see §13; the
 upstream URL scheme selects the engine). The agent speaks plaintext to
 ```
@@ -59,7 +59,7 @@ upstream URL scheme selects the engine). The agent speaks plaintext to
 with:
 
 ```
-dbshield is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
+agent-shieldr is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
 parallel per-engine stacks, the MySQL/MariaDB classic protocol — see §13 — and
 the MongoDB `OP_MSG` protocol — see §14; the upstream URL scheme selects the
 engine). The agent speaks plaintext to
@@ -163,7 +163,7 @@ message at a time, capped at the upstream's advertised `maxMessageSizeBytes`
 
 ### 14.2 Handshake termination & auth (`mongo/proxy/client_side.rs`, `mongo/proxy/upstream.rs`)
 
-dbshield answers the client's `hello` itself (it terminates auth): it advertises
+agent-shieldr answers the client's `hello` itself (it terminates auth): it advertises
 `isWritablePrimary: true`, `readOnly: true` (honestly a read-only node), the
 wire-version range pinned to `client ∩ upstream ∩ proxy` (the capability-pinning
 analog — never above what it implements or what the upstream offers), and the
@@ -253,7 +253,7 @@ replayed, cross-session, or rejected-query cursor cannot be continued. `cursor.i
 is read streaming-safe via `bson::RawDocument` (a zero-copy scan that never
 materializes the batch). `killCursors` is relayed and the registry reconciled
 from the reply's `cursorsKilled` array (not the request), so a client cannot make
-dbshield forget a cursor the server kept alive.
+agent-shieldr forget a cursor the server kept alive.
 
 ### 14.5 Masking (`mongo/documents.rs`, `mongo/catalog.rs`)
 
@@ -339,7 +339,7 @@ of the shapes the wire exposes, not the total volume a single shape can carry.
 
 ### 14.7 Preflight (`mongo/proxy/preflight.rs`)
 
-`snapshot()` runs once before the listener binds (and standalone via `dbshield
+`snapshot()` runs once before the listener binds (and standalone via `agent-shieldr
 check`): TCP/TLS connectivity; the upstream `hello` snapshot (wire versions,
 size limits, `logicalSessionTimeoutMinutes`, `saslSupportedMechs`); SCRAM auth;
 **privilege verification** — `connectionStatus {showPrivileges: true}` requires
@@ -359,7 +359,7 @@ Audit events use the shared JSONL schema and writer (`src/audit/`) with
 `engine: "mongodb"`. The statement field carries `<command> <db>.<collection>`
 plus the command document as canonical JSON, truncated. The `decision`
 vocabulary is the unified `allowed`/`rewritten`/`rejected` the viewer colors —
-`dbshield log` renders all three engines identically. `rewritten` reflects a
+`agent-shieldr log` renders all three engines identically. `rewritten` reflects a
 **request-side** rewrite: maxTimeMS clamping and/or `limit`/`$limit` injection —
 the same definition the spec gives ("`rewritten` covers `maxTimeMS` clamping and
 limit injection") and the same rule PG (`decision` from `info.rewritten`) and
@@ -394,8 +394,8 @@ throwaway MongoDB, seed sensitive data, start the proxy, drive a client session
 showing a masked read, a blocked write, a deny-listed collection, and a row cap,
 then print the audit tail and prove the upstream is untouched) — with the one
 MongoDB-specific twist: the upstream user **must be a verified read-only user**
-(dbshield's preflight refuses to start against a write-capable user like
-`root`), so the demo creates a `read`-role user and points dbshield at it.
+(agent-shieldr's preflight refuses to start against a write-capable user like
+`root`), so the demo creates a `read`-role user and points agent-shieldr at it.
 
 **Files:**
 - Create: `scripts/demo-mongo.sh` (executable, `chmod +x`)
@@ -407,18 +407,18 @@ Create `scripts/demo-mongo.sh` with exactly:
 
 ```bash
 #!/usr/bin/env bash
-# dbshield demo: spins up a throwaway MongoDB, seeds sensitive data, starts
+# agent-shieldr demo: spins up a throwaway MongoDB, seeds sensitive data, starts
 # the proxy, and drives a mongosh session showing a masked find, a blocked
 # write, a deny-listed collection, a row cap, and the audit tail.
 #
 # Requirements: docker, mongosh, and a release build (`cargo build --release`).
 set -euo pipefail
 
-BIN="${DBSHIELD_BIN:-target/release/dbshield}"
+BIN="${AGENT_SHIELDR_BIN:-target/release/agent-shieldr}"
 DB_PORT=55327
 PROXY_PORT=56327
-CONTAINER=dbshield-demo-mongo
-AUDIT="$(mktemp -t dbshield-demo-mongo.XXXX.jsonl)"
+CONTAINER=agent-shieldr-demo-mongo
+AUDIT="$(mktemp -t agent-shieldr-demo-mongo.XXXX.jsonl)"
 
 cleanup() {
   set +e
@@ -444,7 +444,7 @@ for _ in $(seq 1 60); do
 done
 
 echo "== seeding sensitive data + a read-only proxy user =="
-# dbshield's MongoDB preflight REFUSES to start unless its upstream user is
+# agent-shieldr's MongoDB preflight REFUSES to start unless its upstream user is
 # verified read-only, so the proxy connects as a built-in `read`-role user
 # (NOT root). root is used here only to seed and to prove the data upstream.
 docker exec "$CONTAINER" mongosh --quiet \
@@ -463,7 +463,7 @@ docker exec "$CONTAINER" mongosh --quiet \
     });
   '
 
-echo "== starting dbshield =="
+echo "== starting agent-shieldr =="
 "$BIN" "mongodb://shield_ro:ro_pw@127.0.0.1:$DB_PORT/app?authSource=admin" \
   --listen "127.0.0.1:$PROXY_PORT" \
   --mask "users.email:email,*.ssn:partial" \
@@ -478,7 +478,7 @@ sleep 2
 URI="mongodb://127.0.0.1:$PROXY_PORT/app?directConnection=true"
 run() { echo; echo "agent> $1"; mongosh "$URI" --quiet --eval "$1" || true; }
 
-echo; echo "########## agent session (through dbshield) ##########"
+echo; echo "########## agent session (through agent-shieldr) ##########"
 run 'db.users.find({}, {email: 1, ssn: 1}).sort({_id: 1}).toArray()'  # masked + capped at 3 of 5
 run 'db.users.insertOne({_id: 99, email: "mallory@evil.com"})'         # blocked (read-only)
 run 'db.payments.find({}).toArray()'                                   # deny-listed collection
@@ -542,7 +542,7 @@ privilege-verified read-only, view-catalog snapshot with a degraded-mode
 warning, "all checks passed"), and `Proxy::bind` runs the same preflight (so the
 negative case — a write-capable `root` user refused at startup — is already
 covered by `preflight_refuses_write_capable_upstream_user`). Two real gaps
-remain: (a) `dbshield init`'s `INIT_TEMPLATE` documents `postgres://` and
+remain: (a) `agent-shieldr init`'s `INIT_TEMPLATE` documents `postgres://` and
 `mysql://` examples but **no `mongodb://` example**, and (b) there is no
 standalone `check`-preflight **success** test for MongoDB (MySQL M6 added
 `scenario_check_preflight_succeeds`; the MongoDB equivalent is missing). Close
@@ -553,7 +553,7 @@ both.
 - Modify: `tests/integration_mongo.rs` (a standalone `check`-preflight success test)
 
 **Interfaces:**
-- Consumes: `dbshield::mongo::proxy::preflight::snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatalog)>` (the exact call the `check()` CLI arm makes), the existing `start_env` harness (which creates the `shield_ro` `read`-role user).
+- Consumes: `agent_shieldr::mongo::proxy::preflight::snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatalog)>` (the exact call the `check()` CLI arm makes), the existing `start_env` harness (which creates the `shield_ro` `read`-role user).
 - Produces: an `init` template that documents all three engine schemes (guarded by a config unit test) and a MongoDB `check`-preflight success test.
 
 - [ ] **Step 1: Add the `mongodb://` example to `INIT_TEMPLATE`**
@@ -587,7 +587,7 @@ In `src/config.rs`'s `#[cfg(test)] mod tests`, add beside `init_template_parses`
 ```rust
     #[test]
     fn init_template_documents_every_engine_scheme() {
-        // `dbshield init` must hand the user a starting point for all three
+        // `agent-shieldr init` must hand the user a starting point for all three
         // engines. The postgres line is live; mysql:// and mongodb:// are
         // commented examples (uncomment + edit to switch engines).
         assert!(INIT_TEMPLATE.contains("postgres://"));
@@ -609,7 +609,7 @@ still PASSES (comment lines don't change the parsed TOML).
 - [ ] **Step 4: Add the MongoDB `check`-preflight success test**
 
 In `tests/integration_mongo.rs`, add (mirroring `scenario_check_preflight_succeeds`
-in `tests/integration_mysql.rs` — `dbshield check` is a thin `println` shell over
+in `tests/integration_mysql.rs` — `agent-shieldr check` is a thin `println` shell over
 `preflight::snapshot`, so drive the snapshot directly against the read-only user
 `start_env` provisions):
 
@@ -617,22 +617,22 @@ in `tests/integration_mysql.rs` — `dbshield check` is a thin `println` shell o
 #[tokio::test]
 async fn check_preflight_succeeds_for_read_only_user() {
     for tag in TAGS {
-        // `dbshield check mongodb://…` runs exactly this preflight snapshot
+        // `agent-shieldr check mongodb://…` runs exactly this preflight snapshot
         // (main.rs check() is a println shell over it). It must SUCCEED against
         // the verified read-only `shield_ro` user start_env creates — the
         // negative case (a write-capable root refused) is covered by
         // preflight_refuses_write_capable_upstream_user.
         let env = start_env(tag, |_| {}).await;
-        let cfg = dbshield::config::UpstreamConfig {
+        let cfg = agent_shieldr::config::UpstreamConfig {
             host: "127.0.0.1".into(),
             port: env.db_port,
             user: "shield_ro".into(),
             password: "ro_pw".into(),
             database: "app".into(),
             auth_database: Some("admin".into()),
-            sslmode: dbshield::config::SslMode::Disable,
+            sslmode: agent_shieldr::config::SslMode::Disable,
         };
-        let (snapshot, _catalog) = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+        let (snapshot, _catalog) = agent_shieldr::mongo::proxy::preflight::snapshot(&cfg)
             .await
             .expect("check preflight should succeed against a read-only upstream");
         assert!(
@@ -712,7 +712,7 @@ targets"), insert:
   name-based masking (M4) and `distinct`-not-cursor: honestly recorded, matching
   the careless-agent threat model rather than a hardened defense against a
   deliberately volume-maximizing pipeline.
-- **`dbshield check`/`init` engine-awareness.** `check` was already MongoDB-aware
+- **`agent-shieldr check`/`init` engine-awareness.** `check` was already MongoDB-aware
   (the `main.rs` dispatch since M1: connect/auth, server version,
   privilege-verified read-only, view-catalog snapshot with a degraded-mode
   warning), and `Proxy::bind` runs the same preflight, so the write-capable-user
@@ -740,7 +740,7 @@ targets"), insert:
   static binary stays C-toolchain-free — the same posture the MySQL engine's
   `flate2`/`zlib-rs` pin achieves for `mysql_common`.
 
-**MongoDB parity project complete (M1–M6). dbshield now enforces read-only,
+**MongoDB parity project complete (M1–M6). agent-shieldr now enforces read-only,
 deny-collections, field masking, and result caps across PostgreSQL,
 MySQL/MariaDB, and MongoDB, behind one binary, config, and audit log.**
 ```
@@ -769,14 +769,14 @@ instead by MongoDB's 16 MB document limit.
 ```
 
 Then, the section's final paragraph reads "Auth is SCRAM-SHA-256/SHA-1, same as
-the driver. `dbshield check "mongodb://…"` runs the MongoDB preflight
+the driver. `agent-shieldr check "mongodb://…"` runs the MongoDB preflight
 (connectivity, auth, privilege verification) standalone." Append an audit-parity
 sentence:
 
 Replace:
 
 ```
-Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
+Auth is SCRAM-SHA-256/SHA-1, same as the driver. `agent-shieldr check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
 verification) standalone.
 ```
@@ -784,14 +784,14 @@ verification) standalone.
 with:
 
 ```
-Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
+Auth is SCRAM-SHA-256/SHA-1, same as the driver. `agent-shieldr check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
 verification) standalone. Audit uses the shared JSONL schema with
 `engine: "mongodb"` and the unified `allowed`/`rewritten`/`rejected`
-decisions — a command whose forwarded *request* dbshield rewrote (maxTimeMS
+decisions — a command whose forwarded *request* agent-shieldr rewrote (maxTimeMS
 clamping, `limit`/`$limit` injection) is recorded `rewritten`, matching the
 PG/MySQL engines; a reply-side row-cap truncation or field masking is reported
-via the event's `reason`/`rows`/`masked` fields instead, so `dbshield log`
+via the event's `reason`/`rows`/`masked` fields instead, so `agent-shieldr log`
 reads identically across all three engines.
 ```
 

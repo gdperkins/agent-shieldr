@@ -2,9 +2,9 @@
 //! auth enabled). The official mongodb driver is the client. Every test runs
 //! against both images.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::{audit, mongo};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::{audit, mongo};
 use mongodb::bson::doc;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -175,7 +175,7 @@ async fn open_cursors(root: &mongodb::Client) -> i64 {
 /// background monitor connection); that connection's own legitimate
 /// handshake hello (carrying client metadata, as the protocol requires on a
 /// connection's first hello) then gets relayed upstream instead of
-/// intercepted, landing as the *second* hello on the upstream socket dbshield
+/// intercepted, landing as the *second* hello on the upstream socket agent-shieldr
 /// already handshook internally during its own lazy dial — which real
 /// MongoDB rejects with error 186 (`ClientMetadataCannotBeMutated`). That
 /// collision is purely an artifact of disabling layer 1's hello interception
@@ -184,7 +184,7 @@ async fn open_cursors(root: &mongodb::Client) -> i64 {
 /// assertion below only ever passes if the upstream SERVER itself refuses
 /// the write).
 async fn raw_command(env: &TestEnv, cmd: mongodb::bson::Document) -> mongodb::bson::Document {
-    use dbshield::mongo::wire::{build_op_msg, parse_op_msg, MessageReader, MessageWriter};
+    use agent_shieldr::mongo::wire::{build_op_msg, parse_op_msg, MessageReader, MessageWriter};
     let stream = tokio::net::TcpStream::connect(env.proxy_addr)
         .await
         .unwrap();
@@ -193,7 +193,7 @@ async fn raw_command(env: &TestEnv, cmd: mongodb::bson::Document) -> mongodb::bs
     let mut writer = MessageWriter::new(w);
     writer.write_frame(&build_op_msg(1, 0, &cmd)).await.unwrap();
     let reply = reader
-        .next_message(dbshield::mongo::wire::DEFAULT_MAX_MESSAGE_LEN)
+        .next_message(agent_shieldr::mongo::wire::DEFAULT_MAX_MESSAGE_LEN)
         .await
         .unwrap()
         .expect("a reply");
@@ -222,7 +222,7 @@ async fn finds_work_and_writes_are_rejected_by_layer1() {
         // A write is rejected with the synthetic Unauthorized error.
         let err = users.insert_one(doc! {"i": -1}).await.unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("dbshield"), "[{tag}] got: {msg}");
+        assert!(msg.contains("agent-shieldr"), "[{tag}] got: {msg}");
         // (count through the proxy is M2 scope — assert via a direct root
         // connection that the document never landed.)
         let root = root_client(env.db_port).await;
@@ -316,22 +316,22 @@ async fn preflight_refuses_write_capable_upstream_user() {
 #[tokio::test]
 async fn check_preflight_succeeds_for_read_only_user() {
     for tag in TAGS {
-        // `dbshield check mongodb://…` runs exactly this preflight snapshot
+        // `agent-shieldr check mongodb://…` runs exactly this preflight snapshot
         // (main.rs check() is a println shell over it). It must SUCCEED against
         // the verified read-only `shield_ro` user start_env creates — the
         // negative case (a write-capable root refused) is covered by
         // preflight_refuses_write_capable_upstream_user.
         let env = start_env(tag, |_| {}).await;
-        let cfg = dbshield::config::UpstreamConfig {
+        let cfg = agent_shieldr::config::UpstreamConfig {
             host: "127.0.0.1".into(),
             port: env.db_port,
             user: "shield_ro".into(),
             password: "ro_pw".into(),
             database: "app".into(),
             auth_database: Some("admin".into()),
-            sslmode: dbshield::config::SslMode::Disable,
+            sslmode: agent_shieldr::config::SslMode::Disable,
         };
-        let (snapshot, _catalog) = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+        let (snapshot, _catalog) = agent_shieldr::mongo::proxy::preflight::snapshot(&cfg)
             .await
             .expect("check preflight should succeed against a read-only upstream");
         assert!(
@@ -383,7 +383,7 @@ async fn m2_aggregate_and_metadata_reads_work() {
             .run_command(doc! {"aggregate": "users", "pipeline": [{"$out": "leak"}], "cursor": {}})
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
+        assert!(format!("{err}").contains("agent-shieldr"), "[{tag}]");
     }
 }
 
@@ -405,7 +405,10 @@ async fn m2_deny_collection_blocks_access_and_hides_it() {
             .run_command(doc! {"find": "payments", "filter": {}})
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}] denied find");
+        assert!(
+            format!("{err}").contains("agent-shieldr"),
+            "[{tag}] denied find"
+        );
         // payments is hidden from listCollections.
         let names = db.list_collection_names().await.expect("listCollections");
         assert!(
@@ -511,7 +514,7 @@ async fn m3_getmore_on_forged_cursor_is_refused() {
             .unwrap_err();
         let msg = format!("{err}");
         assert!(
-            msg.contains("dbshield")
+            msg.contains("agent-shieldr")
                 || msg.contains("CursorNotFound")
                 || msg.contains("not recognized"),
             "[{tag}] forged getMore must be refused, got: {msg}"
@@ -581,7 +584,7 @@ async fn m3_deny_getmore_filters_only_listcollections_not_data() {
 async fn m4_masks_fields_top_level_nested_and_across_getmore() {
     for tag in TAGS {
         let env = start_env(tag, |s| {
-            s.masks = vec![dbshield::masking::MaskRule::parse("people.email:redact").unwrap()];
+            s.masks = vec![agent_shieldr::masking::MaskRule::parse("people.email:redact").unwrap()];
         })
         .await;
         let root = root_client(env.db_port).await;
@@ -636,7 +639,7 @@ async fn m4_masks_fields_top_level_nested_and_across_getmore() {
 async fn m4_non_string_field_degrades_to_null() {
     for tag in TAGS {
         let env = start_env(tag, |s| {
-            s.masks = vec![dbshield::masking::MaskRule::parse("nums.secret:redact").unwrap()];
+            s.masks = vec![agent_shieldr::masking::MaskRule::parse("nums.secret:redact").unwrap()];
         })
         .await;
         let root = root_client(env.db_port).await;
@@ -669,7 +672,8 @@ async fn m4_non_string_field_degrades_to_null() {
 async fn m4_masks_through_a_view() {
     for tag in TAGS {
         let env = start_env(tag, |s| {
-            s.masks = vec![dbshield::masking::MaskRule::parse("app.users.email:redact").unwrap()];
+            s.masks =
+                vec![agent_shieldr::masking::MaskRule::parse("app.users.email:redact").unwrap()];
         })
         .await;
         let root = root_client(env.db_port).await;
@@ -709,7 +713,8 @@ async fn m4_masks_through_a_view() {
 async fn m4_masks_aggregate_lookup_across_getmore() {
     for tag in TAGS {
         let env = start_env(tag, |s| {
-            s.masks = vec![dbshield::masking::MaskRule::parse("payments.card:redact").unwrap()];
+            s.masks =
+                vec![agent_shieldr::masking::MaskRule::parse("payments.card:redact").unwrap()];
         })
         .await;
         let root = root_client(env.db_port).await;
@@ -913,7 +918,7 @@ async fn m5_cap_and_masking_compose() {
         // cap. Every forwarded doc is masked AND the total is capped.
         let env = start_env(tag, |s| {
             s.max_rows = 5;
-            s.masks = vec![dbshield::masking::MaskRule::parse("users.email:redact").unwrap()];
+            s.masks = vec![agent_shieldr::masking::MaskRule::parse("users.email:redact").unwrap()];
         })
         .await;
         let client = through_proxy(&env).await;

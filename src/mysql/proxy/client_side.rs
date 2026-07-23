@@ -44,7 +44,7 @@ pub(crate) fn parse_client_response(payload: &[u8]) -> Result<CapabilityFlags> {
     }
     if caps.contains(CapabilityFlags::CLIENT_SSL) {
         // Never advertised; a client demanding TLS to the proxy is misconfigured.
-        bail!("TLS between agent and dbshield is not supported (loopback plaintext trust)");
+        bail!("TLS between agent and agent-shieldr is not supported (loopback plaintext trust)");
     }
     Ok(caps)
 }
@@ -77,7 +77,7 @@ pub async fn serve_connection(
     let client_caps = match parse_client_response(&resp) {
         Ok(c) => c,
         Err(e) => {
-            let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
+            let err = build_err(1043, "08S01", &format!("agent-shieldr: {e}"));
             let _ = writer.write_payload(reply_seq, &err).await;
             bail!(e);
         }
@@ -95,7 +95,7 @@ pub async fn serve_connection(
             let err = build_err(
                 2003,
                 "08S01",
-                &format!("dbshield: upstream connection failed: {e:#}"),
+                &format!("agent-shieldr: upstream connection failed: {e:#}"),
             );
             let _ = writer.write_payload(0, &err).await;
             bail!(e);
@@ -106,7 +106,7 @@ pub async fn serve_connection(
     if let Err(e) =
         super::setup_guards(&mut up, &shared, &session_id, Some(&peer.to_string())).await
     {
-        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+        let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
         let _ = writer.write_payload(0, &err).await;
         bail!(e);
     }
@@ -116,7 +116,7 @@ pub async fn serve_connection(
     // no snapshot → masking cannot be guaranteed).
     if !shared.settings.masks.is_empty() && !shared.catalog.is_populated() {
         if let Err(e) = super::populate_catalog(&mut up, &shared.catalog).await {
-            let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+            let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
             let _ = writer.write_payload(0, &err).await;
             bail!(e);
         }

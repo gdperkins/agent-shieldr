@@ -3,7 +3,7 @@
 //! O(len(pattern) * len(text)) matcher, no recursion), and per-key mask
 //! plan resolution (which rules apply to a given key, and how).
 
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::masking::{apply_strategy, Strategy};
 use crate::redis::wire::RespValue;
 
@@ -27,8 +27,8 @@ impl RedisMaskRule {
     /// contain `:`, e.g. `user:*`, so an unrecognized suffix stays part of
     /// the key glob). The field is split off the last `.`; `glob.*` means
     /// "mask the whole value" (same as omitting the field entirely).
-    pub fn parse(rule: &str) -> Result<RedisMaskRule, DbShieldError> {
-        let err = |reason: &str| DbShieldError::InvalidMaskRule {
+    pub fn parse(rule: &str) -> Result<RedisMaskRule, AgentShieldrError> {
+        let err = |reason: &str| AgentShieldrError::InvalidMaskRule {
             rule: rule.to_string(),
             reason: reason.to_string(),
         };
@@ -83,7 +83,7 @@ impl RedisMaskRule {
     }
 
     /// Parses a comma-separated rule list (the `--mask` flag value).
-    pub fn parse_list(list: &str) -> Result<Vec<RedisMaskRule>, DbShieldError> {
+    pub fn parse_list(list: &str) -> Result<Vec<RedisMaskRule>, AgentShieldrError> {
         list.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())

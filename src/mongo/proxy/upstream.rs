@@ -2,7 +2,7 @@
 //! and the one-command-one-reply primitive (`run_command`).
 
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::mongo::scram::{Mechanism, ScramClient};
 use crate::mongo::wire::{
     build_op_msg, parse_op_msg, MessageReader, MessageWriter, DEFAULT_MAX_MESSAGE_LEN,
@@ -36,7 +36,7 @@ pub fn snapshot_from_hello(hello: &Document) -> Result<ServerSnapshot> {
     let max_wire = hello.get_i32("maxWireVersion").unwrap_or(0);
     if max_wire < WIRE_FLOOR {
         bail!(
-            "upstream wire version {max_wire} is below dbshield's floor ({WIRE_FLOOR}); \
+            "upstream wire version {max_wire} is below agent-shieldr's floor ({WIRE_FLOOR}); \
              MongoDB 7.0+ is supported"
         );
     }
@@ -76,14 +76,14 @@ pub fn choose_mechanism(mechs: &[String]) -> Result<Mechanism> {
     } else if mechs.iter().any(|m| m == "SCRAM-SHA-1") {
         Ok(Mechanism::Sha1)
     } else if mechs.is_empty() {
-        bail!(DbShieldError::UpstreamAuth(
+        bail!(AgentShieldrError::UpstreamAuth(
             "server offered no SASL mechanisms for this user — the user may not exist \
              in the auth database (check ?authSource=)"
                 .into()
         ))
     } else {
-        bail!(DbShieldError::UpstreamAuth(format!(
-            "no supported SASL mechanism (server offers {mechs:?}; dbshield speaks \
+        bail!(AgentShieldrError::UpstreamAuth(format!(
+            "no supported SASL mechanism (server offers {mechs:?}; agent-shieldr speaks \
              SCRAM-SHA-256 and SCRAM-SHA-1)"
         )))
     }
@@ -117,7 +117,7 @@ impl Upstream {
             .next_message(self.max_message_len())
             .await?
             .ok_or_else(|| {
-                anyhow::anyhow!(DbShieldError::UpstreamProtocol(
+                anyhow::anyhow!(AgentShieldrError::UpstreamProtocol(
                     "upstream closed mid-command".into()
                 ))
             })?;
@@ -197,7 +197,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             },
         )
         .await
-        .map_err(|e| DbShieldError::UpstreamAuth(format!("saslStart: {e:#}")))?;
+        .map_err(|e| AgentShieldrError::UpstreamAuth(format!("saslStart: {e:#}")))?;
     let conversation_id = first.get_i32("conversationId").unwrap_or(1);
     let server_first = sasl_payload(&first)?;
     let client_final = scram.handle_server_first(&server_first)?;
@@ -212,7 +212,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             },
         )
         .await
-        .map_err(|e| DbShieldError::UpstreamAuth(format!("saslContinue: {e:#}")))?;
+        .map_err(|e| AgentShieldrError::UpstreamAuth(format!("saslContinue: {e:#}")))?;
     scram.verify_server_final(&sasl_payload(&reply)?)?;
     // verify_server_final already settled authenticity; this only drains the
     // conversation to `done`. Cap it: a conformant server needs zero or one
@@ -222,7 +222,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
     while !reply.get_bool("done").unwrap_or(false) {
         rounds += 1;
         if rounds > 3 {
-            bail!(DbShieldError::UpstreamAuth(
+            bail!(AgentShieldrError::UpstreamAuth(
                 "SCRAM conversation did not complete within the expected number of rounds".into()
             ));
         }
@@ -237,7 +237,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                 },
             )
             .await
-            .map_err(|e| DbShieldError::UpstreamAuth(format!("final saslContinue: {e:#}")))?;
+            .map_err(|e| AgentShieldrError::UpstreamAuth(format!("final saslContinue: {e:#}")))?;
     }
 
     // Server version for the banner/check output (post-auth; buildInfo may be

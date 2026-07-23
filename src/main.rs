@@ -1,20 +1,20 @@
-//! CLI dispatch for dbshield.
+//! CLI dispatch for agent-shieldr.
 
-use anyhow::{Context, Result};
-use clap::Parser;
-use dbshield::audit;
-use dbshield::broker;
-use dbshield::config::{
+use agent_shieldr::audit;
+use agent_shieldr::broker;
+use agent_shieldr::config::{
     self, default_audit_path, BrokerAction, BrokerArgs, CheckArgs, Cli, Command, InitArgs, LogArgs,
     RunArgs,
 };
-use dbshield::pg::{masking, proxy};
+use agent_shieldr::pg::{masking, proxy};
+use anyhow::{Context, Result};
+use clap::Parser;
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("dbshield=info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("agent_shieldr=info")),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -84,19 +84,19 @@ async fn run(args: RunArgs) -> Result<()> {
             proxy.run_until(db_shutdown).await
         }
         config::Engine::MySql => {
-            let proxy = dbshield::mysql::proxy::Proxy::bind(settings, audit).await?;
+            let proxy = agent_shieldr::mysql::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
         }
         config::Engine::MongoDb => {
-            let proxy = dbshield::mongo::proxy::Proxy::bind(settings, audit).await?;
+            let proxy = agent_shieldr::mongo::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
         }
         config::Engine::Redis => {
-            let proxy = dbshield::redis::proxy::Proxy::bind(settings, audit).await?;
+            let proxy = agent_shieldr::redis::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
@@ -156,7 +156,7 @@ async fn shutdown_signal() {
 }
 
 fn print_banner(settings: &config::Settings) {
-    println!("dbshield v{}", env!("CARGO_PKG_VERSION"));
+    println!("agent-shieldr v{}", env!("CARGO_PKG_VERSION"));
     println!(
         "  upstream     {}:{}/{} (user {}, sslmode {:?})",
         settings.upstream.host,
@@ -220,10 +220,10 @@ async fn check(args: CheckArgs) -> Result<()> {
                 "connecting to {}:{}/{} as {} ...",
                 cfg.host, cfg.port, cfg.database, cfg.user
             );
-            let info = dbshield::mysql::proxy::preflight::snapshot(
+            let info = agent_shieldr::mysql::proxy::preflight::snapshot(
                 &cfg,
                 std::time::Duration::from_secs(15),
-                dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+                agent_shieldr::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
             )
             .await
             .context("MySQL preflight failed")?;
@@ -237,7 +237,7 @@ async fn check(args: CheckArgs) -> Result<()> {
         config::Engine::Postgres => {
             if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
                 println!("✗ transaction-mode pooling: {reason}");
-                println!("  dbshield's read-only guard cannot be enforced there.");
+                println!("  agent-shieldr's read-only guard cannot be enforced there.");
                 println!("  Use session mode — for Supabase, port 5432 instead of 6543.");
                 anyhow::bail!("transaction-mode pooling detected");
             }
@@ -308,7 +308,7 @@ async fn check(args: CheckArgs) -> Result<()> {
                 "connecting to {}:{}/{} as {} ...",
                 cfg.host, cfg.port, cfg.database, cfg.user
             );
-            let (snapshot, catalog) = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+            let (snapshot, catalog) = agent_shieldr::mongo::proxy::preflight::snapshot(&cfg)
                 .await
                 .context("MongoDB preflight failed")?;
             println!("✓ connected + authenticated (SCRAM)");
@@ -334,7 +334,7 @@ async fn check(args: CheckArgs) -> Result<()> {
                 "connecting to {}:{}/db{} as {} ...",
                 cfg.host, cfg.port, cfg.database, cfg.user
             );
-            let snapshot = dbshield::redis::proxy::preflight::snapshot(
+            let snapshot = agent_shieldr::redis::proxy::preflight::snapshot(
                 &cfg,
                 std::time::Duration::from_secs(15),
             )
@@ -364,7 +364,7 @@ fn init(args: InitArgs) -> Result<()> {
     std::fs::write(&args.path, config::INIT_TEMPLATE)
         .with_context(|| format!("writing {}", args.path.display()))?;
     println!("wrote {}", args.path.display());
-    println!("edit the upstream URL, then: dbshield run --profile prod");
+    println!("edit the upstream URL, then: agent-shieldr run --profile prod");
     Ok(())
 }
 
@@ -386,7 +386,7 @@ async fn broker_cmd(args: BrokerArgs) -> Result<()> {
     let audit = audit::spawn_writer(&audit_path).await?;
     let broker = broker::Broker::bind(bset, audit.clone()).await?;
     let addr = broker.local_addr()?;
-    println!("dbshield broker listening on http://{addr}");
+    println!("agent-shieldr broker listening on http://{addr}");
     println!("  point each SDK base URL at http://{addr}/<name>");
     let result = broker.run_until(shutdown_signal()).await;
     audit.flush().await;

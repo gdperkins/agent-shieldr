@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# dbshield demo: spins up a throwaway Postgres, seeds sensitive data, starts
+# agent-shieldr demo: spins up a throwaway Postgres, seeds sensitive data, starts
 # the proxy, and drives a psql session showing a blocked DROP, a masked
 # SELECT, a deny-listed table, and the audit tail.
 #
 # Requirements: docker, psql, and a release build (`cargo build --release`).
 set -euo pipefail
 
-BIN="${DBSHIELD_BIN:-target/release/dbshield}"
+BIN="${AGENT_SHIELDR_BIN:-target/release/agent-shieldr}"
 PG_PORT=55432
 PROXY_PORT=56432
-CONTAINER=dbshield-demo
-AUDIT="$(mktemp -t dbshield-demo.XXXX.jsonl)"
+CONTAINER=agent-shieldr-demo
+AUDIT="$(mktemp -t agent-shieldr-demo.XXXX.jsonl)"
 
 cleanup() {
   set +e
@@ -40,7 +40,7 @@ docker exec "$CONTAINER" psql -U postgres -d app -q -c "
   CREATE TABLE payments (id int, amount numeric);
   INSERT INTO payments VALUES (1, 42.00);"
 
-echo "== starting dbshield =="
+echo "== starting agent-shieldr =="
 "$BIN" "postgres://postgres:secret@127.0.0.1:$PG_PORT/app?sslmode=disable" \
   --listen "127.0.0.1:$PROXY_PORT" \
   --mask "users.email:email,*.ssn:partial" \
@@ -53,7 +53,7 @@ sleep 2
 PSQL="psql -X host=127.0.0.1 port=$PROXY_PORT user=agent dbname=app"
 run() { echo; echo "agent> $1"; PGPASSWORD=ignored $PSQL -c "$1" || true; }
 
-echo; echo "########## agent session (through dbshield) ##########"
+echo; echo "########## agent session (through agent-shieldr) ##########"
 run "SELECT id, email, ssn FROM users ORDER BY id;"   # masked
 run "DROP TABLE users;"                                # blocked
 run "DELETE FROM users;"                               # blocked (read-only)

@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a loopback HTTP reverse-proxy ("broker") that holds third-party API keys in dbshield's environment, injects them at egress, streams responses back, and audits every call — so agents can *use* an API without ever *reading* its key.
+**Goal:** Add a loopback HTTP reverse-proxy ("broker") that holds third-party API keys in agent-shieldr's environment, injects them at egress, streams responses back, and audits every call — so agents can *use* an API without ever *reading* its key.
 
-**Architecture:** A new engine-agnostic subsystem `src/broker/` built on hyper 1.x. It maps `http://127.0.0.1:PORT/<name>/...` to a configured upstream base URL, strips any client `Authorization`, injects the upstream's configured header from an env-sourced secret, forwards over verified TLS, and streams both directions with no buffering. It runs standalone (`dbshield broker`) or concurrently with a DB proxy in one process. Secrets are env-only; dbshield never writes a secret to disk or accepts one as a CLI argument.
+**Architecture:** A new engine-agnostic subsystem `src/broker/` built on hyper 1.x. It maps `http://127.0.0.1:PORT/<name>/...` to a configured upstream base URL, strips any client `Authorization`, injects the upstream's configured header from an env-sourced secret, forwards over verified TLS, and streams both directions with no buffering. It runs standalone (`agent-shieldr broker`) or concurrently with a DB proxy in one process. Secrets are env-only; agent-shieldr never writes a secret to disk or accepts one as a CLI argument.
 
 **Tech Stack:** Rust, tokio, hyper 1.x (server + client via `hyper-util` legacy `Client`), `hyper-rustls` (TLS, full verification), `http-body-util` (body combinators). Reuses `src/audit/` (JSONL writer), `src/config.rs` (`${ENV}` interpolation, profiles), and the `Proxy::bind`/`run_until` pattern from the DB engines.
 
@@ -14,7 +14,7 @@ Copied verbatim from the spec and CLAUDE.md; every task's requirements implicitl
 
 - Must pass `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 - Keep the full suite green at every commit (`just test-unit` at minimum; `just test` where Docker is available). Conventional-commit messages (`feat:`, `fix:`, `test:`, `docs:`). **Never add any AI/Claude attribution to commit messages.**
-- **Secrets are env-only.** dbshield never writes a secret to disk and never accepts a secret as a CLI argument. Broker secrets resolve only through `${ENV_VAR}` in the `secret` field, via the existing `config::interpolate_env`.
+- **Secrets are env-only.** agent-shieldr never writes a secret to disk and never accepts a secret as a CLI argument. Broker secrets resolve only through `${ENV_VAR}` in the `secret` field, via the existing `config::interpolate_env`.
 - **TLS to broker upstreams is fully verified** (cert + hostname). No `NoVerify`, no relaxed modes on the broker path.
 - **Deny-by-default:** unknown upstream name → `404`; any config/validation failure → non-zero exit before serving.
 - **No buffering of full bodies** — request and response bodies stream.
@@ -87,7 +87,7 @@ Create `src/broker/mod.rs`:
 
 ```rust
 //! HTTP secret broker: a loopback reverse proxy that holds third-party API
-//! keys in dbshield's environment and injects them at egress, so an agent can
+//! keys in agent-shieldr's environment and injects them at egress, so an agent can
 //! use an API without ever reading its key. Engine-agnostic; runs standalone
 //! or concurrently with a DB proxy.
 
@@ -820,9 +820,9 @@ Create `tests/integration_broker.rs`:
 //! no secret; unknown upstream -> 404.
 
 use bytes::Bytes;
-use dbshield::audit::AuditHandle;
-use dbshield::broker::config::{BrokerFileConfig, Upstream, UpstreamDef};
-use dbshield::broker::serve::Broker;
+use agent_shieldr::audit::AuditHandle;
+use agent_shieldr::broker::config::{BrokerFileConfig, Upstream, UpstreamDef};
+use agent_shieldr::broker::serve::Broker;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -880,7 +880,7 @@ async fn start_broker(base_url: &str) -> String {
             secret: Some("${DBS_IT_SECRET}".into()),
         }],
     };
-    let settings = dbshield::broker::config::resolve_broker(&file, false).unwrap();
+    let settings = agent_shieldr::broker::config::resolve_broker(&file, false).unwrap();
     let broker = Broker::bind(settings, AuditHandle::disabled()).await.unwrap();
     let addr = broker.local_addr().unwrap();
     tokio::spawn(async move {
@@ -937,7 +937,7 @@ async fn unknown_upstream_is_404() {
 - [ ] **Step 4: Run the integration test to verify it fails**
 
 Run: `cargo test --test integration_broker 2>&1 | tail -20`
-Expected: FAIL to compile — `dbshield::broker::serve::Broker` not defined.
+Expected: FAIL to compile — `agent_shieldr::broker::serve::Broker` not defined.
 
 - [ ] **Step 5: Implement the serve loop**
 
@@ -1163,7 +1163,7 @@ git commit -m "feat(broker): streaming relay, metered audit, hyper serve loop"
 
 ---
 
-### Task 5: Config wiring + `dbshield broker` run mode + co-launch
+### Task 5: Config wiring + `agent-shieldr broker` run mode + co-launch
 
 **Files:**
 - Modify: `src/config.rs` (`ConfigFile`/`Profile` broker fields; `Settings.broker_file`; `load_broker_file`; `Command::Broker` + `BrokerArgs`; `RunArgs` gains `--broker-listen`)
@@ -1259,7 +1259,7 @@ pub struct BrokerArgs {
     #[command(subcommand)]
     pub action: Option<BrokerAction>,
 
-    /// Config file path (default ./dbshield.toml, then ~/.config/dbshield/config.toml)
+    /// Config file path (default ./agent-shieldr.toml, then ~/.config/agent-shieldr/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -1275,7 +1275,7 @@ pub struct BrokerArgs {
     #[arg(long)]
     pub allow_remote: bool,
 
-    /// Audit log path (default ./dbshield-YYYY-MM-DD.jsonl)
+    /// Audit log path (default ./agent-shieldr-YYYY-MM-DD.jsonl)
     #[arg(long)]
     pub audit: Option<PathBuf>,
 }
@@ -1297,21 +1297,21 @@ pub struct BrokerAddArgs {
     /// Header template, default "Authorization: Bearer {secret}"
     #[arg(long)]
     pub header: Option<String>,
-    /// Config file to edit (default ./dbshield.toml)
-    #[arg(long, default_value = "dbshield.toml")]
+    /// Config file to edit (default ./agent-shieldr.toml)
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 
 #[derive(Args, Debug)]
 pub struct BrokerListArgs {
-    #[arg(long, default_value = "dbshield.toml")]
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 
 #[derive(Args, Debug)]
 pub struct BrokerRmArgs {
     pub name: String,
-    #[arg(long, default_value = "dbshield.toml")]
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 ```
@@ -1319,13 +1319,13 @@ pub struct BrokerRmArgs {
 Add `load_broker_file` for the standalone run mode:
 
 ```rust
-/// Load the broker section for `dbshield broker` (no DB upstream required).
+/// Load the broker section for `agent-shieldr broker` (no DB upstream required).
 pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
     let file = load_config_file(args.config.as_deref())?;
     let from_profile = match (&args.profile, &file) {
         (Some(name), Some(f)) => {
             let p = f.profiles.get(name).ok_or_else(|| {
-                DbShieldError::Config(format!("profile {name:?} not found in config"))
+                AgentShieldrError::Config(format!("profile {name:?} not found in config"))
             })?;
             p.broker.clone()
         }
@@ -1335,7 +1335,7 @@ pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
     let broker = from_profile
         .or_else(|| file.as_ref().and_then(|f| f.broker.clone()))
         .ok_or_else(|| {
-            DbShieldError::Config("no [broker] section found in config".into())
+            AgentShieldrError::Config("no [broker] section found in config".into())
         })?;
     Ok(apply_broker_listen_override(Some(broker), args.listen.as_deref()).unwrap())
 }
@@ -1345,7 +1345,7 @@ pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
 
 In `src/main.rs`:
 
-- Add imports: `use dbshield::config::{BrokerArgs, BrokerAction};` and `use dbshield::broker;`.
+- Add imports: `use agent_shieldr::config::{BrokerArgs, BrokerAction};` and `use agent_shieldr::broker;`.
 - Add the match arm in `main()`:
 
 ```rust
@@ -1391,7 +1391,7 @@ Then, inside each engine arm, change `proxy.run_until(shutdown_signal())` to `pr
 Add a small printer:
 
 ```rust
-fn print_broker_url(addr: std::net::SocketAddr, _cfg: &Option<dbshield::config::BrokerFileConfig>) {
+fn print_broker_url(addr: std::net::SocketAddr, _cfg: &Option<agent_shieldr::config::BrokerFileConfig>) {
     println!("  broker: http://{addr}/<name>  (point each SDK's base URL here)");
 }
 ```
@@ -1414,7 +1414,7 @@ async fn broker_cmd(args: BrokerArgs) -> Result<()> {
     let audit = audit::spawn_writer(&audit_path).await?;
     let broker = broker::Broker::bind(bset, audit.clone()).await?;
     let addr = broker.local_addr()?;
-    println!("dbshield broker listening on http://{addr}");
+    println!("agent-shieldr broker listening on http://{addr}");
     println!("  point each SDK base URL at http://{addr}/<name>");
     let result = broker.run_until(shutdown_signal()).await;
     audit.flush().await;
@@ -1432,17 +1432,17 @@ Append to `tests/integration_broker.rs`:
 #[tokio::test]
 async fn broker_only_resolution_roundtrips() {
     std::env::set_var("DBS_IT_SMOKE", "s3cr3t");
-    let file = dbshield::broker::config::BrokerFileConfig {
+    let file = agent_shieldr::broker::config::BrokerFileConfig {
         listen: Some("127.0.0.1:0".into()),
-        upstream: vec![dbshield::broker::config::UpstreamDef {
+        upstream: vec![agent_shieldr::broker::config::UpstreamDef {
             name: "svc".into(),
             base_url: "https://example.com".into(),
             header: None,
             secret: Some("${DBS_IT_SMOKE}".into()),
         }],
     };
-    let settings = dbshield::broker::config::resolve_broker(&file, false).unwrap();
-    let broker = dbshield::broker::Broker::bind(settings, dbshield::audit::AuditHandle::disabled())
+    let settings = agent_shieldr::broker::config::resolve_broker(&file, false).unwrap();
+    let broker = agent_shieldr::broker::Broker::bind(settings, agent_shieldr::audit::AuditHandle::disabled())
         .await
         .unwrap();
     assert!(broker.local_addr().unwrap().port() > 0);
@@ -1458,7 +1458,7 @@ Expected: builds, tests pass, clippy clean.
 
 ```bash
 git add src/config.rs src/main.rs tests/integration_broker.rs src/broker/mod.rs
-git commit -m "feat(broker): config wiring, dbshield broker run mode, DB co-launch"
+git commit -m "feat(broker): config wiring, agent-shieldr broker run mode, DB co-launch"
 ```
 
 ---
@@ -1481,8 +1481,8 @@ The editing operates on the raw TOML text and appends/removes whole `[[broker.up
 Create `src/broker/manage.rs`:
 
 ```rust
-//! `dbshield broker add|list|rm`: edit the *non-secret* upstream definitions
-//! in dbshield.toml. Never reads, prompts for, or writes a secret value; it
+//! `agent-shieldr broker add|list|rm`: edit the *non-secret* upstream definitions
+//! in agent-shieldr.toml. Never reads, prompts for, or writes a secret value; it
 //! only writes a `secret = "${NAME_KEY}"` env reference.
 
 use crate::config::{BrokerAddArgs, BrokerListArgs, BrokerRmArgs};
@@ -1660,7 +1660,7 @@ pub fn add(a: &BrokerAddArgs) -> Result<()> {
     std::fs::write(&a.config, &updated)
         .with_context(|| format!("writing {}", a.config.display()))?;
     println!("added broker upstream {:?} -> {}", a.name, a.base_url);
-    println!("set the secret in dbshield's environment: {}", secret_env_name(&a.name));
+    println!("set the secret in agent-shieldr's environment: {}", secret_env_name(&a.name));
     Ok(())
 }
 
@@ -1715,11 +1715,11 @@ Run:
 
 ```bash
 cd "$(mktemp -d)" && \
-  "$OLDPWD/target/debug/dbshield" broker add openai https://api.openai.com --config ./t.toml && \
-  "$OLDPWD/target/debug/dbshield" broker add anthropic https://api.anthropic.com --header 'x-api-key: {secret}' --config ./t.toml && \
-  "$OLDPWD/target/debug/dbshield" broker list --config ./t.toml && \
+  "$OLDPWD/target/debug/agent-shieldr" broker add openai https://api.openai.com --config ./t.toml && \
+  "$OLDPWD/target/debug/agent-shieldr" broker add anthropic https://api.anthropic.com --header 'x-api-key: {secret}' --config ./t.toml && \
+  "$OLDPWD/target/debug/agent-shieldr" broker list --config ./t.toml && \
   cat ./t.toml && \
-  "$OLDPWD/target/debug/dbshield" broker rm openai --config ./t.toml && \
+  "$OLDPWD/target/debug/agent-shieldr" broker rm openai --config ./t.toml && \
   cat ./t.toml
 ```
 
@@ -1754,7 +1754,7 @@ In `src/config.rs`, append to the `INIT_TEMPLATE` raw string, before the closing
 ```toml
 
 # HTTP secret broker (optional). Agents point each SDK's base URL at
-# http://127.0.0.1:7070/<name>; dbshield injects the real key from its own
+# http://127.0.0.1:7070/<name>; agent-shieldr injects the real key from its own
 # environment. Secrets are env-only — never written here.
 # [broker]
 # listen = "127.0.0.1:7070"
@@ -1778,17 +1778,17 @@ Expected: PASS.
 
 - [ ] **Step 2: README section**
 
-Add a "## HTTP secret broker" section to `README.md` after the MongoDB section. Include: the two-arrow diagram (agent → broker → api.*), the three launch shapes (`dbshield broker`, co-launch via `dbshield <DB_URL>`, `dbshield run --profile`), the `[broker]` config example, the `broker add|list|rm` commands, and the **Limitations** paragraph verbatim in spirit from the spec (loopback trust — agent can use but not read the key; audit-only, no allowlist, so an agent could use the key to mint/echo a new one on some APIs; no response redaction; run the agent in a *separate* environment from dbshield since a child inherits its env). Content to insert:
+Add a "## HTTP secret broker" section to `README.md` after the MongoDB section. Include: the two-arrow diagram (agent → broker → api.*), the three launch shapes (`agent-shieldr broker`, co-launch via `agent-shieldr <DB_URL>`, `agent-shieldr run --profile`), the `[broker]` config example, the `broker add|list|rm` commands, and the **Limitations** paragraph verbatim in spirit from the spec (loopback trust — agent can use but not read the key; audit-only, no allowlist, so an agent could use the key to mint/echo a new one on some APIs; no response redaction; run the agent in a *separate* environment from agent-shieldr since a child inherits its env). Content to insert:
 
 ````markdown
 ## HTTP secret broker
 
 Give an agent the ability to *call* a third-party API without handing it the
-API key. dbshield holds each key in *its own* environment and injects it at
+API key. agent-shieldr holds each key in *its own* environment and injects it at
 egress; the agent points its SDK at a loopback URL.
 
 ```
-agent tool ──http, 127.0.0.1:7070/openai──▶ dbshield broker ──TLS, +Authorization──▶ api.openai.com
+agent tool ──http, 127.0.0.1:7070/openai──▶ agent-shieldr broker ──TLS, +Authorization──▶ api.openai.com
 ```
 
 ```toml
@@ -1802,14 +1802,14 @@ secret = "${OPENAI_KEY}"          # default header: Authorization: Bearer {secre
 ```
 
 ```sh
-OPENAI_KEY=sk-… dbshield broker                 # broker only
-OPENAI_KEY=sk-… dbshield "postgres://…"         # co-launch with the DB proxy
-dbshield broker add openai https://api.openai.com   # write the (non-secret) block for you
-dbshield broker list                                # shows OPENAI_KEY: set/unset, never the value
+OPENAI_KEY=sk-… agent-shieldr broker                 # broker only
+OPENAI_KEY=sk-… agent-shieldr "postgres://…"         # co-launch with the DB proxy
+agent-shieldr broker add openai https://api.openai.com   # write the (non-secret) block for you
+agent-shieldr broker list                                # shows OPENAI_KEY: set/unset, never the value
 ```
 
 The agent sets `OPENAI_BASE_URL=http://127.0.0.1:7070/openai` and calls it with
-no key. Secrets are **env-only**: dbshield never writes a secret to disk and
+no key. Secrets are **env-only**: agent-shieldr never writes a secret to disk and
 never takes one as a CLI argument.
 
 **What this gives you, and what it doesn't.** The agent can *use* the key but
@@ -1818,7 +1818,7 @@ cannot *read* it — it never lands in the agent's env, logs, or `.env`. It does
 DB proxy), and with audit-only enforcement (no method/path allowlist) an agent
 can call the API freely — including, on some services, endpoints that mint or
 echo a key. Response bodies are not redacted. Run the agent in a **separate
-environment** from dbshield: a child process inherits its parent's environment,
+environment** from agent-shieldr: a child process inherits its parent's environment,
 where the real secrets live.
 ````
 
@@ -1828,7 +1828,7 @@ Append a `## HTTP secret broker` section to `DECISIONS.md` recording:
 
 - **New dependencies:** `hyper` 1.x, `hyper-util`, `hyper-rustls`, `http-body-util`, `http` — the HTTP server+client stack the DB engines lack; chosen over `reqwest` to avoid a large transitive tree and to reuse the existing rustls plumbing / control streaming and header hygiene directly.
 - **PRD "no network calls other than the upstream database" is deliberately extended** to configured third-party HTTP upstreams — that *is* the broker's purpose. Scope-limited to the explicit `[[broker.upstream]]` allowlist; unknown names 404. No telemetry, still.
-- **Secrets are env-only** — a managed on-disk store (plaintext file or OS keychain) was considered and rejected: a plaintext file readable by the agent's OS user weakens "the agent can't read the key," and a keychain adds a dependency and fails on headless Linux. Env-only keeps the secret out of every file dbshield controls; the `secret` HeaderValue is marked sensitive so it stays out of Debug output.
+- **Secrets are env-only** — a managed on-disk store (plaintext file or OS keychain) was considered and rejected: a plaintext file readable by the agent's OS user weakens "the agent can't read the key," and a keychain adds a dependency and fails on headless Linux. Env-only keeps the secret out of every file agent-shieldr controls; the `secret` HeaderValue is marked sensitive so it stays out of Debug output.
 - **Audit-only enforcement (deny-by-default elsewhere):** no method/path allowlist, response redaction, or rate caps in v1 — named as future milestones. The one deny-by-default point is routing: unknown upstream name is refused.
 - **Full TLS verification** to broker upstreams (native roots, cert + hostname) — these are real third-party endpoints; no relaxed modes.
 
@@ -1842,7 +1842,7 @@ In `CLAUDE.md`, in the "Layout" paragraph, add a sentence noting the new engine-
 > env-only secret resolution + upstream validation, `router.rs` name→upstream
 > match + header injection/hygiene, `body.rs` metered streaming body,
 > `serve.rs` hyper serve loop + client relay, `manage.rs` `broker add|list|rm`
-> config editing. Runs standalone (`dbshield broker`) or co-launched with a DB
+> config editing. Runs standalone (`agent-shieldr broker`) or co-launched with a DB
 > proxy.
 
 - [ ] **Step 5: Full build, test, lint**
@@ -1867,7 +1867,7 @@ git commit -m "docs(broker): init template, README section, DECISIONS, layout no
 - Config `[broker]`/`[[broker.upstream]]`, header template, `{secret}` slot, default Bearer → Task 1.
 - Startup validation / fail-fast (missing env, dup name, bad URL, forbidden header, non-loopback) → Task 1.
 - Launch model: standalone, co-launch, profile → Task 5.
-- `dbshield broker add|list|rm` (non-secret) + `init` template → Tasks 6, 7.
+- `agent-shieldr broker add|list|rm` (non-secret) + `init` template → Tasks 6, 7.
 - Request path: route, strip prefix, strip client Authorization, inject, host rewrite, hop-by-hop, stream, 404/502 → Tasks 3, 4.
 - Audit: one JSONL row, `engine=broker`, method/path/status/bytes/duration, query stripped, secret never logged, viewer arm → Tasks 2, 4.
 - Dependencies + DECISIONS + limitations docs → Task 7.

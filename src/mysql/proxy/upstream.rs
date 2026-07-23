@@ -2,7 +2,7 @@
 //! plugins, session guards (layer 2 of read-only enforcement).
 
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::mysql::packets::{
     format_err, is_eof, read_lenenc_int, Packet, PacketReader, PacketWriter,
 };
@@ -111,7 +111,7 @@ pub fn parse_handshake(payload: &[u8]) -> Result<Handshake> {
     let mut b = payload;
     let proto = take(&mut b, 1)?[0];
     if proto != 0x0A {
-        bail!(DbShieldError::UpstreamProtocol(format!(
+        bail!(AgentShieldrError::UpstreamProtocol(format!(
             "unsupported handshake protocol version {proto}"
         )));
     }
@@ -195,7 +195,7 @@ fn auth_response(plugin: &str, password: &str, nonce: &[u8]) -> Result<Vec<u8>> 
         )
         .map(|a| a.to_vec())
         .unwrap_or_default()),
-        other => bail!(DbShieldError::UpstreamAuth(format!(
+        other => bail!(AgentShieldrError::UpstreamAuth(format!(
             "unsupported auth plugin {other:?} (supported: mysql_native_password, caching_sha2_password)"
         ))),
     }
@@ -218,14 +218,14 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         (seq, payload)
     };
     if hs_payload.first() == Some(&0xFF) {
-        bail!(DbShieldError::UpstreamProtocol(format_err(&hs_payload)));
+        bail!(AgentShieldrError::UpstreamProtocol(format_err(&hs_payload)));
     }
     let hs = parse_handshake(&hs_payload)?;
     let (flavor, version) = detect_flavor(&hs.server_version);
 
     let missing = super::required_caps() - hs.capabilities;
     if !missing.is_empty() {
-        bail!(DbShieldError::UpstreamProtocol(format!(
+        bail!(AgentShieldrError::UpstreamProtocol(format!(
             "server lacks required capabilities: {missing:?}"
         )));
     }
@@ -236,7 +236,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         SslMode::Prefer => hs.capabilities.contains(CapabilityFlags::CLIENT_SSL),
         _ => {
             if !hs.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
-                bail!(DbShieldError::UpstreamProtocol(
+                bail!(AgentShieldrError::UpstreamProtocol(
                     "server does not offer TLS but ssl-mode requires it".into()
                 ));
             }
@@ -298,7 +298,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         seq = p.seq.wrapping_add(1);
         match p.payload.first() {
             Some(0x00) => break, // OK — authenticated
-            Some(0xFF) => bail!(DbShieldError::UpstreamAuth(format_err(&p.payload))),
+            Some(0xFF) => bail!(AgentShieldrError::UpstreamAuth(format_err(&p.payload))),
             Some(0xFE) => {
                 // AuthSwitchRequest: plugin name + new nonce.
                 let mut b = &p.payload[1..];
@@ -315,7 +315,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
                 Some(0x04) => {
                     // Full auth: cleartext password — only ever over TLS.
                     if !use_tls {
-                        bail!(DbShieldError::UpstreamAuth(
+                        bail!(AgentShieldrError::UpstreamAuth(
                             "caching_sha2_password full authentication requires an encrypted \
                              connection: add ?ssl-mode=REQUIRED to the upstream URL, or use a \
                              mysql_native_password account"
@@ -326,11 +326,11 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
                     pw.push(0);
                     writer.write_payload(seq, &pw).await?;
                 }
-                other => bail!(DbShieldError::UpstreamAuth(format!(
+                other => bail!(AgentShieldrError::UpstreamAuth(format!(
                     "unexpected auth continuation {other:?}"
                 ))),
             },
-            other => bail!(DbShieldError::UpstreamProtocol(format!(
+            other => bail!(AgentShieldrError::UpstreamProtocol(format!(
                 "unexpected packet during authentication: {other:?}"
             ))),
         }
@@ -351,7 +351,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
 
 impl Upstream {
     /// Sends COM_QUERY and parses a text resultset (classic EOF framing —
-    /// dbshield never negotiates CLIENT_DEPRECATE_EOF). For guard/preflight
+    /// agent-shieldr never negotiates CLIENT_DEPRECATE_EOF). For guard/preflight
     /// SQL only; the data path relays packets without parsing rows.
     pub async fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let mut cmd = Vec::with_capacity(1 + sql.len());
@@ -365,7 +365,7 @@ impl Upstream {
             .await?
             .context("upstream closed")?;
         match head.first() {
-            Some(0xFF) => bail!(DbShieldError::UpstreamProtocol(format_err(&head))),
+            Some(0xFF) => bail!(AgentShieldrError::UpstreamProtocol(format_err(&head))),
             Some(0x00) => return Ok(vec![]),
             Some(0xFB) => bail!("unexpected LOCAL INFILE request"),
             _ => {}
@@ -397,7 +397,7 @@ impl Upstream {
                 return Ok(rows);
             }
             if p.first() == Some(&0xFF) {
-                bail!(DbShieldError::UpstreamProtocol(format_err(&p)));
+                bail!(AgentShieldrError::UpstreamProtocol(format_err(&p)));
             }
             let mut cur = &p[..];
             let mut row = Vec::with_capacity(ncols);

@@ -5,9 +5,9 @@
 //!
 //! Requires Docker. Image: supabase/postgres:15.8.1.085 (pinned).
 
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::pg::masking::MaskRule;
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::pg::masking::MaskRule;
+use agent_shieldr::{audit, Proxy};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};

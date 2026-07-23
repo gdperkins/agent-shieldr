@@ -2,15 +2,15 @@
 //! per-key mask-plan resolution, and command classification (allowlist,
 //! key specs, deny-keys, proxy-terminated verbs).
 
-use dbshield::masking::Strategy;
-use dbshield::redis::classify::{classify, Policy, RelayPlan, ReplyShape, Verdict};
-use dbshield::redis::masks::{glob_match, plan_for_key, KeyMaskPlan, MaskSpec, RedisMaskRule};
-use dbshield::redis::proxy::session::{Admit, ScanRegistry};
-use dbshield::redis::reply::{
+use agent_shieldr::masking::Strategy;
+use agent_shieldr::redis::classify::{classify, Policy, RelayPlan, ReplyShape, Verdict};
+use agent_shieldr::redis::masks::{glob_match, plan_for_key, KeyMaskPlan, MaskSpec, RedisMaskRule};
+use agent_shieldr::redis::proxy::session::{Admit, ScanRegistry};
+use agent_shieldr::redis::reply::{
     filter_scan_keys, mask_element, mask_single, rebuild_scan_reply, split_scan_reply, MaskTally,
     PairCursor,
 };
-use dbshield::redis::wire::RespValue as V;
+use agent_shieldr::redis::wire::RespValue as V;
 
 #[test]
 fn glob_semantics() {
@@ -124,8 +124,8 @@ fn glob_no_pathological_blowup() {
 
 #[test]
 fn mask_value_variants() {
-    use dbshield::redis::masks::mask_value;
-    use dbshield::redis::wire::RespValue;
+    use agent_shieldr::redis::masks::mask_value;
+    use agent_shieldr::redis::wire::RespValue;
 
     // Bulk -> apply_strategy, None -> NullBulk.
     assert_eq!(

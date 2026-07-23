@@ -1,6 +1,6 @@
-# dbshield — Technical Architecture
+# agent-shieldr — Technical Architecture
 
-How dbshield works internally: the wire-protocol proxy, the three read-only
+How agent-shieldr works internally: the wire-protocol proxy, the three read-only
 layers, statement classification, the extended-protocol state machine, the
 masking engine, row caps, and the audit pipeline.
 
@@ -11,11 +11,11 @@ masking engine, row caps, and the audit pipeline.
 
 ## 1. System context
 
-dbshield is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
+agent-shieldr is a man-in-the-middle for the PostgreSQL v3 wire protocol (and, via
 parallel per-engine stacks, the MySQL/MariaDB classic protocol — see §13 — and
 the MongoDB `OP_MSG` protocol — see §14; the upstream URL scheme selects the
 engine). The agent speaks plaintext to
-`127.0.0.1`; dbshield speaks TLS + SCRAM (PostgreSQL) or TLS + the native/
+`127.0.0.1`; agent-shieldr speaks TLS + SCRAM (PostgreSQL) or TLS + the native/
 caching_sha2 handshake (MySQL) to the real database using credentials the agent
 never sees. Every frame passes through a policy/masking/cap pipeline before it
 is relayed. The diagram below shows the PostgreSQL path; the MySQL path is
@@ -24,11 +24,11 @@ structurally identical with MySQL framing and auth.
 ```mermaid
 flowchart LR
     agent["AI agent<br/>(psql / driver / MCP pg server)"]
-    subgraph proxy["dbshield process"]
+    subgraph proxy["agent-shieldr process"]
         pipe["frame pipeline<br/>policy · masking · row cap · audit"]
     end
     db[("real PostgreSQL")]
-    audit[["dbshield-YYYY-MM-DD.jsonl"]]
+    audit[["agent-shieldr-YYYY-MM-DD.jsonl"]]
 
     agent -->|"pg wire · plaintext · 127.0.0.1"| pipe
     pipe -->|"pg wire · TLS · SCRAM"| db
@@ -38,7 +38,7 @@ flowchart LR
 Design invariants:
 
 - **No credentials downstream.** The agent authenticates with trust auth on
-  loopback; real credentials live only in dbshield's config/env.
+  loopback; real credentials live only in agent-shieldr's config/env.
 - **Streaming, not buffering.** Frames are relayed as they arrive; result sets
   are never materialized. Only frames of statements with masked columns are
   rewritten.
@@ -82,7 +82,7 @@ flowchart TD
 
     subgraph audit["src/audit"]
         amod["mod.rs<br/>JSONL writer (async channel)"]
-        aview["viewer.rs<br/>dbshield log"]
+        aview["viewer.rs<br/>agent-shieldr log"]
     end
 
     session --> pmod
@@ -126,7 +126,7 @@ applies the guards, and hands off to `Session::run`.
 ```mermaid
 sequenceDiagram
     participant A as Agent
-    participant D as dbshield
+    participant D as agent-shieldr
     participant P as PostgreSQL
 
     A->>D: TCP connect
@@ -165,7 +165,7 @@ sequenceDiagram
 
 Key points:
 
-- **Fake BackendKeyData.** The agent gets a random `(pid, key)`; dbshield stores
+- **Fake BackendKeyData.** The agent gets a random `(pid, key)`; agent-shieldr stores
   the mapping to the upstream's real cancel key in `Shared.cancel_map`. A later
   `CancelRequest` connection is matched and forwarded with the real key
   (`upstream::send_cancel`).
@@ -259,7 +259,7 @@ The hardest part. The simple protocol (`Query`) and extended protocol
 all share one mechanism: an in-order queue of expected upstream responses,
 `VecDeque<Expect>` (`session.rs`).
 
-Every frontend message that dbshield forwards pushes an `Expect` describing the
+Every frontend message that agent-shieldr forwards pushes an `Expect` describing the
 backend reply it will produce. When a backend frame arrives, it is matched
 against the front of the queue, which carries the context (statement info, mask
 plan, row counters, audit timers) needed to mask, cap, and audit that specific
@@ -289,14 +289,14 @@ flowchart LR
 
 ### Pipelined rejection semantics
 
-When a `Parse` is rejected mid-pipeline, dbshield must mirror PostgreSQL exactly:
+When a `Parse` is rejected mid-pipeline, agent-shieldr must mirror PostgreSQL exactly:
 emit the error, then **discard** every following frontend message until `Sync`,
 then a single `ReadyForQuery`. The neighbours in the batch still succeed.
 
 ```mermaid
 sequenceDiagram
     participant A as Agent
-    participant D as dbshield
+    participant D as agent-shieldr
     participant P as PostgreSQL
 
     Note over A,P: pipeline of 3 statements, middle one is a write
@@ -323,7 +323,7 @@ sequenceDiagram
 
 Two symmetric "discard-until" flags keep client and upstream aligned:
 
-- `skip_until_sync` — dbshield rejected a `Parse`; drop client frontend
+- `skip_until_sync` — agent-shieldr rejected a `Parse`; drop client frontend
   messages until its `Sync`.
 - `upstream_errored` — upstream sent `ErrorResponse`; drop queued `Expect`s (and
   finish their audit) until the next `Sync`.
@@ -334,14 +334,14 @@ Two symmetric "discard-until" flags keep client and upstream aligned:
 
 ### 8.1 Catalog snapshot & OID resolution
 
-On first connect (when masking is configured) dbshield snapshots
+On first connect (when masking is configured) agent-shieldr snapshots
 `pg_class`/`pg_attribute` into `SharedCatalog` (`masking/catalog.rs`): a map
 `(table_oid, attnum) → schema.table.column`. `RowDescription` fields carry the
 origin table OID + attnum for columns that come from a table, so an aliased
 column still resolves to its true origin.
 
 **Views need extra work.** PostgreSQL reports the *view's* own OID and column
-number in `RowDescription`, not the base table's. So dbshield also runs
+number in `RowDescription`, not the base table's. So agent-shieldr also runs
 `pg_get_viewdef` for every view/matview, parses each definition, and — for
 output columns that are plain base-column references — overrides the
 `(view_oid, attnum)` entry with the resolved base column. A rule on
@@ -386,7 +386,7 @@ This is a deliberate, important deviation from the original PRD (see
 `tokio-postgres` request binary and would decode a force-rewritten column as
 garbage — corrupting every non-masked binary column in the row.
 
-Instead, dbshield **replaces DataRow bytes in place with no format change**.
+Instead, agent-shieldr **replaces DataRow bytes in place with no format change**.
 `text`/`varchar`/`bpchar`/`name`/`json`/`xml`/`unknown`/`cstring` have identical
 binary and text wire encodings, so a text mask is valid under either format for
 every client. A masked **non-text** column requested in binary can't carry a
@@ -446,7 +446,7 @@ flowchart TD
 
 Layer 2 catches everything the AST rewrite can't: cursor `FETCH` loops (counted
 cumulatively per cursor), parameterized `LIMIT $1`, `generate_series`, and
-deparse edge cases. After the cap fires, dbshield cancels the upstream query,
+deparse edge cases. After the cap fires, agent-shieldr cancels the upstream query,
 drains to `ReadyForQuery`, and the session stays healthy.
 
 ---
@@ -460,8 +460,8 @@ dedicated writer task that serializes JSONL and flushes (`audit/mod.rs`).
 flowchart LR
     sess["session events<br/>connect · statement · rejected<br/>rewritten · mask_summary · disconnect"] -->|"AuditHandle::emit"| ch(["mpsc channel"])
     ch --> task["writer task<br/>serde_json + append + flush"]
-    task --> file[["dbshield-YYYY-MM-DD.jsonl"]]
-    file --> viewer["dbshield log [--tail]<br/>colored pretty-print"]
+    task --> file[["agent-shieldr-YYYY-MM-DD.jsonl"]]
+    file --> viewer["agent-shieldr log [--tail]<br/>colored pretty-print"]
 ```
 
 One JSON object per event; a `statement`/`rejected`/`rewritten` row records the
@@ -493,7 +493,7 @@ A masked, capped `SELECT` over the extended protocol, start to finish:
 ```mermaid
 sequenceDiagram
     participant A as Agent (binary driver)
-    participant D as dbshield
+    participant D as agent-shieldr
     participant P as PostgreSQL
 
     A->>D: Parse "SELECT id, email FROM users"
@@ -606,7 +606,7 @@ next packet (same seq+1 rule as the spec); `PacketReader::next_payload`
 reassembles continuations into one logical payload, capped at
 `MAX_COMMAND_LEN` (16 MiB) — anything larger is a protocol violation, not a
 silent truncation (fail closed). The relay path forwards packets verbatim
-(`PacketWriter::forward`); reassembly is reserved for payloads dbshield must
+(`PacketWriter::forward`); reassembly is reserved for payloads agent-shieldr must
 itself parse (client commands, handshakes).
 
 Both connections are pinned to one *effective* capability set
@@ -621,14 +621,14 @@ framing is pinned so the relay state machine has exactly one packet shape),
 `CLIENT_QUERY_ATTRIBUTES`, `CLIENT_SESSION_TRACK`, or `CLIENT_CONNECT_ATTRS`.
 `required_caps()` gates preflight: an upstream missing `PROTOCOL_41`,
 `SECURE_CONNECTION`, `PLUGIN_AUTH`, or `CONNECT_WITH_DB` is refused before
-dbshield serves a single connection.
+agent-shieldr serves a single connection.
 
 ### 13.2 Auth
 
 `mysql/proxy/upstream.rs` speaks both of MySQL/MariaDB's non-deprecated auth
 plugins: `mysql_native_password` (`scramble_native`, always usable) and
 `caching_sha2_password` (fast-auth over a cached hash, or full auth — a
-cleartext password send — which dbshield refuses unless the upstream
+cleartext password send — which agent-shieldr refuses unless the upstream
 connection is already TLS-wrapped). An `AuthSwitchRequest` mid-handshake is
 honored by re-scrambling with the plugin the server names. The client-facing
 side never negotiates a plugin at all: `client_side.rs` runs loopback trust
@@ -719,7 +719,7 @@ Two layers, matching the PG engine's split:
   large, or parameterized — is left to layer B.
 - **Layer B — runtime counter** (`session.rs`): every relayed row (text or
   binary, masked or not) increments a per-statement counter. When it would
-  exceed `max_rows`, dbshield opens a fresh side connection, sends `KILL
+  exceed `max_rows`, agent-shieldr opens a fresh side connection, sends `KILL
   QUERY <upstream-thread-id>`, drains the original connection's in-flight
   response to its EOF/ERR boundary without forwarding the drained bytes, and
   answers the client with one synthetic ERR (1317, row cap exceeded). The
@@ -746,10 +746,10 @@ in a loop, to catch a connection-multiplexing pooler (e.g. PgBouncer-style
 poolers for MySQL, ProxySQL in multiplexing mode) that silently un-persists
 session `SET`s between statements — fatal for layer 2, since a later
 statement could then run without the read-only guard. Detection refuses to
-start. `dbshield check` runs this same `snapshot()` standalone. The
+start. `agent-shieldr check` runs this same `snapshot()` standalone. The
 relation/view snapshot used for masking is a separate step
 (`mysql/proxy/mod.rs::populate_catalog`), taken on the **first client
-connection** once masks are configured — not part of preflight or `dbshield
+connection** once masks are configured — not part of preflight or `agent-shieldr
 check` — with per-connection `setup_guards` (`mod.rs`, applying and reading
 back the guards again on every new session) remaining the last line of
 defense against pooling that preflight's one-time probe misses.
@@ -759,7 +759,7 @@ defense against pooling that preflight's one-time probe misses.
 Audit events use the same JSONL schema and writer as the PG engine
 (`src/audit/`), with an `engine` field (`"mysql"` / `"mariadb"`, set from the
 detected `Flavor`) and the same `decision` vocabulary (`allowed` /
-`rewritten` / `rejected`) the viewer colors — `dbshield log` renders both
+`rewritten` / `rejected`) the viewer colors — `agent-shieldr log` renders both
 engines identically, including the row-count, masked-column, and duration
 fields.
 
@@ -844,7 +844,7 @@ message at a time, capped at the upstream's advertised `maxMessageSizeBytes`
 
 ### 14.2 Handshake termination & auth (`mongo/proxy/client_side.rs`, `mongo/proxy/upstream.rs`)
 
-dbshield answers the client's `hello` itself (it terminates auth): it advertises
+agent-shieldr answers the client's `hello` itself (it terminates auth): it advertises
 `isWritablePrimary: true`, `readOnly: true` (honestly a read-only node), the
 wire-version range pinned to `client ∩ upstream ∩ proxy` (the capability-pinning
 analog — never above what it implements or what the upstream offers), and the
@@ -934,7 +934,7 @@ replayed, cross-session, or rejected-query cursor cannot be continued. `cursor.i
 is read streaming-safe via `bson::RawDocument` (a zero-copy scan that never
 materializes the batch). `killCursors` is relayed and the registry reconciled
 from the reply's `cursorsKilled` array (not the request), so a client cannot make
-dbshield forget a cursor the server kept alive.
+agent-shieldr forget a cursor the server kept alive.
 
 ### 14.5 Masking (`mongo/documents.rs`, `mongo/catalog.rs`)
 
@@ -1020,7 +1020,7 @@ of the shapes the wire exposes, not the total volume a single shape can carry.
 
 ### 14.7 Preflight (`mongo/proxy/preflight.rs`)
 
-`snapshot()` runs once before the listener binds (and standalone via `dbshield
+`snapshot()` runs once before the listener binds (and standalone via `agent-shieldr
 check`): TCP/TLS connectivity; the upstream `hello` snapshot (wire versions,
 size limits, `logicalSessionTimeoutMinutes`, `saslSupportedMechs`); SCRAM auth;
 **privilege verification** — `connectionStatus {showPrivileges: true}` requires
@@ -1040,7 +1040,7 @@ Audit events use the shared JSONL schema and writer (`src/audit/`) with
 `engine: "mongodb"`. The statement field carries `<command> <db>.<collection>`
 plus the command document as canonical JSON, truncated. The `decision`
 vocabulary is the unified `allowed`/`rewritten`/`rejected` the viewer colors —
-`dbshield log` renders all three engines identically. `rewritten` reflects a
+`agent-shieldr log` renders all three engines identically. `rewritten` reflects a
 **request-side** rewrite: maxTimeMS clamping and/or `limit`/`$limit` injection —
 the same definition the spec gives ("`rewritten` covers `maxTimeMS` clamping and
 limit injection") and the same rule PG (`decision` from `info.rewritten`) and

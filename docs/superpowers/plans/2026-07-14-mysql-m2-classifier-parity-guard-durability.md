@@ -149,7 +149,7 @@ and where `seq` is initialized (`let mut seq = hs_seq.wrapping_add(1);`):
     let client_caps = match parse_client_response(&resp) {
         Ok(c) => c,
         Err(e) => {
-            let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
+            let err = build_err(1043, "08S01", &format!("agent-shieldr: {e}"));
             let _ = writer.write_payload(reply_seq, &err).await;
             bail!(e);
         }
@@ -476,7 +476,7 @@ Replace the `up.apply_guards(...)` line and the whole `if let Err(e) = up.verify
     )
     .await
     {
-        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+        let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
         let _ = writer.write_payload(0, &err).await;
         bail!(e);
     }
@@ -509,7 +509,7 @@ Deny-table parsing/matching is engine-agnostic (the spec's shared-layers layout)
 
 **Interfaces:**
 - Consumes: nothing (std only).
-- Produces: `dbshield::rules::DenyTable` with the existing API — `pub fn parse(entry: &str) -> DenyTable`, `pub fn matches(&self, ref_schema: &str, ref_name: &str) -> bool`, fields `schema: Option<String>`, `name: String`. `dbshield::pg::policy::rules::DenyTable` keeps resolving (re-export). Task 5's classifier consumes `crate::rules::DenyTable`.
+- Produces: `agent_shieldr::rules::DenyTable` with the existing API — `pub fn parse(entry: &str) -> DenyTable`, `pub fn matches(&self, ref_schema: &str, ref_name: &str) -> bool`, fields `schema: Option<String>`, `name: String`. `agent_shieldr::pg::policy::rules::DenyTable` keeps resolving (re-export). Task 5's classifier consumes `crate::rules::DenyTable`.
 
 - [ ] **Step 1: Create `src/rules.rs`**
 
@@ -628,7 +628,7 @@ In `tests/classifier_mysql.rs`, update the header comment (M1 → M2) and helper
 //! else rejected. Deny-tables and the function blocklist are covered in the
 //! Task 5 sections below.
 
-use dbshield::mysql::classify::{classify, Allowed, Verdict};
+use agent_shieldr::mysql::classify::{classify, Allowed, Verdict};
 
 fn allowed(sql: &str) -> Allowed {
     match classify(sql) {
@@ -1370,8 +1370,8 @@ One visitor pass now enforces everything positional: read-only query shapes (exi
 In `tests/classifier_mysql.rs`, update the helpers to thread a context and add the matrix (every existing `allowed(..)`/`rejected(..)` call keeps compiling — only the helpers change):
 
 ```rust
-use dbshield::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
-use dbshield::rules::DenyTable;
+use agent_shieldr::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
+use agent_shieldr::rules::DenyTable;
 
 fn classify_with(sql: &str, deny: &[&str], current_db: &str) -> Verdict {
     let rules: Vec<DenyTable> = deny.iter().map(|d| DenyTable::parse(d)).collect();
@@ -1994,7 +1994,7 @@ and the handlers:
     /// the tracked database qualifies unqualified names for deny-tables.
     async fn handle_init_db(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         let Ok(db) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: database name must be valid UTF-8");
+            let err = build_err(1064, "42000", "agent-shieldr: database name must be valid UTF-8");
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 COM_INIT_DB".into());
@@ -2169,12 +2169,12 @@ Rewrite `src/mysql/proxy/preflight.rs`:
 //! capabilities, prove the guards apply and read back, and probe that
 //! session state actually persists across statements (a multiplexing
 //! middlebox — ProxySQL and friends — silently un-persists session SETs,
-//! which is fatal for layer 2). Fail here → dbshield refuses to start.
+//! which is fatal for layer 2). Fail here → agent-shieldr refuses to start.
 //! Per-session `verify_guards` (client_side.rs) remains the last line.
 
 use super::upstream::{self, Flavor, ServerInfo, Upstream};
 use crate::config::UpstreamConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
@@ -2311,9 +2311,9 @@ pub async fn snapshot(
             .await
             .context("session-persistence probe failed")?;
         if let Some(reason) = detected {
-            bail!(DbShieldError::TransactionPooling(format!(
-                "connection-multiplexing pooling detected ({reason}): dbshield's session \
-                 read-only guard cannot be enforced. Point dbshield at the database \
+            bail!(AgentShieldrError::TransactionPooling(format!(
+                "connection-multiplexing pooling detected ({reason}): agent-shieldr's session \
+                 read-only guard cannot be enforced. Point agent-shieldr at the database \
                  directly, or at a pooler running in session mode."
             )));
         }
@@ -2327,11 +2327,11 @@ pub async fn snapshot(
 }
 ```
 
-(If `DbShieldError::TransactionPooling` carries a different name for the PG refusal variant, reuse whatever `src/errors.rs` defines — check it; do not add a new variant unless none fits.)
+(If `AgentShieldrError::TransactionPooling` carries a different name for the PG refusal variant, reuse whatever `src/errors.rs` defines — check it; do not add a new variant unless none fits.)
 
 Update callers:
 - `src/mysql/proxy/mod.rs` `Proxy::bind`: `preflight::snapshot(&settings.upstream, settings.timeout, settings.probe_iterations)`.
-- `src/main.rs` `check()` mysql arm: `snapshot(&cfg, std::time::Duration::from_secs(15), dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS)` and add a line to its output after the guards line:
+- `src/main.rs` `check()` mysql arm: `snapshot(&cfg, std::time::Duration::from_secs(15), agent_shieldr::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS)` and add a line to its output after the guards line:
 
 ```rust
             println!("✓ session persistence probe passed (no multiplexing pooler detected)");
@@ -2403,7 +2403,7 @@ async fn scenario_metadata_and_set_flow(server: Server) {
     agent.query_drop("SET NAMES utf8mb4").await.unwrap();
     agent.query_drop("SET autocommit = 1").await.unwrap();
     agent.query_drop("SET time_zone = '+00:00'").await.unwrap();
-    // …and the smuggling vectors are refused with a dbshield ERR.
+    // …and the smuggling vectors are refused with a agent-shieldr ERR.
     for sql in [
         "SET sql_mode = 'ANSI_QUOTES'",
         "SET GLOBAL max_connections = 100",
@@ -2411,7 +2411,7 @@ async fn scenario_metadata_and_set_flow(server: Server) {
         "SET SESSION transaction_read_only = OFF",
     ] {
         let err = agent.query_drop(sql).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
     agent.disconnect().await.unwrap();
 }
@@ -2450,7 +2450,7 @@ async fn scenario_deny_tables_follow_use(server: Server) {
         "EXPLAIN SELECT * FROM payments",
     ] {
         let err = agent.query_drop(sql).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
     // Switch database: the same unqualified name now refers to app2.payments,
     // which no rule covers.
@@ -2462,7 +2462,7 @@ async fn scenario_deny_tables_follow_use(server: Server) {
         .query_drop("SELECT * FROM app.payments")
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"));
+    assert!(err.to_string().contains("agent-shieldr"));
     agent.disconnect().await.unwrap();
 }
 
@@ -2565,7 +2565,7 @@ async fn mariadb_reset_connection_guard_durability() {
 ```
 
 Implementation notes for the executor:
-- `mysql_async`'s error for a proxied dbshield ERR surfaces as `mysql_async::Error::Server(..)` whose Display includes the message — the `.contains("dbshield")` assertions rely on that (same technique as the existing `scenario_write_rejected_by_classifier`).
+- `mysql_async`'s error for a proxied agent-shieldr ERR surfaces as `mysql_async::Error::Server(..)` whose Display includes the message — the `.contains("agent-shieldr")` assertions rely on that (same technique as the existing `scenario_write_rejected_by_classifier`).
 - If `agent.reset()` fails on a server that chose the `COM_CHANGE_USER` fallback (it should not on these versions), do NOT weaken the test — investigate; the proxy intentionally rejects `COM_CHANGE_USER`.
 - The `read` substring assertions cover both `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION` ("running in a read-only transaction") and MariaDB's equivalent.
 

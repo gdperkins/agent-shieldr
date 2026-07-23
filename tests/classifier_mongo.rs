@@ -1,9 +1,9 @@
 //! MongoDB classifier unit tests — no Docker required. M1 scope: minimal
 //! allowlist; M2 extends this file to the full spec matrix.
 
+use agent_shieldr::mongo::classify::{classify, Verdict};
+use agent_shieldr::rules::DenyTable;
 use bson::doc;
-use dbshield::mongo::classify::{classify, Verdict};
-use dbshield::rules::DenyTable;
 use std::time::Duration;
 
 const CAP: i64 = 1000;
@@ -590,7 +590,7 @@ fn m5_limit_not_injected_on_getmore_count_distinct() {
 
 #[test]
 fn list_collections_filter_drops_denied() {
-    use dbshield::mongo::documents::filter_collections_batch;
+    use agent_shieldr::mongo::documents::filter_collections_batch;
     let reply = doc! {
         "cursor": {
             "id": 0i64,
@@ -627,7 +627,7 @@ fn list_collections_filter_drops_denied() {
 fn list_collections_filter_drops_denied_from_next_batch() {
     // Mirrors the firstBatch case above, but for a getMore reply's
     // cursor.nextBatch (a continuation of a listCollections cursor).
-    use dbshield::mongo::documents::filter_collections_batch;
+    use agent_shieldr::mongo::documents::filter_collections_batch;
     let reply = doc! {
         "cursor": {
             "id": 777i64,
@@ -675,7 +675,7 @@ fn lsid_and_endsessions_relay() {
 
 #[test]
 fn explain_inner_uses_outer_db_for_deny() {
-    use dbshield::rules::DenyTable;
+    use agent_shieldr::rules::DenyTable;
     // A qualified rule app.payments must fire for explain{find: payments} $db: app.
     let deny = vec![DenyTable::parse("app.payments")];
     let r = rejected_deny(doc! {"explain": {"find": "payments"}, "$db": "app"}, &deny);
@@ -689,7 +689,7 @@ fn explain_inner_uses_outer_db_for_deny() {
 
 #[test]
 fn reply_cursor_id_reads_the_cursor_id() {
-    use dbshield::mongo::documents::reply_cursor_id;
+    use agent_shieldr::mongo::documents::reply_cursor_id;
 
     let non_zero = doc! {
         "cursor": {"id": 4321i64, "ns": "app.$cmd.listCollections", "nextBatch": []},

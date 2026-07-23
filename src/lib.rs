@@ -1,4 +1,4 @@
-//! dbshield: a read-only PostgreSQL wire-protocol proxy for AI coding agents.
+//! agent-shieldr: a read-only PostgreSQL wire-protocol proxy for AI coding agents.
 //!
 //! Exposed as a library so integration tests can drive the proxy in-process;
 //! `main.rs` is a thin CLI dispatcher over these modules.

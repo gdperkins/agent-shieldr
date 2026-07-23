@@ -1,26 +1,26 @@
 //! Live smoke test against a real Supabase project. Ignored by default;
-//! gated on DBSHIELD_SUPABASE_URL (a SESSION-pooler URL, port 5432):
+//! gated on AGENT_SHIELDR_SUPABASE_URL (a SESSION-pooler URL, port 5432):
 //!   postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 //! Run: just test-supabase
 //!
-//! Seeding uses dbshield's own upstream client (TLS-capable) rather than a
+//! Seeding uses agent-shieldr's own upstream client (TLS-capable) rather than a
 //! new TLS-enabled tokio-postgres dev-dependency.
 
-use dbshield::config::{parse_pg_url, Engine, Settings};
-use dbshield::pg::proxy::{preflight, upstream};
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{parse_pg_url, Engine, Settings};
+use agent_shieldr::pg::proxy::{preflight, upstream};
+use agent_shieldr::{audit, Proxy};
 use tokio_postgres::NoTls;
 
-const SMOKE_TABLE: &str = "dbshield_smoke_test";
+const SMOKE_TABLE: &str = "agent_shieldr_smoke_test";
 
 #[tokio::test]
-#[ignore = "live test; needs DBSHIELD_SUPABASE_URL (Supabase session-pooler URL)"]
+#[ignore = "live test; needs AGENT_SHIELDR_SUPABASE_URL (Supabase session-pooler URL)"]
 async fn live_supabase_smoke() {
-    let Ok(url) = std::env::var("DBSHIELD_SUPABASE_URL") else {
-        eprintln!("DBSHIELD_SUPABASE_URL not set; skipping live smoke test");
+    let Ok(url) = std::env::var("AGENT_SHIELDR_SUPABASE_URL") else {
+        eprintln!("AGENT_SHIELDR_SUPABASE_URL not set; skipping live smoke test");
         return;
     };
-    let cfg = parse_pg_url(&url).expect("DBSHIELD_SUPABASE_URL must be a valid postgres URL");
+    let cfg = parse_pg_url(&url).expect("AGENT_SHIELDR_SUPABASE_URL must be a valid postgres URL");
     assert_ne!(cfg.port, 6543, "use the SESSION pooler URL (port 5432)");
 
     // 1. Preflight passes against the real session pooler (TLS + SCRAM here).
@@ -39,7 +39,7 @@ async fn live_supabase_smoke() {
     );
     println!("✓ port-6543 variant refused by heuristic");
 
-    // 3. Seed via dbshield's own upstream client (no guards applied here).
+    // 3. Seed via agent-shieldr's own upstream client (no guards applied here).
     let mut seed = upstream::connect(&cfg)
         .await
         .expect("direct seed connection");
@@ -61,9 +61,10 @@ async fn live_supabase_smoke() {
         max_rows: 100,
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
-        masks: vec![
-            dbshield::pg::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap(),
-        ],
+        masks: vec![agent_shieldr::pg::masking::MaskRule::parse(&format!(
+            "{SMOKE_TABLE}.email:email"
+        ))
+        .unwrap()],
         redis_masks: vec![],
         audit_path: tmp.path().join("audit.jsonl"),
         allow_copy_to: false,

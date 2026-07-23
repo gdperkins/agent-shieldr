@@ -269,7 +269,7 @@ impl Session {
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
-                        &format!("dbshield: upstream connection failed: {e:#}"),
+                        &format!("agent-shieldr: upstream connection failed: {e:#}"),
                     );
                     self.writer
                         .write_frame(&build_op_msg(0, msg.request_id, &err))
@@ -281,7 +281,7 @@ impl Session {
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
-                        "dbshield: upstream connection timed out",
+                        "agent-shieldr: upstream connection timed out",
                     );
                     self.writer
                         .write_frame(&build_op_msg(0, msg.request_id, &err))
@@ -441,7 +441,7 @@ impl Session {
     /// connection needed. `real_cursor_id == 0` means the server already
     /// exhausted the cursor in a single batch (nothing to kill). Any failure
     /// propagates so the caller tears the session down (fail closed): a cursor
-    /// dbshield started reading must never be orphaned unacknowledged.
+    /// agent-shieldr started reading must never be orphaned unacknowledged.
     /// `maxTimeMS` (injected) and the server cursor timeout are the backstop.
     async fn kill_upstream_cursor(&mut self, hit: &CapHit) -> Result<()> {
         if hit.real_cursor_id == 0 {
@@ -634,7 +634,7 @@ impl Session {
     /// Reconciles the cursor registry against a killCursors reply's
     /// `cursorsKilled` array — the SERVER's account of which ids it actually
     /// killed, not the ids the client's request asked to kill. A client
-    /// can't force dbshield to forget a cursor the server kept alive (e.g. an
+    /// can't force agent-shieldr to forget a cursor the server kept alive (e.g. an
     /// unknown id, or one it declines to kill for any reason), so the
     /// registry only drops what `cursorsKilled` confirms. The reply is a
     /// small id-array document (`{cursorsKilled, cursorsNotFound,
@@ -833,7 +833,7 @@ impl Session {
     }
 
     async fn reject(&mut self, msg: &Message, command: &str, db: &str, reason: &str) -> Result<()> {
-        let err = build_error_doc(13, "Unauthorized", &format!("dbshield: {reason}"));
+        let err = build_error_doc(13, "Unauthorized", &format!("agent-shieldr: {reason}"));
         self.writer
             .write_frame(&build_op_msg(0, msg.request_id, &err))
             .await?;
@@ -860,7 +860,7 @@ impl Session {
         let err = build_error_doc(
             43,
             "CursorNotFound",
-            "dbshield: cursor id not recognized (unknown to this session)",
+            "agent-shieldr: cursor id not recognized (unknown to this session)",
         );
         self.writer
             .write_frame(&build_op_msg(0, msg.request_id, &err))
@@ -1244,7 +1244,7 @@ mod tests {
         .await;
         assert_eq!(d.get_f64("ok").unwrap(), 0.0);
         assert_eq!(d.get_i32("code").unwrap(), 13);
-        assert!(d.get_str("errmsg").unwrap().contains("dbshield"));
+        assert!(d.get_str("errmsg").unwrap().contains("agent-shieldr"));
     }
 
     #[tokio::test]

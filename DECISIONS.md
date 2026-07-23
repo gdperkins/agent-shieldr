@@ -74,7 +74,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   PostgreSQL reports the *view's* own OID + column number in RowDescription for
   a view column, not the base table's — so `(view_oid, attnum)` would resolve
   to the view's column name and a base-table rule (`users.email`) wouldn't
-  match. On catalog snapshot dbshield parses each view/matview definition and,
+  match. On catalog snapshot agent-shieldr parses each view/matview definition and,
   for output columns that are plain base-column references, overrides the
   `(view_oid, attnum)` entry with the resolved base column. Complex view
   outputs (expressions, functions) fall back to name-matching or aren't masked
@@ -156,7 +156,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   sessions and no idle-session reaper. Acceptable for the intended single-agent
   loopback deployment; a multi-tenant deployment should add a `Semaphore` cap
   and a read/idle timeout.
-- **The audit filename's date is fixed at startup.** `dbshield-YYYY-MM-DD.jsonl`
+- **The audit filename's date is fixed at startup.** `agent-shieldr-YYYY-MM-DD.jsonl`
   is resolved once; a proxy left running across midnight keeps writing to the
   start day's file. Use an external rotator (logrotate with `copytruncate`) or
   restart daily if calendar-based files matter.
@@ -237,7 +237,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `mysql_common` dependencies in every feature configuration, confirmed via
   `cargo metadata`.
 - **caching_sha2_password full authentication requires TLS.** Over plaintext
-  it needs an RSA key exchange dbshield deliberately does not implement (v1);
+  it needs an RSA key exchange agent-shieldr deliberately does not implement (v1);
   startup fails with an actionable message. Fast-path auth (server-side cached
   credentials) works on any channel.
 - **Capability pinning**: both connections speak one effective set
@@ -257,9 +257,9 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   adding the features. `mysql_async` defaults (no `rustls-tls` feature) are
   sufficient: it only ever dials loopback (the proxy, or the container
   directly for seeding), never the encrypted upstream leg — that TLS is
-  entirely inside dbshield's own MySQL client. One test-harness-only wrinkle:
+  entirely inside agent-shieldr's own MySQL client. One test-harness-only wrinkle:
   `testcontainers`'s Docker client (via `bollard`) links `rustls` with the
-  `ring` crypto backend, while dbshield's own `rustls` default is `aws-lc-rs`;
+  `ring` crypto backend, while agent-shieldr's own `rustls` default is `aws-lc-rs`;
   Cargo unifies both features onto the single `rustls` instance the test
   binary links, so `rustls`'s automatic per-process `CryptoProvider`
   auto-detection refuses to guess and panics. `tests/integration_mysql.rs`
@@ -366,7 +366,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   acceptable false-restriction for read-path parameters.
 - **Audit**: each allowed prepare emits a `prepare` event (sql, kind); each
   execute emits the same `statement` event as the text path (sql from the
-  stmt table, kind, rows, duration_ms), so `dbshield log` shows one line per
+  stmt table, kind, rows, duration_ms), so `agent-shieldr log` shows one line per
   execution on either protocol.
 
 ## MySQL engine (M4)
@@ -407,7 +407,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   relay untouched (PRD: only statements with masked columns may be
   frame-rewritten).
 - **Coldef parse failures in masking sessions tear down.** Masking cannot
-  be guaranteed over metadata dbshield cannot read. Unknown binary column
+  be guaranteed over metadata agent-shieldr cannot read. Unknown binary column
   types in a masked resultset likewise fail closed (a width guess would
   silently corrupt every later column).
 - **Audit parity with PG**: per-statement `masked` entries (strategy string
@@ -446,10 +446,10 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   cap. Masked resultsets discard the overflowing row unrewritten — it never
   reaches the wire in any form.
 - **Side-connection failure is asymmetric by design.** The row-cap kill
-  fails closed (session teardown — a runaway query dbshield started
+  fails closed (session teardown — a runaway query agent-shieldr started
   streaming must never be left unattended); a client-initiated KILL QUERY
   failure answers ERR and keeps the session (the target query is the
-  client's own, and nothing dbshield owes an interruption to is running).
+  client's own, and nothing agent-shieldr owes an interruption to is running).
 - **Catalog-refresh failure now audits** (`protocol_violation`, reason
   `catalog refresh failed: …`) before the fail-closed teardown recorded in
   the M4 section.
@@ -459,7 +459,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 - **Audit vocabulary is unified across engines.** The MySQL engine now emits
   `decision` values `allowed`/`rewritten`/`rejected` (past tense), matching the
   PostgreSQL engine and the shared `audit/viewer.rs` colorizer — previously it
-  emitted `allow`/`reject`, which rendered uncolored in `dbshield log`. Every
+  emitted `allow`/`reject`, which rendered uncolored in `agent-shieldr log`. Every
   MySQL reject path (including protocol-command rejects and the two client-KILL
   reject paths) sets `decision = "rejected"`. Statements with a `forward_sql`
   rewrite (BEGIN→START TRANSACTION READ ONLY; layer-A LIMIT injection) report
@@ -483,7 +483,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   same-trust query cancel, no worse than the guessable-id behavior it replaces.
   `KILL` remains confined to `KILL QUERY` of proxy-issued ids (never
   `KILL CONNECTION`, never a raw upstream thread id).
-- **`dbshield check`/`init` were already engine-aware** (since the earlier
+- **`agent-shieldr check`/`init` were already engine-aware** (since the earlier
   milestones' `main.rs` dispatch); M6 added MySQL `check`-preflight test
   coverage and a `mysql://` example in the `init` template. No wiring change.
 - **CI runs the full three-database matrix** (`postgres:16-alpine` +
@@ -517,7 +517,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   PG-flavored. Verified against the RFC 5802/7677 test vectors in unit tests.
 - **`crc32c` validates OP_MSG checksums** before they are stripped;
   validate-then-strip (not reject) because conforming drivers may send
-  checksums and dbshield rewrites frames in later milestones anyway.
+  checksums and agent-shieldr rewrites frames in later milestones anyway.
 - **The privilege verifier is an allowlist of action names** (`READ_ACTIONS`),
   not a write-action blocklist: an action name the list does not know refuses
   startup, so a future server's new write-capable action fails closed. The
@@ -588,7 +588,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   surface against both `mongo:7.0` and `mongo:8.0` — an aggregate pipeline
   returns real grouped results and `listCollections` works
   (`m2_aggregate_and_metadata_reads_work`, which also proves `$out` is
-  rejected with the synthetic `dbshield` error), a deny-listed collection's
+  rejected with the synthetic `agent-shieldr` error), a deny-listed collection's
   `find` is rejected and the collection is absent from `listCollections`
   (`m2_deny_collection_blocks_access_and_hides_it`), and a `find` under a
   short configured timeout is audited `decision == "rewritten"`
@@ -620,12 +620,12 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   `cursorsKilled`, not the request, and not refused for unknown ids** (the
   spec's stricter "proxy-known only" reading) — the registry drops the ids
   the server reports in `cursorsKilled`, not the ids the client asked to
-  kill, so a client cannot make dbshield forget a cursor the server kept
+  kill, so a client cannot make agent-shieldr forget a cursor the server kept
   alive. Sound because killCursors carries no result batch (no data-exposure
   channel) and the registry is per-session-private (no cross-session
   corruption); the load-bearing strict known-id refusal stays on `getMore`,
   the data-read vector. Residual is a bounded, non-exploitable DoS requiring
-  a foreign high-entropy cursor id dbshield never surfaces.
+  a foreign high-entropy cursor id agent-shieldr never surfaces.
 - **Deny-collections getMore filtering is kind-gated** to `ListCollections`
   cursors only — a find/aggregate cursor's `getMore` result documents are
   never dropped even if a field value coincides with a denied collection name
@@ -749,7 +749,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   same class of "a value-transforming layer breaks provenance-based masking"
   limitation, in their respective engines' idiom.
 - **Deferred, non-blocking optimization: post-preflight-namespace refresh.**
-  A view/collection created after dbshield's preflight snapshot is masked
+  A view/collection created after agent-shieldr's preflight snapshot is masked
   fail-closed by name (case above) rather than resolved to its precise
   view-source rules — safe (never a leak) but can over-mask a same-named
   field that isn't actually masked on the real source. A one-time
@@ -856,7 +856,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   name-based masking (M4) and `distinct`-not-cursor: honestly recorded, matching
   the careless-agent threat model rather than a hardened defense against a
   deliberately volume-maximizing pipeline.
-- **`dbshield check`/`init` engine-awareness.** `check` was already MongoDB-aware
+- **`agent-shieldr check`/`init` engine-awareness.** `check` was already MongoDB-aware
   (the `main.rs` dispatch since M1: connect/auth, server version,
   privilege-verified read-only, view-catalog snapshot with a degraded-mode
   warning), and `Proxy::bind` runs the same preflight, so the write-capable-user
@@ -885,7 +885,7 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
   C-toolchain-free — the same posture the MySQL engine's
   `flate2`/`zlib-rs` pin achieves for `mysql_common`.
 
-**MongoDB parity project complete (M1–M6). dbshield now enforces read-only,
+**MongoDB parity project complete (M1–M6). agent-shieldr now enforces read-only,
 deny-collections, field masking, and result caps across PostgreSQL,
 MySQL/MariaDB, and MongoDB, behind one binary, config, and audit log.**
 
@@ -900,7 +900,7 @@ One section because one plan; grouped below.
 - **The 2026-07-14 survey's deprioritization of Redis is reversed.** The
   survey's observation — native ACLs (`+@read`) already solve read-only — was
   true but incomplete: ACLs solve read-only, not deny-keys, masking, result
-  caps, or the audit log, and dbshield's pitch is one uniform read-only tool
+  caps, or the audit log, and agent-shieldr's pitch is one uniform read-only tool
   an agent can be pointed at any of the four databases. The ACL observation
   survives inverted: a `+@read`-style ACL user is *required* and
   startup-verified as layer 2 (below). The roadmap bullet now points here.
@@ -910,7 +910,7 @@ One section because one plan; grouped below.
   unpromised; managed-service quirks (restricted `INFO`/`ACL`, RESP proxies)
   fail closed at preflight. Standalone only: a cluster-enabled upstream
   (`INFO` `cluster_enabled:1`) is refused — MOVED/ASK redirects can never
-  reach a client through dbshield; Sentinel discovery is out of scope.
+  reach a client through agent-shieldr; Sentinel discovery is out of scope.
   Replica upstreams are allowed (`role` reported honestly in the proxy-built
   `HELLO` reply).
 
@@ -984,7 +984,7 @@ One section because one plan; grouped below.
 ### Classifier (layer 1) and deny-keys
 
 - **Command-name allowlist with per-command key-position specs**; unknown or
-  unlisted commands refuse with `-NOPERM dbshield: …` (the error class SDKs
+  unlisted commands refuse with `-NOPERM agent-shieldr: …` (the error class SDKs
   already handle as a normal ACL denial) and audit `rejected`. Notable
   denies, each with its recorded reason: `KEYS` (O(N) over the keyspace with
   no per-command timeout to inject; `SCAN` is the strictly better,
@@ -1142,7 +1142,7 @@ One section because one plan; grouped below.
   `StreamId::from_array_value` was found to double-consume via `first_mut`
   (verified against vendored source); the stream tests work around it by
   walking raw `redis::Value` replies instead — a candidate for an upstream
-  report, no effect on dbshield's own code.
+  report, no effect on agent-shieldr's own code.
 - **The full five-database CI matrix** runs both Redis images through
   `cargo test --test classifier_redis` and `--test integration_redis`
   alongside the PG/MySQL/MariaDB/Mongo suites (wired into
@@ -1151,7 +1151,7 @@ One section because one plan; grouped below.
   Redis engine with no C-toolchain impact (the engine adds no runtime
   dependency at all).
 
-**Redis parity project complete (M1–M6). dbshield now enforces read-only,
+**Redis parity project complete (M1–M6). agent-shieldr now enforces read-only,
 deny-keys, masking, and result caps across PostgreSQL, MySQL/MariaDB,
 MongoDB, and Redis, behind one binary, config, and audit log.**
 
@@ -1218,10 +1218,10 @@ allows either).
 ## HTTP secret broker
 
 - **"No network calls other than the upstream database" is deliberately
-  extended.** The PRD's rule exists to keep dbshield from becoming a general
+  extended.** The PRD's rule exists to keep agent-shieldr from becoming a general
   egress path; the broker's entire purpose is to *be* one, but only for
   connections an operator explicitly configured. Scope is limited to the
-  `[[broker.upstream]]` allowlist in `dbshield.toml` — a name not in that list
+  `[[broker.upstream]]` allowlist in `agent-shieldr.toml` — a name not in that list
   404s before any outbound connection is attempted — and there is still no
   telemetry and no other implicit network access. Nothing changes for the
   PG/MySQL/MongoDB data paths, which remain upstream-database-only.
@@ -1235,7 +1235,7 @@ allows either).
   is readable by the same OS user the agent runs as, which defeats "the agent
   can use the key but can't read it," and an OS keychain adds a dependency
   and doesn't work headlessly on Linux (the primary deployment target).
-  Env-only keeps the secret out of every file dbshield controls; the
+  Env-only keeps the secret out of every file agent-shieldr controls; the
   resolved `HeaderValue` is also marked `set_sensitive(true)` so it can't leak
   into `Debug`/log output.
 - **Audit-only enforcement in v1, with one deny-by-default exception.**

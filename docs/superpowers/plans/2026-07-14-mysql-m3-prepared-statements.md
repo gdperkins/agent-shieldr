@@ -15,8 +15,8 @@
 - `COM_STMT_PREPARE` (0x16): payload = opcode byte + SQL text (no other fields).
 - PREPARE response: ERR packet, **or** a 12-byte OK head
   `[0x00][stmt_id: u32 LE][num_columns: u16 LE][num_params: u16 LE][filler: u8][warning_count: u16 LE]`,
-  then — because `CLIENT_DEPRECATE_EOF` is **never** negotiated by dbshield — `num_params` × ColumnDefinition41 packets + EOF (only if `num_params > 0`), then `num_columns` × ColumnDefinition41 packets + EOF (only if `num_columns > 0`).
-- `COM_STMT_EXECUTE` (0x17): `[opcode][stmt_id: u32 LE][flags: u8][iteration_count: u32 LE]` then parameter data. Minimum length 10 bytes. `flags`: 0x00 = CURSOR_TYPE_NO_CURSOR, 0x01 = READ_ONLY cursor, 0x02 = FOR_UPDATE, 0x04 = SCROLLABLE, 0x08 = PARAMETER_COUNT_AVAILABLE (sent only under `CLIENT_QUERY_ATTRIBUTES`, which dbshield never negotiates — `proxy_caps()` pins the set).
+  then — because `CLIENT_DEPRECATE_EOF` is **never** negotiated by agent-shieldr — `num_params` × ColumnDefinition41 packets + EOF (only if `num_params > 0`), then `num_columns` × ColumnDefinition41 packets + EOF (only if `num_columns > 0`).
+- `COM_STMT_EXECUTE` (0x17): `[opcode][stmt_id: u32 LE][flags: u8][iteration_count: u32 LE]` then parameter data. Minimum length 10 bytes. `flags`: 0x00 = CURSOR_TYPE_NO_CURSOR, 0x01 = READ_ONLY cursor, 0x02 = FOR_UPDATE, 0x04 = SCROLLABLE, 0x08 = PARAMETER_COUNT_AVAILABLE (sent only under `CLIENT_QUERY_ATTRIBUTES`, which agent-shieldr never negotiates — `proxy_caps()` pins the set).
 - EXECUTE response framing is **identical to the COM_QUERY response** (OK / ERR / `[column_count][coldefs][EOF][rows...][EOF]`) except rows are binary-encoded. A binary row packet **always starts with a 0x00 header byte** (then the NULL bitmap at offset 2), so in the Rows state the first byte is never 0xFE (EOF) or 0xFF (ERR) — `relay_response`'s classification and row counting are sound for binary resultsets with zero changes.
 - `COM_STMT_CLOSE` (0x19) `[opcode][stmt_id: u32 LE]` and `COM_STMT_SEND_LONG_DATA` (0x18) `[opcode][stmt_id: u32][param_id: u16][data]`: **no server response**. A policy ERR is impossible without desyncing the client.
 - `COM_STMT_RESET` (0x1A) `[opcode][stmt_id: u32 LE]`: exactly one OK/ERR response.
@@ -162,7 +162,7 @@ Then add to the `tests` module in `src/mysql/proxy/session.rs`:
             .unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         let mut probe = [0u8; 1];
         let got =
@@ -396,7 +396,7 @@ enum PrepareRelay {
     /// honored through PREPARE/EXECUTE, so those fail closed.
     async fn handle_stmt_prepare(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: statement must be valid UTF-8");
+            let err = build_err(1064, "42000", "agent-shieldr: statement must be valid UTF-8");
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 prepare bytes".into());
@@ -416,7 +416,7 @@ enum PrepareRelay {
                 Verdict::Allow(a) if a.forward_sql.is_some() || a.use_db.is_some() => {
                     Verdict::Reject {
                         kind: a.kind.to_string(),
-                        reason: format!("{} is not preparable through dbshield", a.kind),
+                        reason: format!("{} is not preparable through agent-shieldr", a.kind),
                     }
                 }
                 v => v,
@@ -437,7 +437,7 @@ enum PrepareRelay {
                 ev.reason = Some(reason.clone());
                 ev.decision = Some("reject".into());
                 self.shared.audit.emit(ev);
-                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                let err = build_err(1235, "42000", &format!("agent-shieldr: {reason}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
                 return Ok(());
             }
@@ -477,7 +477,7 @@ enum PrepareRelay {
                 ev.sql = Some(sql);
                 ev.reason = Some(format!("{e:#}"));
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 let _ = self.client_w.write_payload(reply_seq, &err).await;
                 Err(e)
             }
@@ -565,7 +565,7 @@ EXECUTE is pure table lookup + relay: the SQL was already classified at PREPARE.
 
 **Interfaces:**
 - Consumes: `self.stmts` from Task 2; existing `relay_response`, `build_err`.
-- Produces: audit `"statement"` events for executes (same shape as the COM_QUERY path: `sql`, `kind`, `decision`, `rows`, `duration_ms`), so `dbshield log` shows one line per execution.
+- Produces: audit `"statement"` events for executes (same shape as the COM_QUERY path: `sql`, `kind`, `decision`, `rows`, `duration_ms`), so `agent-shieldr log` shows one line per execution.
 
 - [x] **Step 1: Write the failing tests**
 
@@ -751,7 +751,7 @@ Handler (after `relay_metadata_block`):
             ev.kind = Some("stmt_execute".into());
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
             self.shared.audit.emit(ev);
-            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            let err = build_err(1243, "HY000", "agent-shieldr: unknown prepared statement id");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         };
@@ -762,7 +762,7 @@ Handler (after `relay_metadata_block`):
             ev.kind = Some("stmt_execute".into());
             ev.reason = Some(format!("cursor flags {flags:#04x} are not permitted"));
             self.shared.audit.emit(ev);
-            let err = build_err(1235, "42000", "dbshield: cursors are not permitted");
+            let err = build_err(1235, "42000", "agent-shieldr: cursors are not permitted");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         }
@@ -785,7 +785,7 @@ Handler (after `relay_metadata_block`):
                 ev.sql = Some(sql);
                 ev.reason = Some(format!("{e:#}"));
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 let _ = self.client_w.write_payload(reply_seq, &err).await;
                 Err(e)
             }
@@ -1049,7 +1049,7 @@ Add the handlers (after `handle_stmt_execute`):
             ev.kind = Some("stmt_reset".into());
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
             self.shared.audit.emit(ev);
-            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            let err = build_err(1243, "HY000", "agent-shieldr: unknown prepared statement id");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         }
@@ -1135,12 +1135,12 @@ async fn scenario_prepared_statement_read_path(server: Server) {
         .unwrap();
     assert_eq!(rows, vec![(2, "b@x.io".to_string())]);
 
-    // A prepared write dies at COM_STMT_PREPARE with a dbshield error.
+    // A prepared write dies at COM_STMT_PREPARE with a agent-shieldr error.
     let err = agent
         .exec_drop("INSERT INTO users VALUES (?, ?)", (3, "evil@x.io"))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
 
     // …and provably never executed.
     let n: Vec<i64> = admin.query("SELECT COUNT(*) FROM users").await.unwrap();
@@ -1247,7 +1247,7 @@ Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
   acceptable false-restriction for read-path parameters.
 - **Audit**: each allowed prepare emits a `prepare` event (sql, kind); each
   execute emits the same `statement` event as the text path (sql from the
-  stmt table, kind, rows, duration_ms), so `dbshield log` shows one line per
+  stmt table, kind, rows, duration_ms), so `agent-shieldr log` shows one line per
   execution on either protocol.
 ```
 

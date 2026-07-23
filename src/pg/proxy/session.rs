@@ -230,7 +230,7 @@ impl Session {
                 Inbound::Upstream(None) => {
                     let err = build_error_response(
                         "08006",
-                        "dbshield: upstream closed the connection",
+                        "agent-shieldr: upstream closed the connection",
                         None,
                     );
                     let _ = self.client_w.write_all(&err).await;
@@ -273,7 +273,7 @@ impl Session {
                 // Fastpath function calls bypass SQL inspection — reject.
                 self.push_synthetic_error(build_error_response(
                     POLICY_SQLSTATE,
-                    "dbshield: fastpath function calls are blocked",
+                    "agent-shieldr: fastpath function calls are blocked",
                     Some("function_call"),
                 ));
                 self.expect.push_back(Expect::SyntheticRfq);
@@ -295,7 +295,7 @@ impl Session {
             // RFQ avoids hanging simple-protocol clients that never Sync.
             self.push_synthetic_error(build_error_response(
                 POLICY_SQLSTATE,
-                "dbshield: pipeline is in a failed state, message discarded",
+                "agent-shieldr: pipeline is in a failed state, message discarded",
                 None,
             ));
             self.expect.push_back(Expect::SyntheticRfq);
@@ -307,7 +307,7 @@ impl Session {
                 self.audit_rejected(&sql, &detail, &reason);
                 self.push_synthetic_error(build_error_response(
                     POLICY_SQLSTATE,
-                    &format!("dbshield: {reason}"),
+                    &format!("agent-shieldr: {reason}"),
                     Some(&detail),
                 ));
                 self.expect.push_back(Expect::SyntheticRfq);
@@ -350,7 +350,7 @@ impl Session {
                 self.audit_rejected(&sql, &detail, &reason);
                 self.push_synthetic_error(build_error_response(
                     POLICY_SQLSTATE,
-                    &format!("dbshield: {reason}"),
+                    &format!("agent-shieldr: {reason}"),
                     Some(&detail),
                 ));
                 self.skip_until_sync = true;
@@ -898,7 +898,7 @@ impl Session {
         let max = self.shared.settings.max_rows;
         let err = build_error_response(
             POLICY_SQLSTATE,
-            &format!("dbshield: result exceeded the row cap ({max} rows); query canceled"),
+            &format!("agent-shieldr: result exceeded the row cap ({max} rows); query canceled"),
             Some("row_cap"),
         );
         self.send_client(&err).await?;
@@ -1254,7 +1254,7 @@ impl Session {
                 self.send_client(&frame.to_bytes()).await?;
                 let err = build_error_response(
                     "08P01",
-                    "dbshield: pipelining statements immediately after DISCARD ALL is not \
+                    "agent-shieldr: pipelining statements immediately after DISCARD ALL is not \
                      supported; wait for its ReadyForQuery before sending more",
                     None,
                 );

@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
-/// The reply dbshield gives every client hello/isMaster — from the preflight
+/// The reply agent-shieldr gives every client hello/isMaster — from the preflight
 /// snapshot, never relayed (a relayed hello would leak upstream topology and
 /// saslSupportedMechs). Wire range pinned to client ∩ upstream ∩ proxy;
 /// `readOnly: true` because that is the truth.

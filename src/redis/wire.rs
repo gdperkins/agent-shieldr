@@ -5,7 +5,7 @@
 //! slice). The relay path (`relay_raw`) streams a full value verbatim without
 //! buffering bulk bodies, so a masking-free reply can be forwarded byte-for-
 //! byte regardless of size; the buffered readers (`read_value`,
-//! `read_request`) are for values dbshield itself must parse, and are
+//! `read_request`) are for values agent-shieldr itself must parse, and are
 //! capped (`MAX_BUFFERED_BULK`, `MAX_DEPTH`, `MAX_REQUEST_ARGS`), fail
 //! closed.
 

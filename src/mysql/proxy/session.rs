@@ -224,7 +224,11 @@ impl Session {
     /// the tracked database qualifies unqualified names for deny-tables.
     async fn handle_init_db(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         let Ok(db) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: database name must be valid UTF-8");
+            let err = build_err(
+                1064,
+                "42000",
+                "agent-shieldr: database name must be valid UTF-8",
+            );
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 COM_INIT_DB".into());
@@ -297,7 +301,7 @@ impl Session {
         let err = build_err(
             1235,
             "42000",
-            &format!("dbshield: command {name} is not permitted"),
+            &format!("agent-shieldr: command {name} is not permitted"),
         );
         self.client_w.write_payload(reply_seq, &err).await?;
         Ok(())
@@ -309,7 +313,7 @@ impl Session {
         // (fail closed — ASCII-transparency is a classifier soundness
         // precondition, see spec).
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: query must be valid UTF-8");
+            let err = build_err(1064, "42000", "agent-shieldr: query must be valid UTF-8");
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 query bytes".into());
@@ -345,7 +349,7 @@ impl Session {
                 ev.reason = Some(reason.clone());
                 ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
-                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                let err = build_err(1235, "42000", &format!("agent-shieldr: {reason}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
                 Ok(())
             }
@@ -396,7 +400,7 @@ impl Session {
                         ev.sql = Some(sql);
                         ev.reason = Some(format!("{e:#}"));
                         self.shared.audit.emit(ev);
-                        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                        let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                         let _ = self.client_w.write_payload(reply_seq, &err).await;
                         Err(e)
                     }
@@ -409,7 +413,7 @@ impl Session {
     /// and execute on a fresh side connection. The client's statement text is
     /// never forwarded. Unknown ids answer the authentic ER_NO_SUCH_THREAD.
     /// A side-connection failure answers ERR but keeps the session — unlike
-    /// the row-cap kill, nothing dbshield owes an interruption to is running.
+    /// the row-cap kill, nothing agent-shieldr owes an interruption to is running.
     async fn handle_kill_query(&mut self, reply_seq: u8, sql: &str, client_id: u64) -> Result<()> {
         let target = u32::try_from(client_id).ok().and_then(|id| {
             self.shared
@@ -426,7 +430,7 @@ impl Session {
             ev.reason = Some(format!("unknown connection id {client_id}"));
             ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
-            let err = build_err(1094, "HY000", "dbshield: unknown connection id");
+            let err = build_err(1094, "HY000", "agent-shieldr: unknown connection id");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         };
@@ -463,7 +467,7 @@ impl Session {
                 ev.reason = Some(format!("cancel side connection failed: {e:#}"));
                 ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
                 Ok(())
             }
@@ -477,7 +481,11 @@ impl Session {
     /// through PREPARE/EXECUTE, so those fail closed.
     async fn handle_stmt_prepare(&mut self, reply_seq: u8, cmd: &[u8]) -> Result<()> {
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: statement must be valid UTF-8");
+            let err = build_err(
+                1064,
+                "42000",
+                "agent-shieldr: statement must be valid UTF-8",
+            );
             self.client_w.write_payload(reply_seq, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 prepare bytes".into());
@@ -530,7 +538,7 @@ impl Session {
                 ev.reason = Some(reason.clone());
                 ev.decision = Some("rejected".into());
                 self.shared.audit.emit(ev);
-                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                let err = build_err(1235, "42000", &format!("agent-shieldr: {reason}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
                 return Ok(());
             }
@@ -590,7 +598,7 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.reason = Some(format!("{e:#}"));
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 let _ = self.client_w.write_payload(reply_seq, &err).await;
                 Err(e)
             }
@@ -671,7 +679,11 @@ impl Session {
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
             ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
-            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            let err = build_err(
+                1243,
+                "HY000",
+                "agent-shieldr: unknown prepared statement id",
+            );
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         };
@@ -683,7 +695,7 @@ impl Session {
             ev.reason = Some(format!("cursor flags {flags:#04x} are not permitted"));
             ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
-            let err = build_err(1235, "42000", "dbshield: cursors are not permitted");
+            let err = build_err(1235, "42000", "agent-shieldr: cursors are not permitted");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         }
@@ -711,7 +723,7 @@ impl Session {
                 ev.sql = Some(sql);
                 ev.reason = Some(format!("{e:#}"));
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 let _ = self.client_w.write_payload(reply_seq, &err).await;
                 Err(e)
             }
@@ -764,7 +776,11 @@ impl Session {
             ev.reason = Some(format!("unknown prepared statement id {stmt_id}"));
             ev.decision = Some("rejected".into());
             self.shared.audit.emit(ev);
-            let err = build_err(1243, "HY000", "dbshield: unknown prepared statement id");
+            let err = build_err(
+                1243,
+                "HY000",
+                "agent-shieldr: unknown prepared statement id",
+            );
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         }
@@ -1041,7 +1057,7 @@ impl Session {
         let err = build_err(
             1317,
             "70100",
-            &format!("dbshield: row cap ({max}) exceeded; upstream query canceled"),
+            &format!("agent-shieldr: row cap ({max}) exceeded; upstream query canceled"),
         );
         self.client_w.write_payload(err_seq, &err).await?;
         Ok(())
@@ -1246,7 +1262,7 @@ mod tests {
             .unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         // Upstream must have seen nothing.
         let mut probe = [0u8; 1];
@@ -1697,7 +1713,7 @@ mod tests {
             .unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         let mut probe = [0u8; 1];
         let got =
@@ -1908,7 +1924,7 @@ mod tests {
             .unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         let mut probe = [0u8; 1];
         let got =
@@ -2923,7 +2939,7 @@ mod tests {
 
         // The teardown path's generic error handler (shared with every other
         // relay-error teardown, e.g. `rows_eof_more_results_tears_down`)
-        // still answers with a synthetic dbshield ERR — that is not row
+        // still answers with a synthetic agent-shieldr ERR — that is not row
         // data. What must never happen is the over-cap row (or any
         // fragment/rewrite of it) reaching the client.
         let (_, next) = read_packet_with_seq(&mut client).await;

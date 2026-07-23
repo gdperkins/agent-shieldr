@@ -2,12 +2,12 @@
 //! capabilities, prove the guards apply and read back, and probe that
 //! session state actually persists across statements (a multiplexing
 //! middlebox — ProxySQL and friends — silently un-persists session SETs,
-//! which is fatal for layer 2). Fail here → dbshield refuses to start.
+//! which is fatal for layer 2). Fail here → agent-shieldr refuses to start.
 //! Per-session `verify_guards` (client_side.rs) remains the last line.
 
 use super::upstream::{self, Flavor, ServerInfo, Upstream};
 use crate::config::UpstreamConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
@@ -144,9 +144,9 @@ pub async fn snapshot(
             .await
             .context("session-persistence probe failed")?;
         if let Some(reason) = detected {
-            bail!(DbShieldError::TransactionPooling(format!(
-                "connection-multiplexing pooling detected ({reason}): dbshield's session \
-                 read-only guard cannot be enforced. Point dbshield at the database \
+            bail!(AgentShieldrError::TransactionPooling(format!(
+                "connection-multiplexing pooling detected ({reason}): agent-shieldr's session \
+                 read-only guard cannot be enforced. Point agent-shieldr at the database \
                  directly, or at a pooler running in session mode."
             )));
         }

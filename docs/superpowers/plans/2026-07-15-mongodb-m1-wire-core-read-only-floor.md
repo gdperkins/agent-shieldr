@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A MongoDB engine inside the dbshield binary: an agent given `mongodb://127.0.0.1:6432/app` can run `find` queries (with `getMore` batching) against MongoDB 7.0/8.0, with writes blocked independently by a command allowlist (layer 1) and a startup-verified read-only upstream user (layer 2), every command audited.
+**Goal:** A MongoDB engine inside the agent-shieldr binary: an agent given `mongodb://127.0.0.1:6432/app` can run `find` queries (with `getMore` batching) against MongoDB 7.0/8.0, with writes blocked independently by a command allowlist (layer 1) and a startup-verified read-only upstream user (layer 2), every command audited.
 
 **Architecture:** A new `src/mongo/` stack beside `src/pg/` and `src/mysql/`: OP_MSG framing with a deny-by-default flag/opcode policy (one OP_QUERY handshake carve-out), proxy-terminated `hello`, upstream SCRAM-SHA-256/SHA-1 auth over optional TLS, a minimal command allowlist with a recursive `$where`/`$function`/`$accumulator` deny-walk, and a privilege-verification preflight that refuses any write-capable upstream user. The data path relays raw frames; `bson` is a codec, never a client. `main.rs` dispatches on the `mongodb://` scheme.
 
@@ -21,7 +21,7 @@
 - Keep the full existing suite green at every commit: `just test` (Docker needed; `postgres:16-alpine` etc. pre-pulled; Task 9 also needs `docker pull mongo:7.0` and `docker pull mongo:8.0`).
 - Conventional commits (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`, `chore:`). NEVER add AI/Claude attribution lines.
 - Tested servers: MongoDB 7.0 (maxWireVersion 21) and 8.0 (maxWireVersion 25). Upstreams reporting maxWireVersion < 17 are refused; 17–20 get a "untested server" warning (DocumentDB-class targets).
-- M1 scope fence: masking, deny-collections, result caps, `maxTimeMS` injection, the cursor registry, and the full command allowlist are **not** in M1. Where a v1 feature is absent, dbshield must refuse or reject (fail closed), never silently skip (Task 1 refuses mask/deny-table config for the MongoDB engine; Tasks 3/8 reject unlisted commands).
+- M1 scope fence: masking, deny-collections, result caps, `maxTimeMS` injection, the cursor registry, and the full command allowlist are **not** in M1. Where a v1 feature is absent, agent-shieldr must refuse or reject (fail closed), never silently skip (Task 1 refuses mask/deny-table config for the MongoDB engine; Tasks 3/8 reject unlisted commands).
 - Protocol reference: https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/ — consult it rather than guessing; OP_MSG framing and SCRAM conversation mistakes are this milestone's highest-risk areas.
 
 ---
@@ -150,14 +150,14 @@ pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
                 sslmode = match value.to_ascii_lowercase().as_str() {
                     "true" => SslMode::VerifyFull,
                     "false" => SslMode::Disable,
-                    other => bail!(DbShieldError::InvalidUrl(format!(
+                    other => bail!(AgentShieldrError::InvalidUrl(format!(
                         "tls must be true or false, got {other:?}"
                     ))),
                 }
             }
             "authsource" => auth_database = Some(value.to_string()),
-            other => bail!(DbShieldError::InvalidUrl(format!(
-                "unsupported mongodb URL parameter {other:?} (dbshield supports tls/ssl and authSource)"
+            other => bail!(AgentShieldrError::InvalidUrl(format!(
+                "unsupported mongodb URL parameter {other:?} (agent-shieldr supports tls/ssl and authSource)"
             ))),
         }
     }
@@ -169,7 +169,7 @@ pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
 
 ```rust
 "mongodb" => Ok((Engine::MongoDb, parse_mongo_url(url)?)),
-"mongodb+srv" => bail!(DbShieldError::InvalidUrl(
+"mongodb+srv" => bail!(AgentShieldrError::InvalidUrl(
     "mongodb+srv:// (DNS seed lists) is not supported; use the standard \
      mongodb:// connection string (Atlas: Connect → Drivers → \
      'standard connection string')"
@@ -454,11 +454,11 @@ mod tests {
 
     #[test]
     fn error_doc_shape() {
-        let d = build_error_doc(13, "Unauthorized", "dbshield: not permitted");
+        let d = build_error_doc(13, "Unauthorized", "agent-shieldr: not permitted");
         assert_eq!(d.get_f64("ok").unwrap(), 0.0);
         assert_eq!(d.get_i32("code").unwrap(), 13);
         assert_eq!(d.get_str("codeName").unwrap(), "Unauthorized");
-        assert!(d.get_str("errmsg").unwrap().contains("dbshield"));
+        assert!(d.get_str("errmsg").unwrap().contains("agent-shieldr"));
         assert_eq!(command_name(&doc! {}), None);
     }
 }
@@ -475,12 +475,12 @@ Above the tests module in `src/mongo/wire.rs`:
 
 ```rust
 //! MongoDB wire framing. Every message: 16-byte header (length incl. header,
-//! requestID, responseTo, opCode; all i32 LE) + body. dbshield speaks OP_MSG
+//! requestID, responseTo, opCode; all i32 LE) + body. agent-shieldr speaks OP_MSG
 //! only, with one carve-out: client-side OP_QUERY carrying the drivers'
 //! initial isMaster/hello handshake (answered with OP_REPLY) — the MongoDB
 //! 5.1+ server posture. OP_COMPRESSED and every other legacy opcode are
 //! refused by the session. The relay path forwards frames verbatim
-//! (`MessageWriter::forward`); parsing is only for messages dbshield itself
+//! (`MessageWriter::forward`); parsing is only for messages agent-shieldr itself
 //! must read — client commands and proxy-built replies.
 
 use anyhow::{bail, Context, Result};
@@ -652,7 +652,7 @@ pub fn parse_op_msg(m: &Message) -> Result<ParsedOpMsg> {
 /// Prepares a client OP_MSG for upstream relay, deny-by-default:
 /// - `moreToCome` (fire-and-forget, no reply — a write-oriented mode) → error;
 /// - `exhaustAllowed` is cleared so the relay stays strictly request-response;
-/// - a validated checksum is stripped (dbshield may rewrite frames in later
+/// - a validated checksum is stripped (agent-shieldr may rewrite frames in later
 ///   milestones and never negotiates checksums upstream).
 pub fn sanitize_for_upstream(m: &Message) -> Result<Message> {
     let body = m.body();
@@ -791,7 +791,7 @@ Create `tests/classifier_mongo.rs`:
 //! allowlist; M2 extends this file to the full spec matrix.
 
 use bson::doc;
-use dbshield::mongo::classify::{classify, Verdict};
+use agent_shieldr::mongo::classify::{classify, Verdict};
 
 fn relayed(d: bson::Document) {
     match classify(&d) {
@@ -897,7 +897,7 @@ fn transaction_and_tailable_surfaces_rejected() {
 - [ ] **Step 2: Run to verify failure**
 
 Run: `cargo test --test classifier_mongo`
-Expected: COMPILE ERROR — `dbshield::mongo::classify` does not exist.
+Expected: COMPILE ERROR — `agent_shieldr::mongo::classify` does not exist.
 
 - [ ] **Step 3: Implement**
 
@@ -1078,7 +1078,7 @@ Run: `cargo build`, then verify the net-new crate count with `cargo tree -e norm
   PG-flavored. Verified against the RFC 5802/7677 test vectors in unit tests.
 - **`crc32c` validates OP_MSG checksums** before they are stripped;
   validate-then-strip (not reject) because conforming drivers may send
-  checksums and dbshield rewrites frames in later milestones anyway.
+  checksums and agent-shieldr rewrites frames in later milestones anyway.
 ```
 
 - [ ] **Step 2: Write the failing unit tests**
@@ -1507,7 +1507,7 @@ Expected: COMPILE ERROR.
 //! and the one-command-one-reply primitive (`run_command`).
 
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::mongo::scram::{Mechanism, ScramClient};
 use crate::mongo::wire::{
     build_op_msg, parse_op_msg, Message, MessageReader, MessageWriter, DEFAULT_MAX_MESSAGE_LEN,
@@ -1541,7 +1541,7 @@ pub fn snapshot_from_hello(hello: &Document) -> Result<ServerSnapshot> {
     let max_wire = hello.get_i32("maxWireVersion").unwrap_or(0);
     if max_wire < WIRE_FLOOR {
         bail!(
-            "upstream wire version {max_wire} is below dbshield's floor ({WIRE_FLOOR}); \
+            "upstream wire version {max_wire} is below agent-shieldr's floor ({WIRE_FLOOR}); \
              MongoDB 7.0+ is supported"
         );
     }
@@ -1579,14 +1579,14 @@ pub fn choose_mechanism(mechs: &[String]) -> Result<Mechanism> {
     } else if mechs.iter().any(|m| m == "SCRAM-SHA-1") {
         Ok(Mechanism::Sha1)
     } else if mechs.is_empty() {
-        bail!(DbShieldError::UpstreamAuth(
+        bail!(AgentShieldrError::UpstreamAuth(
             "server offered no SASL mechanisms for this user — the user may not exist \
              in the auth database (check ?authSource=)"
                 .into()
         ))
     } else {
-        bail!(DbShieldError::UpstreamAuth(format!(
-            "no supported SASL mechanism (server offers {mechs:?}; dbshield speaks \
+        bail!(AgentShieldrError::UpstreamAuth(format!(
+            "no supported SASL mechanism (server offers {mechs:?}; agent-shieldr speaks \
              SCRAM-SHA-256 and SCRAM-SHA-1)"
         )))
     }
@@ -1620,7 +1620,7 @@ impl Upstream {
             .next_message(self.max_message_len())
             .await?
             .ok_or_else(|| {
-                anyhow::anyhow!(DbShieldError::UpstreamProtocol(
+                anyhow::anyhow!(AgentShieldrError::UpstreamProtocol(
                     "upstream closed mid-command".into()
                 ))
             })?;
@@ -1697,7 +1697,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             },
         )
         .await
-        .map_err(|e| DbShieldError::UpstreamAuth(format!("saslStart: {e:#}")))?;
+        .map_err(|e| AgentShieldrError::UpstreamAuth(format!("saslStart: {e:#}")))?;
     let conversation_id = first.get_i32("conversationId").unwrap_or(1);
     let server_first = sasl_payload(&first)?;
     let client_final = scram.handle_server_first(&server_first)?;
@@ -1712,7 +1712,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             },
         )
         .await
-        .map_err(|e| DbShieldError::UpstreamAuth(format!("saslContinue: {e:#}")))?;
+        .map_err(|e| AgentShieldrError::UpstreamAuth(format!("saslContinue: {e:#}")))?;
     scram.verify_server_final(&sasl_payload(&reply)?)?;
     // Some servers need one empty saslContinue to mark the conversation done.
     while !reply.get_bool("done").unwrap_or(false) {
@@ -1727,7 +1727,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                 },
             )
             .await
-            .map_err(|e| DbShieldError::UpstreamAuth(format!("final saslContinue: {e:#}")))?;
+            .map_err(|e| AgentShieldrError::UpstreamAuth(format!("final saslContinue: {e:#}")))?;
     }
 
     // Server version for the banner/check output (post-auth; buildInfo may be
@@ -1764,7 +1764,7 @@ git commit -m "feat: MongoDB upstream connection (transport TLS, hello snapshot,
 
 ### Task 6: Privilege-verification preflight (`src/mongo/proxy/preflight.rs`)
 
-The layer-2 replacement: MongoDB has no session read-only setting, so dbshield **requires** a read-only upstream user, verified at startup and refused otherwise — no opt-out (the transaction-pooler posture). `connectionStatus {showPrivileges: true}` lists every granted action; any action outside a known read-action allowlist — including action names the allowlist does not know — refuses startup with an actionable message.
+The layer-2 replacement: MongoDB has no session read-only setting, so agent-shieldr **requires** a read-only upstream user, verified at startup and refused otherwise — no opt-out (the transaction-pooler posture). `connectionStatus {showPrivileges: true}` lists every granted action; any action outside a known read-action allowlist — including action names the allowlist does not know — refuses startup with an actionable message.
 
 **Files:**
 - Create: `src/mongo/proxy/preflight.rs`
@@ -1775,7 +1775,7 @@ The layer-2 replacement: MongoDB has no session read-only setting, so dbshield *
 - Produces:
   - `pub const READ_ACTIONS: &[&str]` — the verified-read action allowlist.
   - `pub fn preflight::verify_privileges(status: &bson::Document) -> Result<()>` — pure; errors name the offending action + resource and say how to create a `read`-role user.
-  - `pub async fn preflight::snapshot(cfg: &UpstreamConfig) -> Result<ServerSnapshot>` — connect + auth + privilege verification + snapshot, wrapped in a 30s timeout (the PG/MySQL preflight shape). Used by `Proxy::bind` (Task 7) and `dbshield check` (Task 9).
+  - `pub async fn preflight::snapshot(cfg: &UpstreamConfig) -> Result<ServerSnapshot>` — connect + auth + privilege verification + snapshot, wrapped in a 30s timeout (the PG/MySQL preflight shape). Used by `Proxy::bind` (Task 7) and `agent-shieldr check` (Task 9).
 
 - [ ] **Step 1: Write the failing unit tests**
 
@@ -1861,14 +1861,14 @@ Expected: COMPILE ERROR.
 //! Startup preflight — the layer-2 anchor. MongoDB has no session-level
 //! read-only guard, so the "optional restricted role" of the SQL engines is
 //! mandatory here: connectionStatus {showPrivileges: true} must show every
-//! granted action inside a known read-action allowlist, or dbshield refuses
+//! granted action inside a known read-action allowlist, or agent-shieldr refuses
 //! to start. Unknown action names refuse too (a future write-capable action
 //! must fail closed). No opt-out, same posture as the transaction-pooler
 //! refusal. Spec: 2026-07-15 design, Decisions §3.
 
 use super::upstream::{self, ServerSnapshot};
 use crate::config::UpstreamConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use bson::{doc, Document};
 use std::time::Duration;
@@ -1900,7 +1900,7 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
         .context("authInfo has no authenticatedUsers")?;
     if users.is_empty() {
         bail!(
-            "the upstream connection is not authenticated — dbshield requires a \
+            "the upstream connection is not authenticated — agent-shieldr requires a \
              read-only user (auth disabled upstream means anyone can write)"
         );
     }
@@ -1917,10 +1917,10 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
             let name = action.as_str().unwrap_or("(non-string action)");
             if !READ_ACTIONS.contains(&name) {
                 bail!(
-                    "upstream user holds the {name:?} action on {resource:?} — dbshield \
+                    "upstream user holds the {name:?} action on {resource:?} — agent-shieldr \
                      requires a read-only upstream user and refuses to start otherwise \
                      (no opt-out). Create one:\n  use admin\n  db.createUser({{user: \
-                     \"dbshield\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
+                     \"agent-shieldr\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
                 );
             }
         }
@@ -1936,7 +1936,7 @@ pub async fn snapshot(cfg: &UpstreamConfig) -> Result<ServerSnapshot> {
             .await
             .context("connectionStatus (privilege verification)")?;
         verify_privileges(&status).map_err(|e| {
-            anyhow::Error::from(DbShieldError::Config(format!("{e:#}")))
+            anyhow::Error::from(AgentShieldrError::Config(format!("{e:#}")))
         })?;
         Ok(up.snapshot.clone())
     })
@@ -2077,7 +2077,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
-/// The reply dbshield gives every client hello/isMaster — from the preflight
+/// The reply agent-shieldr gives every client hello/isMaster — from the preflight
 /// snapshot, never relayed (a relayed hello would leak upstream topology and
 /// saslSupportedMechs). Wire range pinned to client ∩ upstream ∩ proxy;
 /// `readOnly: true` because that is the truth.
@@ -2430,7 +2430,7 @@ impl Session {
                     let err = build_error_doc(
                         6, // HostUnreachable
                         "HostUnreachable",
-                        &format!("dbshield: upstream connection failed: {e:#}"),
+                        &format!("agent-shieldr: upstream connection failed: {e:#}"),
                     );
                     self.writer
                         .write_frame(&build_op_msg(0, msg.request_id, &err))
@@ -2476,7 +2476,7 @@ impl Session {
         db: &str,
         reason: &str,
     ) -> Result<()> {
-        let err = build_error_doc(13, "Unauthorized", &format!("dbshield: {reason}"));
+        let err = build_error_doc(13, "Unauthorized", &format!("agent-shieldr: {reason}"));
         self.writer
             .write_frame(&build_op_msg(0, msg.request_id, &err))
             .await?;
@@ -2637,7 +2637,7 @@ mod tests {
         .await;
         assert_eq!(d.get_f64("ok").unwrap(), 0.0);
         assert_eq!(d.get_i32("code").unwrap(), 13);
-        assert!(d.get_str("errmsg").unwrap().contains("dbshield"));
+        assert!(d.get_str("errmsg").unwrap().contains("agent-shieldr"));
     }
 
     #[tokio::test]
@@ -2687,8 +2687,8 @@ git commit -m "feat: MongoDB session relay (opcode policy, classify, lazy upstre
 - Modify: `src/main.rs` (replace both Task 1 temporary arms)
 
 **Interfaces:**
-- Consumes: `dbshield::mongo::proxy::{Proxy, preflight}`, existing `run`/`check` plumbing.
-- Produces: `dbshield "mongodb://…"` serves; `dbshield check "mongodb://…"` runs the preflight standalone.
+- Consumes: `agent_shieldr::mongo::proxy::{Proxy, preflight}`, existing `run`/`check` plumbing.
+- Produces: `agent-shieldr "mongodb://…"` serves; `agent-shieldr check "mongodb://…"` runs the preflight standalone.
 
 - [ ] **Step 1: Wire `run()`**
 
@@ -2696,7 +2696,7 @@ Replace the `Engine::MongoDb` bail arm in `run()` with the same shape as the MyS
 
 ```rust
 config::Engine::MongoDb => {
-    let proxy = dbshield::mongo::proxy::Proxy::bind(settings, audit).await?;
+    let proxy = agent_shieldr::mongo::proxy::Proxy::bind(settings, audit).await?;
     let addr = proxy.local_addr()?;
     print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
     let result = proxy.run_until(shutdown_signal()).await;
@@ -2717,7 +2717,7 @@ config::Engine::MongoDb => {
         "connecting to {}:{}/{} as {} ...",
         cfg.host, cfg.port, cfg.database, cfg.user
     );
-    let snapshot = dbshield::mongo::proxy::preflight::snapshot(&cfg)
+    let snapshot = agent_shieldr::mongo::proxy::preflight::snapshot(&cfg)
         .await
         .context("MongoDB preflight failed")?;
     println!("✓ connected + authenticated (SCRAM)");
@@ -2733,7 +2733,7 @@ config::Engine::MongoDb => {
 
 - [ ] **Step 3: Verify by hand**
 
-Run: `cargo build && ./target/debug/dbshield check "mongodb://nouser:nopass@127.0.0.1:1/app"`
+Run: `cargo build && ./target/debug/agent-shieldr check "mongodb://nouser:nopass@127.0.0.1:1/app"`
 Expected: a clean connection-refused error (no panic, no hang). Then `just lint && just test-unit`.
 
 - [ ] **Step 4: Commit**
@@ -2754,7 +2754,7 @@ Auth-enabled containers (root user via `MONGO_INITDB_ROOT_USERNAME`/`_PASSWORD` 
 - Modify: `Cargo.toml` (dev-deps), `justfile` (`test-integration`), `DECISIONS.md`
 
 **Interfaces:**
-- Consumes: `dbshield::mongo::proxy::Proxy` in-process (the `lib.rs` pattern), `testcontainers` `GenericImage`, `mongodb` driver.
+- Consumes: `agent_shieldr::mongo::proxy::Proxy` in-process (the `lib.rs` pattern), `testcontainers` `GenericImage`, `mongodb` driver.
 - Produces: the M1 gate evidence.
 
 - [ ] **Step 1: Add dev-dependencies**
@@ -2786,9 +2786,9 @@ Create `tests/integration_mongo.rs`:
 //! auth enabled). The official mongodb driver is the client. Every test runs
 //! against both images.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::{audit, mongo};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::{audit, mongo};
 use mongodb::bson::doc;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2938,7 +2938,7 @@ async fn finds_work_and_writes_are_rejected_by_layer1() {
         // A write is rejected with the synthetic Unauthorized error.
         let err = users.insert_one(doc! {"i": -1}).await.unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("dbshield"), "[{tag}] got: {msg}");
+        assert!(msg.contains("agent-shieldr"), "[{tag}] got: {msg}");
         // (count through the proxy is M2 scope — assert via a direct root
         // connection that the document never landed.)
         let root = root_client(env.db_port).await;
@@ -3019,7 +3019,7 @@ async fn m2_scope_reads_and_js_operators_are_rejected() {
             .run_command(doc! {"aggregate": "users", "pipeline": [], "cursor": {}})
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
+        assert!(format!("{err}").contains("agent-shieldr"), "[{tag}]");
         // $where in an allowed command is rejected by the deny-walk.
         let err = db
             .run_command(doc! {"find": "users", "filter": {"$where": "true"}})
@@ -3080,7 +3080,7 @@ mongosh "mongodb://root:shield@127.0.0.1:27017/admin" --eval \
 cargo run -- "mongodb://ro:ro@127.0.0.1:27017/app?authSource=admin" --listen 127.0.0.1:6499 &
 mongosh "mongodb://127.0.0.1:6499/app?directConnection=true" --eval \
   'db.users.find().toArray(); try { db.users.insertOne({a:2}) } catch (e) { print("BLOCKED: " + e) }'
-# expect: the find returns the doc; the insert prints BLOCKED with a dbshield message
+# expect: the find returns the doc; the insert prints BLOCKED with a agent-shieldr message
 kill %1; docker rm -f m1gate
 ```
 

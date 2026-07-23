@@ -1348,7 +1348,7 @@ Replace the Task 4 `kill_upstream_cursor` stub with the real implementation:
     /// connection needed. `real_cursor_id == 0` means the server already
     /// exhausted the cursor in a single batch (nothing to kill). Any failure
     /// propagates so the caller tears the session down (fail closed): a cursor
-    /// dbshield started reading must never be orphaned unacknowledged.
+    /// agent-shieldr started reading must never be orphaned unacknowledged.
     /// `maxTimeMS` (injected) and the server cursor timeout are the backstop.
     async fn kill_upstream_cursor(&mut self, hit: &CapHit) -> Result<()> {
         if hit.real_cursor_id == 0 {
@@ -1555,7 +1555,7 @@ async fn m5_cap_and_masking_compose() {
         // cap. Every forwarded doc is masked AND the total is capped.
         let env = start_env(tag, |s| {
             s.max_rows = 5;
-            s.masks = vec![dbshield::masking::MaskRule::parse("users.email:redact").unwrap()];
+            s.masks = vec![agent_shieldr::masking::MaskRule::parse("users.email:redact").unwrap()];
         })
         .await;
         let client = through_proxy(&env).await;

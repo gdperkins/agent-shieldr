@@ -1,6 +1,6 @@
 //! View catalog for masking: a view reports its own namespace in replies, so a
 //! rule scoped to the source collection wouldn't match. At preflight (and on a
-//! one-time refresh) dbshield snapshots `listCollections` (`type: "view"` +
+//! one-time refresh) agent-shieldr snapshots `listCollections` (`type: "view"` +
 //! `options.viewOn`, and every relation name) and resolves view → source
 //! collection transitively, so a query on a view masks the source's fields.
 //! Mirrors the PG/MySQL view-catalog resolvers. A namespace ABSENT from the

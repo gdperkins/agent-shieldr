@@ -5,7 +5,7 @@ Status: approved (brainstorm complete, pending implementation plan)
 
 ## Summary
 
-Add a MySQL/MariaDB engine to dbshield with full feature parity to the
+Add a MySQL/MariaDB engine to agent-shieldr with full feature parity to the
 Postgres engine: statement-allowlist classification, a session-level read-only
 guard, deny-tables, column masking, two-layer row caps, and the same audit
 log — behind the same CLI and config. One binary; the upstream URL scheme
@@ -98,7 +98,7 @@ suite; no PG logic changes ride along with the move.
   `PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`) mapped onto the
   existing rustls plumbing, keeping the stricter-than-libpq/libmysql
   hostname-verification semantics already documented for `verify-ca`.
-- `dbshield check` and `dbshield init` become engine-aware; `dbshield log` is
+- `agent-shieldr check` and `agent-shieldr init` become engine-aware; `agent-shieldr log` is
   engine-neutral already.
 
 ### Wire protocol & auth (mysql/proxy)
@@ -109,7 +109,7 @@ tracking; statements above 16MB are rejected (deny-by-default; no legitimate
 agent query needs more).
 
 **Capability pinning.** Resultset framing depends on negotiated capabilities
-(`CLIENT_DEPRECATE_EOF` changes terminator packets), and dbshield streams raw
+(`CLIENT_DEPRECATE_EOF` changes terminator packets), and agent-shieldr streams raw
 frames. Therefore both connections are pinned to one identical effective
 capability set: the proxy advertises to the client only
 `client-supported ∩ upstream-advertised ∩ proxy-supported` (upstream
@@ -292,7 +292,7 @@ At startup, on the upstream: connectivity check; server version + flavor
 detection (drives guard variable names); capability snapshot (drives the
 client-side advertisement); session-persistence probe (set a sentinel session
 variable, churn a second connection, read back — refuse multiplexing poolers);
-view-definition snapshot for masking. `dbshield check mysql://...` runs the
+view-definition snapshot for masking. `agent-shieldr check mysql://...` runs the
 same preflight standalone.
 
 ## Dependencies (to be justified in DECISIONS.md)

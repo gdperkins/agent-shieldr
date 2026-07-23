@@ -1,14 +1,14 @@
 //! Startup preflight — the layer-2 anchor. MongoDB has no session-level
 //! read-only guard, so the "optional restricted role" of the SQL engines is
 //! mandatory here: connectionStatus {showPrivileges: true} must show every
-//! granted action inside a known read-action allowlist, or dbshield refuses
+//! granted action inside a known read-action allowlist, or agent-shieldr refuses
 //! to start. Unknown action names refuse too (a future write-capable action
 //! must fail closed). No opt-out, same posture as the transaction-pooler
 //! refusal. Spec: 2026-07-15 design, Decisions §3.
 
 use super::upstream::{self, ServerSnapshot};
 use crate::config::UpstreamConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::mongo::catalog::ViewCatalog;
 use anyhow::{bail, Context, Result};
 use bson::{doc, Bson, Document};
@@ -41,7 +41,7 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
         .context("authInfo has no authenticatedUsers")?;
     if users.is_empty() {
         bail!(
-            "the upstream connection is not authenticated — dbshield requires a \
+            "the upstream connection is not authenticated — agent-shieldr requires a \
              read-only user (auth disabled upstream means anyone can write)"
         );
     }
@@ -64,10 +64,10 @@ pub fn verify_privileges(status: &Document) -> Result<()> {
                     let name = action.as_str().unwrap_or("(non-string action)");
                     if !READ_ACTIONS.contains(&name) {
                         bail!(
-                            "upstream user holds the {name:?} action on {resource:?} — dbshield \
+                            "upstream user holds the {name:?} action on {resource:?} — agent-shieldr \
                              requires a read-only upstream user and refuses to start otherwise \
                              (no opt-out). Create one:\n  use admin\n  db.createUser({{user: \
-                             \"dbshield\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
+                             \"agent-shieldr\", pwd: \"...\", roles: [{{role: \"read\", db: \"<your-db>\"}}]}})"
                         );
                     }
                 }
@@ -97,7 +97,7 @@ pub async fn snapshot(cfg: &UpstreamConfig) -> Result<(ServerSnapshot, ViewCatal
             .await
             .context("connectionStatus (privilege verification)")?;
         verify_privileges(&status)
-            .map_err(|e| anyhow::Error::from(DbShieldError::Config(format!("{e:#}"))))?;
+            .map_err(|e| anyhow::Error::from(AgentShieldrError::Config(format!("{e:#}"))))?;
         let lc = up
             .run_command(
                 &cfg.database,

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a fourth engine to dbshield: a read-only, masked, capped, audited RESP2 proxy for Redis 7/8, selected by `redis://`/`rediss://` upstream URLs.
+**Goal:** Add a fourth engine to agent-shieldr: a read-only, masked, capped, audited RESP2 proxy for Redis 7/8, selected by `redis://`/`rediss://` upstream URLs.
 
 **Architecture:** Raw-frame man-in-the-middle with dual auth termination, mirroring the MongoDB engine (`src/mongo/`): hand-rolled RESP2 framing in `src/redis/wire.rs`, a command-name allowlist + per-command key-spec table in `classify.rs`, Redis-aware mask rules in `masks.rs`, reply rewriting (deny-filtering, truncation, masking) in `reply.rs`, and a `proxy/` stack (preflight, upstream, client_side, session). Layer 1 is the proxy allowlist; layer 2 is a startup-verified read-only ACL upstream user (verified behaviorally — admin commands must FAIL, no-op write probes must FAIL, a read must SUCCEED).
 
@@ -94,7 +94,7 @@ fn redis_url_rejects_bad_db_index() {
 /// Parses `redis://[user[:pass]@]host[:port][/db][?tls=...|sslmode=...]`.
 /// `rediss://` implies TLS (sslmode=require unless a stricter verify-* is given).
 pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
-    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+    let invalid = |reason: &str| AgentShieldrError::InvalidUrl(format!("{reason} (in {url:?})"));
     let (secure, rest) = if let Some(r) = url.strip_prefix("rediss://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("redis://") {
@@ -275,15 +275,15 @@ Also test: `encode_command` output bytes exactly; malformed CRLF (`$3\r\nabcXY`)
 - Create: `tests/classifier_redis.rs` (mask + glob sections; classify sections arrive in Task 4)
 
 **Interfaces:**
-- Consumes: `crate::masking::{Strategy, apply_strategy}` (`apply_strategy(Strategy, &[u8]) -> Option<Vec<u8>>`, `None` = null), `crate::errors::DbShieldError`.
+- Consumes: `crate::masking::{Strategy, apply_strategy}` (`apply_strategy(Strategy, &[u8]) -> Option<Vec<u8>>`, `None` = null), `crate::errors::AgentShieldrError`.
 - Produces:
 
 ```rust
 pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool;      // Redis stringmatchlen: * ? [a-e] [^a] \x
 pub struct RedisMaskRule { pub key_glob: String, pub field: Option<String>, pub strategy: Strategy }
 impl RedisMaskRule {
-    pub fn parse(rule: &str) -> Result<RedisMaskRule, DbShieldError>;
-    pub fn parse_list(list: &str) -> Result<Vec<RedisMaskRule>, DbShieldError>;
+    pub fn parse(rule: &str) -> Result<RedisMaskRule, AgentShieldrError>;
+    pub fn parse_list(list: &str) -> Result<Vec<RedisMaskRule>, AgentShieldrError>;
     pub fn display(&self) -> String;                          // for the startup banner
 }
 #[derive(Debug, Clone, Default)]
@@ -296,8 +296,8 @@ pub fn mask_value(strategy: Strategy, v: &RespValue) -> RespValue; // Bulk→app
 - [ ] **Step 1: Write failing tests** in `tests/classifier_redis.rs`:
 
 ```rust
-use dbshield::masking::Strategy;
-use dbshield::redis::masks::{glob_match, plan_for_key, RedisMaskRule};
+use agent_shieldr::masking::Strategy;
+use agent_shieldr::redis::masks::{glob_match, plan_for_key, RedisMaskRule};
 
 #[test]
 fn glob_semantics() {
@@ -416,7 +416,7 @@ pub struct RelayPlan {
 #[derive(Debug)]
 pub enum Verdict {
     Relay(RelayPlan),
-    Refuse(String),               // session sends "-NOPERM dbshield: {reason}"
+    Refuse(String),               // session sends "-NOPERM agent-shieldr: {reason}"
     Hello { protover: Option<i64> },
     Auth,
     Reset,
@@ -430,7 +430,7 @@ pub fn classify(args: &[Vec<u8>], policy: &Policy) -> Verdict;
 - [ ] **Step 1: Write failing tests** in `tests/classifier_redis.rs` (representative excerpts — write the full matrix):
 
 ```rust
-use dbshield::redis::classify::{classify, Policy, ReplyShape, Verdict};
+use agent_shieldr::redis::classify::{classify, Policy, ReplyShape, Verdict};
 
 fn pol(deny: &[String]) -> Policy<'_> { Policy { deny_keys: deny, max_rows: 1000, layer1_enforce: true } }
 fn cmd(parts: &[&str]) -> Vec<Vec<u8>> { parts.iter().map(|p| p.as_bytes().to_vec()).collect() }
@@ -702,7 +702,7 @@ fn probe_evaluation_fails_closed() {
 - [ ] **Step 3: Implement `snapshot`** — sequence, each step with an actionable error naming the documented ACL recipe (`ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo`):
   1. `connect(cfg, timeout)` (authenticates + selects).
   2. `INFO` → must be `Bulk`; `parse_info`; missing version → bail; `cluster_enabled` → bail "Redis Cluster upstreams are not supported (standalone only)"; role defaults `"master"` if absent.
-  3. Random suffix: `let k = format!("dbshield:probe:{}", hex::encode(rand::random::<[u8; 16]>()));`
+  3. Random suffix: `let k = format!("agent-shieldr:probe:{}", hex::encode(rand::random::<[u8; 16]>()));`
   4. `ACL GETUSER <cfg.user>` → `admin_probe_ok` must be true, else bail "upstream user holds admin privileges".
   5. `CONFIG GET maxmemory` → `admin_probe_ok` must be true.
   6. `DEL <k>` → `write_probe_ok` must be true, else bail "upstream user can write (DEL was not denied)".
@@ -789,7 +789,7 @@ pub async fn run(mut self) -> Result<()> {
             layer1_enforce: self.shared.settings.layer1_enforce,
         };
         match classify::classify(&args, &policy) {
-            classify::Verdict::Refuse(reason) => self.refuse(&args, &reason).await?,       // -NOPERM dbshield: reason + audit "rejected"
+            classify::Verdict::Refuse(reason) => self.refuse(&args, &reason).await?,       // -NOPERM agent-shieldr: reason + audit "rejected"
             classify::Verdict::Auth => self.reply_raw(wire::encode_simple("OK")).await?,   // trust on loopback: never relayed
             classify::Verdict::Quit => { self.reply_raw(wire::encode_simple("OK")).await?; return Ok(()); }
             classify::Verdict::Reset => {
@@ -807,8 +807,8 @@ pub async fn run(mut self) -> Result<()> {
 }
 ```
 
-  - `relay(plan)`: `ensure_upstream()` (lazy `upstream::connect`, same laziness as mongo); write `wire::encode_command(&plan.args)`; the whole reply handling is wrapped in `tokio::time::timeout(self.shared.settings.timeout, …)` — on elapsed: send `-ERR dbshield: upstream timeout` to the client and `bail!` (fail the session closed; frame sync is unknowable). M2 reply handling is simply `self.upstream_rd.relay_raw(&mut self.client_wr)` for every shape (shaped handling arrives Tasks 9/12/13); then flush. On `SELECT` with a `Simple("OK")` reply, update `self.db` (relay the reply first, parse `plan.args[1]`). Emit an audit event per command: `event: "statement"` (allowed) with `kind: Some(plan.name)`, `sql: Some(render(&plan.args))` (args joined with spaces, lossy UTF-8, truncated at 512 bytes), `rows`/`masked` added in later tasks; `event: "rejected"` with `reason` for refusals.
-  - `main.rs`: `config::Engine::Redis => { let proxy = dbshield::redis::proxy::Proxy::bind(settings, audit).await?; … }` exactly parallel to the mongo arm (lines 91-96).
+  - `relay(plan)`: `ensure_upstream()` (lazy `upstream::connect`, same laziness as mongo); write `wire::encode_command(&plan.args)`; the whole reply handling is wrapped in `tokio::time::timeout(self.shared.settings.timeout, …)` — on elapsed: send `-ERR agent-shieldr: upstream timeout` to the client and `bail!` (fail the session closed; frame sync is unknowable). M2 reply handling is simply `self.upstream_rd.relay_raw(&mut self.client_wr)` for every shape (shaped handling arrives Tasks 9/12/13); then flush. On `SELECT` with a `Simple("OK")` reply, update `self.db` (relay the reply first, parse `plan.args[1]`). Emit an audit event per command: `event: "statement"` (allowed) with `kind: Some(plan.name)`, `sql: Some(render(&plan.args))` (args joined with spaces, lossy UTF-8, truncated at 512 bytes), `rows`/`masked` added in later tasks; `event: "rejected"` with `reason` for refusals.
+  - `main.rs`: `config::Engine::Redis => { let proxy = agent_shieldr::redis::proxy::Proxy::bind(settings, audit).await?; … }` exactly parallel to the mongo arm (lines 91-96).
   - `print_banner` in `main.rs`: masking line must show `settings.redis_masks` when engine is Redis (`RedisMaskRule::display`), and label the deny list `deny-keys` for Redis.
 
 - [ ] **Step 4: Verify**: `cargo test --lib` → PASS; `cargo build` → clean; `just lint`.
@@ -831,9 +831,9 @@ pub async fn run(mut self) -> Result<()> {
 
 ```rust
 //! Integration tests against real Redis 7 and 8 (testcontainers, ACL user).
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::{audit, redis as redis_engine};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::{audit, redis as redis_engine};
 use redis::AsyncCommands;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -892,9 +892,9 @@ async fn reads_flow_writes_refused() {
         assert_eq!(n, 50);
         let err = redis::cmd("SET").arg("k").arg("v")
             .query_async::<String>(&mut c).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{err}");
         let err = redis::cmd("FLUSHALL").query_async::<String>(&mut c).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"));
+        assert!(err.to_string().contains("agent-shieldr"));
     }
 }
 
@@ -975,12 +975,12 @@ impl ScanRegistry {
 pub fn scan_fingerprint(plan: &classify::RelayPlan) -> Vec<u8>;  // name + 0x00 + first key (empty for SCAN)
 ```
 
-- [ ] **Step 1: Failing unit tests** (`tests/classifier_redis.rs` — `ScanRegistry` re-exported or tested via `dbshield::redis::proxy::session::{ScanRegistry, Admit}`):
+- [ ] **Step 1: Failing unit tests** (`tests/classifier_redis.rs` — `ScanRegistry` re-exported or tested via `agent_shieldr::redis::proxy::session::{ScanRegistry, Admit}`):
 
 ```rust
-use dbshield::redis::proxy::session::{Admit, ScanRegistry};
-use dbshield::redis::reply::{filter_scan_keys, rebuild_scan_reply, split_scan_reply};
-use dbshield::redis::wire::RespValue as V;
+use agent_shieldr::redis::proxy::session::{Admit, ScanRegistry};
+use agent_shieldr::redis::reply::{filter_scan_keys, rebuild_scan_reply, split_scan_reply};
+use agent_shieldr::redis::wire::RespValue as V;
 
 #[test]
 fn scan_filtering_drops_denied_keys() {
@@ -1025,7 +1025,7 @@ fn registry_capacity_evicts_oldest() {
 
 - [ ] **Step 2: Run**: `cargo test --test classifier_redis` → FAIL.
 
-- [ ] **Step 3: Implement**, then wire into `Session::relay` for `ReplyShape::Scan`: buffer via `read_value()` (inside the timeout), `split_scan_reply`; `admit` first (before contacting upstream — an `Unknown` cursor refuses with `-NOPERM dbshield: unknown SCAN cursor` and does NOT forward the command); after the reply: for plain `scan` run `filter_scan_keys`; `register` the returned cursor with accumulated rows (budget enforcement lands in Task 12 — for now `rows` accumulates, no zeroing); `rebuild_scan_reply` → `encode_value` → client. `RESET`/session-end clears the registry (already stubbed in Task 7).
+- [ ] **Step 3: Implement**, then wire into `Session::relay` for `ReplyShape::Scan`: buffer via `read_value()` (inside the timeout), `split_scan_reply`; `admit` first (before contacting upstream — an `Unknown` cursor refuses with `-NOPERM agent-shieldr: unknown SCAN cursor` and does NOT forward the command); after the reply: for plain `scan` run `filter_scan_keys`; `register` the returned cursor with accumulated rows (budget enforcement lands in Task 12 — for now `rows` accumulates, no zeroing); `rebuild_scan_reply` → `encode_value` → client. `RESET`/session-end clears the registry (already stubbed in Task 7).
 
   Ordering note: `admit` must run at classify-relay boundary *before* `ensure_upstream()` writes anything upstream.
 
@@ -1041,7 +1041,7 @@ fn registry_capacity_evicts_oldest() {
 - Modify: `tests/integration_redis.rs`
 
 - [ ] **Step 1: Write the tests** (per tag, `start_env` with `s.deny_tables = vec!["secret:*".into()]`):
-  - `deny_keys_refuse_and_filter`: `GET secret:1` through proxy → error containing `dbshield`; full `SCAN` iteration (loop cursor until 0, `COUNT 10`) → collected keys contain no `secret:*` but do contain `bulk:0`; root connection sees `secret:1` exists (control).
+  - `deny_keys_refuse_and_filter`: `GET secret:1` through proxy → error containing `agent-shieldr`; full `SCAN` iteration (loop cursor until 0, `COUNT 10`) → collected keys contain no `secret:*` but do contain `bulk:0`; root connection sees `secret:1` exists (control).
   - `fabricated_scan_cursor_refused`: raw `redis::cmd("SCAN").arg("12345")` → error containing `unknown SCAN cursor`; a legitimate iteration (cursor from a real reply) succeeds.
   - `hscan_sscan_relay_intact`: seed a hash + set; `HSCAN user:1 0` / `SSCAN` return complete data through the proxy (no keyspace filtering applied to element scans).
 - [ ] **Step 2: Run**: `cargo test --test integration_redis -- --test-threads=1` → new tests FAIL if wiring is wrong, PASS when correct.
@@ -1202,7 +1202,7 @@ pub fn mask_single(plan: &classify::RelayPlan, key_plan: &masks::KeyMaskPlan, v:
 
 # Milestone 6 — polish
 
-### Task 15: `dbshield check` + init template + banner
+### Task 15: `agent-shieldr check` + init template + banner
 
 **Files:**
 - Modify: `src/main.rs` (check arm), `src/config.rs` (INIT_TEMPLATE polish if Task 1's line was minimal)
@@ -1212,7 +1212,7 @@ pub fn mask_single(plan: &classify::RelayPlan, key_plan: &masks::KeyMaskPlan, v:
 ```rust
 config::Engine::Redis => {
     println!("connecting to {}:{}/db{} as {} ...", cfg.host, cfg.port, cfg.database, cfg.user);
-    let snapshot = dbshield::redis::proxy::preflight::snapshot(&cfg, std::time::Duration::from_secs(15))
+    let snapshot = agent_shieldr::redis::proxy::preflight::snapshot(&cfg, std::time::Duration::from_secs(15))
         .await
         .context("Redis preflight failed")?;
     println!("✓ connected + authenticated");
@@ -1224,7 +1224,7 @@ config::Engine::Redis => {
 ```
 
   INIT_TEMPLATE: ensure the redis example documents the ACL recipe one-liner and `rediss://`.
-- [ ] **Step 2: Verify manually**: `cargo run -- check --upstream redis://default:rootpw@127.0.0.1:6379/0` against a scratch privileged container → must FAIL with the privilege message; against an ACL user → all green. Also `cargo run -- init /tmp/scratch-dbshield.toml` renders the redis lines. `cargo test --lib` (init-template test) green.
+- [ ] **Step 2: Verify manually**: `cargo run -- check --upstream redis://default:rootpw@127.0.0.1:6379/0` against a scratch privileged container → must FAIL with the privilege message; against an ACL user → all green. Also `cargo run -- init /tmp/scratch-agent-shieldr.toml` renders the redis lines. `cargo test --lib` (init-template test) green.
 - [ ] **Step 3: Commit**: `git add -A && git commit -m "feat: redis check preflight + init template engine-awareness"`
 
 ---
@@ -1232,7 +1232,7 @@ config::Engine::Redis => {
 ### Task 16: demo script + justfile
 
 **Files:**
-- Create: `scripts/demo-redis.sh` (mode 0755 — copy the structure of `scripts/demo-mongo.sh`: docker-run a `redis:7-alpine` with requirepass, ACL SETUSER via `redis-cli`, seed `user:1000` hash + `session:*` string + a big list, launch dbshield with `--mask 'user:*.email:email' --deny-tables 'secret:*'`, then an interactive `redis-cli -p <proxy>` walk-through: GET works, SET refused, HGETALL masked, SCAN filtered, LRANGE capped; cleanup trap kills container)
+- Create: `scripts/demo-redis.sh` (mode 0755 — copy the structure of `scripts/demo-mongo.sh`: docker-run a `redis:7-alpine` with requirepass, ACL SETUSER via `redis-cli`, seed `user:1000` hash + `session:*` string + a big list, launch agent-shieldr with `--mask 'user:*.email:email' --deny-tables 'secret:*'`, then an interactive `redis-cli -p <proxy>` walk-through: GET works, SET refused, HGETALL masked, SCAN filtered, LRANGE capped; cleanup trap kills container)
 - Modify: `justfile` (recipe `demo-redis: ./scripts/demo-redis.sh` with a comment "needs Docker + redis-cli")
 
 - [ ] **Step 1:** Write the script, mirroring `demo-mongo.sh` section-for-section.
@@ -1247,7 +1247,7 @@ config::Engine::Redis => {
 - Modify: `README.md`, `DECISIONS.md`, `CLAUDE.md`
 
 - [ ] **Step 1: DECISIONS.md** — add `## Redis engine (M1-M6)` section (after the mongo M6 section) recording, at minimum: the roadmap-deprioritization reversal rationale; RESP2-only + `-NOPROTO` downgrade; trust-on-loopback + proxy-terminated `AUTH`/`HELLO`/`RESET`; the behavioral layer-2 verification (admin-succeeds-refuse inversion — and why `ACL GETUSER` parsing was rejected); the documented ACL recipe; `KEYS`/`SORT`/`DUMP`/randoms/`XREAD`/`MULTI`/scripting/`OBJECT`/pub-sub denial reasons; deny-keys as raw globs (no `DenyTable` reuse — dot-split would corrupt globs); metadata (`Opaque`) replies exempt from caps/masks; positional-refusal-instead-of-truncation; cap volume-vs-count caveat (discarded elements still cross the upstream link); scan-registry capacity/eviction (refusal-only failure mode); mask-rule grammar + the dot-in-glob caveat; `redis` crate as dev-dependency (the `tokio-postgres`/`mongodb` analog); Valkey/ElastiCache/Upstash expected-compatible-unpromised. Update the `## Roadmap` survey's "Deprioritized" bullet with a pointer to the new section.
-- [ ] **Step 2: README** — engines list/matrix gains Redis (targets 7/8; standalone only; RESP2; the ACL recipe; limitations: no cluster/sentinel, no pub/sub, no MULTI, `KEYS` denied — use SCAN, oracle-reads limitation, volume-vs-count cap note). Quickstart snippet: `dbshield run --upstream redis://shield_ro:pw@host:6379/0 --mask 'user:*.email:email' --deny-tables 'secret:*'`.
+- [ ] **Step 2: README** — engines list/matrix gains Redis (targets 7/8; standalone only; RESP2; the ACL recipe; limitations: no cluster/sentinel, no pub/sub, no MULTI, `KEYS` denied — use SCAN, oracle-reads limitation, volume-vs-count cap note). Quickstart snippet: `agent-shieldr run --upstream redis://shield_ro:pw@host:6379/0 --mask 'user:*.email:email' --deny-tables 'secret:*'`.
 - [ ] **Step 3: CLAUDE.md** — extend the Layout paragraph with a `src/redis/` sentence (mirror the mongo one's altitude: wire/classify/masks/reply/proxy responsibilities, scan registry, behavioral preflight).
 - [ ] **Step 4: Final gate**: `just lint && just test` (full suite, Docker up, all five integration targets + new one) → all green. `git log --oneline` shows one+ commit per milestone.
 - [ ] **Step 5: Commit**: `git add -A && git commit -m "docs: Redis engine — README matrix, DECISIONS M1-M6 record, CLAUDE.md layout"`

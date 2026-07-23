@@ -277,7 +277,7 @@ fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
     if body.len() < 5 {
         return None;
     }
-    // body = flags(4) + section-kind(1) + doc...  (dbshield replies are built
+    // body = flags(4) + section-kind(1) + doc...  (agent-shieldr replies are built
     // with a single kind-0 section first; a checksum, if present, trails the
     // doc and is ignored by the RawDocument length prefix.)
     if body[4] != 0 {

@@ -1,5 +1,5 @@
-//! `dbshield broker add|list|rm`: edit the *non-secret* upstream definitions
-//! in dbshield.toml. Never reads, prompts for, or writes a secret value; it
+//! `agent-shieldr broker add|list|rm`: edit the *non-secret* upstream definitions
+//! in agent-shieldr.toml. Never reads, prompts for, or writes a secret value; it
 //! only writes a `secret = "${NAME_KEY}"` env reference.
 
 use crate::config::{BrokerAddArgs, BrokerListArgs, BrokerRmArgs};
@@ -145,7 +145,7 @@ pub fn add(a: &BrokerAddArgs) -> Result<()> {
         .with_context(|| format!("writing {}", a.config.display()))?;
     println!("added broker upstream {:?} -> {}", a.name, a.base_url);
     println!(
-        "set the secret in dbshield's environment: {}",
+        "set the secret in agent-shieldr's environment: {}",
         secret_env_name(&a.name)
     );
     Ok(())

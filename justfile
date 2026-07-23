@@ -1,4 +1,4 @@
-# dbshield task runner. Install `just`: https://github.com/casey/just
+# agent-shieldr task runner. Install `just`: https://github.com/casey/just
 
 # Run the full test suite (unit + integration; integration needs Docker).
 test:
@@ -60,7 +60,7 @@ demo-mongo:
 demo-redis:
     ./scripts/demo-redis.sh
 
-# Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
+# Live Supabase smoke test. Needs AGENT_SHIELDR_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 test-supabase:
     cargo test --test supabase_live -- --ignored --nocapture

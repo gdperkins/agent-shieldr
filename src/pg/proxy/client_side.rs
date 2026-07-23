@@ -61,7 +61,7 @@ pub async fn serve_connection(
         Err(e) => {
             let err = super::build_error_response(
                 "08001",
-                &format!("dbshield: upstream connection failed: {e:#}"),
+                &format!("agent-shieldr: upstream connection failed: {e:#}"),
                 None,
             );
             let _ = write_all(&mut socket, &err).await;
@@ -74,7 +74,7 @@ pub async fn serve_connection(
         ev.client_addr = Some(peer.to_string());
         ev.reason = Some(format!("{e:#}"));
         shared.audit.emit(ev);
-        let err = super::build_error_response("08004", &format!("dbshield: {e:#}"), None);
+        let err = super::build_error_response("08004", &format!("agent-shieldr: {e:#}"), None);
         let _ = write_all(&mut socket, &err).await;
         bail!(e);
     }

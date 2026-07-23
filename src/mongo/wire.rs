@@ -1,10 +1,10 @@
 //! MongoDB wire framing. Every message: 16-byte header (length incl. header,
-//! requestID, responseTo, opCode; all i32 LE) + body. dbshield speaks OP_MSG
+//! requestID, responseTo, opCode; all i32 LE) + body. agent-shieldr speaks OP_MSG
 //! only, with one carve-out: client-side OP_QUERY carrying the drivers'
 //! initial isMaster/hello handshake (answered with OP_REPLY) — the MongoDB
 //! 5.1+ server posture. OP_COMPRESSED and every other legacy opcode are
 //! refused by the session. The relay path forwards frames verbatim
-//! (`MessageWriter::forward`); parsing is only for messages dbshield itself
+//! (`MessageWriter::forward`); parsing is only for messages agent-shieldr itself
 //! must read — client commands and proxy-built replies.
 
 use anyhow::{bail, Context, Result};
@@ -183,7 +183,7 @@ pub fn parse_op_msg(m: &Message) -> Result<ParsedOpMsg> {
 /// Prepares a client OP_MSG for upstream relay, deny-by-default:
 /// - `moreToCome` (fire-and-forget, no reply — a write-oriented mode) → error;
 /// - `exhaustAllowed` is cleared so the relay stays strictly request-response;
-/// - a validated checksum is stripped (dbshield may rewrite frames in later
+/// - a validated checksum is stripped (agent-shieldr may rewrite frames in later
 ///   milestones and never negotiates checksums upstream).
 pub fn sanitize_for_upstream(m: &Message) -> Result<Message> {
     let body = m.body();
@@ -526,11 +526,11 @@ mod tests {
 
     #[test]
     fn error_doc_shape() {
-        let d = build_error_doc(13, "Unauthorized", "dbshield: not permitted");
+        let d = build_error_doc(13, "Unauthorized", "agent-shieldr: not permitted");
         assert_eq!(d.get_f64("ok").unwrap(), 0.0);
         assert_eq!(d.get_i32("code").unwrap(), 13);
         assert_eq!(d.get_str("codeName").unwrap(), "Unauthorized");
-        assert!(d.get_str("errmsg").unwrap().contains("dbshield"));
+        assert!(d.get_str("errmsg").unwrap().contains("agent-shieldr"));
         assert_eq!(command_name(&doc! {}), None);
     }
 }

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# dbshield demo: spins up a throwaway MongoDB, seeds sensitive data, starts
+# agent-shieldr demo: spins up a throwaway MongoDB, seeds sensitive data, starts
 # the proxy, and drives a mongosh session showing a masked find, a blocked
 # write, a deny-listed collection, a row cap, and the audit tail.
 #
 # Requirements: docker, mongosh, and a release build (`cargo build --release`).
 set -euo pipefail
 
-BIN="${DBSHIELD_BIN:-target/release/dbshield}"
+BIN="${AGENT_SHIELDR_BIN:-target/release/agent-shieldr}"
 DB_PORT=55327
 PROXY_PORT=56327
-CONTAINER=dbshield-demo-mongo
-AUDIT="$(mktemp -t dbshield-demo-mongo.XXXX.jsonl)"
+CONTAINER=agent-shieldr-demo-mongo
+AUDIT="$(mktemp -t agent-shieldr-demo-mongo.XXXX.jsonl)"
 
 cleanup() {
   set +e
@@ -36,7 +36,7 @@ for _ in $(seq 1 60); do
 done
 
 echo "== seeding sensitive data + a read-only proxy user =="
-# dbshield's MongoDB preflight REFUSES to start unless its upstream user is
+# agent-shieldr's MongoDB preflight REFUSES to start unless its upstream user is
 # verified read-only, so the proxy connects as a dedicated `read`-role user
 # (NOT root). root is used here only to seed and to prove the data upstream.
 docker exec "$CONTAINER" mongosh --quiet \
@@ -55,7 +55,7 @@ docker exec "$CONTAINER" mongosh --quiet \
     });
   '
 
-echo "== starting dbshield =="
+echo "== starting agent-shieldr =="
 "$BIN" "mongodb://shield_ro:ro_pw@127.0.0.1:$DB_PORT/app?authSource=admin" \
   --listen "127.0.0.1:$PROXY_PORT" \
   --mask "users.email:email,*.ssn:partial" \
@@ -70,7 +70,7 @@ sleep 2
 URI="mongodb://127.0.0.1:$PROXY_PORT/app?directConnection=true"
 run() { echo; echo "agent> $1"; mongosh "$URI" --quiet --eval "$1" || true; }
 
-echo; echo "########## agent session (through dbshield) ##########"
+echo; echo "########## agent session (through agent-shieldr) ##########"
 run 'db.users.find({}, {email: 1, ssn: 1}).sort({_id: 1}).toArray()'  # masked + capped at 3 of 5
 run 'db.users.insertOne({_id: 99, email: "mallory@evil.com"})'         # blocked (read-only)
 run 'db.payments.find({}).toArray()'                                   # deny-listed collection
