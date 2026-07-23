@@ -171,7 +171,7 @@ fn rejected(d: bson::Document) -> String {
 }
 ```
 
-Ensure the `use` line is `use dbshield::mongo::classify::{classify, Verdict};` (the `DenyTable` import is added in Task 4, where it is first used — importing it earlier would fail `clippy --all-targets -D warnings` as unused). Then add:
+Ensure the `use` line is `use agent_shieldr::mongo::classify::{classify, Verdict};` (the `DenyTable` import is added in Task 4, where it is first used — importing it earlier would fail `clippy --all-targets -D warnings` as unused). Then add:
 
 ```rust
 #[test]
@@ -532,7 +532,7 @@ In `src/mongo/classify.rs`, replace the `aggregate` hard-reject in `classify` wi
 Add the stage allowlist and walker:
 
 ```rust
-/// Aggregation stages dbshield permits. An ALLOWLIST, not a blocklist — a
+/// Aggregation stages agent-shieldr permits. An ALLOWLIST, not a blocklist — a
 /// future write-capable stage must fail closed. Excluded and rejected:
 /// $out/$merge (writes), $changeStream (non-goal), $currentOp/$listSessions/
 /// $listLocalSessions/$planCacheStats, $collStats/$indexStats (the collStats
@@ -620,7 +620,7 @@ Reject any command targeting a denied collection, and any `$lookup.from` / `$gra
 
 - [ ] **Step 1: Write the failing tests**
 
-Add to `tests/classifier_mongo.rs` (add `use dbshield::rules::DenyTable;` to the file's imports — this is its first use — then the deny helpers):
+Add to `tests/classifier_mongo.rs` (add `use agent_shieldr::rules::DenyTable;` to the file's imports — this is its first use — then the deny helpers):
 
 ```rust
 fn classify_deny(d: &bson::Document, deny: &[DenyTable]) -> Verdict {
@@ -983,7 +983,7 @@ Add to `tests/classifier_mongo.rs` (it can test the pure filter directly):
 ```rust
 #[test]
 fn list_collections_filter_drops_denied() {
-    use dbshield::mongo::documents::filter_list_collections;
+    use agent_shieldr::mongo::documents::filter_list_collections;
     let reply = doc! {
         "cursor": {
             "id": 0i64,
@@ -1134,7 +1134,7 @@ async fn m2_aggregate_and_metadata_reads_work() {
             .run_command(doc! {"aggregate": "users", "pipeline": [{"$out": "leak"}], "cursor": {}})
             .await
             .unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}]");
+        assert!(format!("{err}").contains("agent-shieldr"), "[{tag}]");
     }
 }
 
@@ -1153,7 +1153,7 @@ async fn m2_deny_collection_blocks_access_and_hides_it() {
         let db = client.database("app");
         // find on the denied collection is rejected.
         let err = db.run_command(doc! {"find": "payments", "filter": {}}).await.unwrap_err();
-        assert!(format!("{err}").contains("dbshield"), "[{tag}] denied find");
+        assert!(format!("{err}").contains("agent-shieldr"), "[{tag}] denied find");
         // payments is hidden from listCollections.
         let names = db.list_collection_names().await.expect("listCollections");
         assert!(!names.iter().any(|n| n == "payments"), "[{tag}] payments hidden");

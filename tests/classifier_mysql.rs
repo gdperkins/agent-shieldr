@@ -3,8 +3,8 @@
 //! else rejected. Deny-tables and the function blocklist are covered in the
 //! Task 5 sections below.
 
-use dbshield::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
-use dbshield::rules::DenyTable;
+use agent_shieldr::mysql::classify::{classify, Allowed, ClassifyCtx, Verdict};
+use agent_shieldr::rules::DenyTable;
 
 fn classify_with(sql: &str, deny: &[&str], current_db: &str) -> Verdict {
     let rules: Vec<DenyTable> = deny.iter().map(|d| DenyTable::parse(d)).collect();

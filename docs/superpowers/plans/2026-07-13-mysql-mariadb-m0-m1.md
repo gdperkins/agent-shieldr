@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A MySQL/MariaDB engine inside the dbshield binary: an agent given `mysql://agent@127.0.0.1:6432/app` can run SELECTs (text protocol) against MySQL 8.0+ / MariaDB 10.6+, with writes blocked independently by the SQL classifier (layer 1) and a session read-only guard (layer 2), every statement audited.
+**Goal:** A MySQL/MariaDB engine inside the agent-shieldr binary: an agent given `mysql://agent@127.0.0.1:6432/app` can run SELECTs (text protocol) against MySQL 8.0+ / MariaDB 10.6+, with writes blocked independently by the SQL classifier (layer 1) and a session read-only guard (layer 2), every statement audited.
 
 **Architecture:** The existing PostgreSQL engine moves unchanged under `src/pg/` (M0). A new `src/mysql/` stack implements MySQL packet framing, trust-auth client handshake with capability pinning, upstream auth (`mysql_native_password` + `caching_sha2_password`), a minimal SELECT-only classifier on `sqlparser-rs`, and flavor-aware session guards. `main.rs` dispatches on the upstream URL scheme. Shared: config, audit, errors, a new `src/net.rs` (TLS + stream types).
 
@@ -21,7 +21,7 @@
 - Keep the full existing suite green at every commit: `just test` (Docker needed for integration; `postgres:16-alpine` pre-pulled; Tasks 10–11 also need `mysql:8.0` and `mariadb:10.6` — pre-pull with `docker pull mysql:8.0 mariadb:10.6`... (run as two commands)).
 - Conventional commits (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`, `chore:`). NEVER add AI/Claude attribution lines.
 - Supported servers: MySQL 8.0+, MariaDB 10.6+. MySQL 8.4 disables `mysql_native_password`, so `caching_sha2_password` support is mandatory, not optional.
-- M1 scope fence: masking, deny-tables, row caps, prepared statements, `COM_INIT_DB` are **not** in M1. Where a v1 feature is absent, dbshield must refuse or reject (fail closed), never silently skip (Task 3 refuses mask/deny-table/copy-to config for the MySQL engine; Task 8 rejects unsupported commands).
+- M1 scope fence: masking, deny-tables, row caps, prepared statements, `COM_INIT_DB` are **not** in M1. Where a v1 feature is absent, agent-shieldr must refuse or reject (fail closed), never silently skip (Task 3 refuses mask/deny-table/copy-to config for the MySQL engine; Task 8 rejects unsupported commands).
 
 ---
 
@@ -34,7 +34,7 @@
 
 **Interfaces:**
 - Consumes: the entire existing crate as-is.
-- Produces: `dbshield::pg::{proxy, policy, masking}` module paths. `dbshield::Proxy` and `dbshield::Settings` re-exports keep working (`Proxy` now points at `pg::proxy::Proxy`). **No behavior change anywhere** — this commit is a pure move and must be reviewable as one.
+- Produces: `agent_shieldr::pg::{proxy, policy, masking}` module paths. `agent_shieldr::Proxy` and `agent_shieldr::Settings` re-exports keep working (`Proxy` now points at `pg::proxy::Proxy`). **No behavior change anywhere** — this commit is a pure move and must be reviewable as one.
 
 - [ ] **Step 1: Move the trees**
 
@@ -62,7 +62,7 @@ pub mod proxy;
 Replace the three engine module declarations with `pg`:
 
 ```rust
-//! dbshield: a read-only database proxy for AI coding agents.
+//! agent-shieldr: a read-only database proxy for AI coding agents.
 //!
 //! Exposed as a library so integration tests can drive the proxy in-process;
 //! `main.rs` is a thin CLI dispatcher over these modules.
@@ -84,19 +84,19 @@ LC_ALL=C find src tests -name '*.rs' -exec sed -i '' \
   -e 's/crate::policy/crate::pg::policy/g' \
   -e 's/crate::masking/crate::pg::masking/g' \
   -e 's/crate::proxy/crate::pg::proxy/g' \
-  -e 's/dbshield::policy/dbshield::pg::policy/g' \
-  -e 's/dbshield::masking/dbshield::pg::masking/g' \
-  -e 's/dbshield::proxy/dbshield::pg::proxy/g' {} +
+  -e 's/agent_shieldr::policy/agent_shieldr::pg::policy/g' \
+  -e 's/agent_shieldr::masking/agent_shieldr::pg::masking/g' \
+  -e 's/agent_shieldr::proxy/agent_shieldr::pg::proxy/g' {} +
 ```
 
 In `src/main.rs`, fix the grouped import by hand (sed above doesn't catch it):
 
 ```rust
-use dbshield::pg::{masking, proxy};
-use dbshield::{audit, config};
+use agent_shieldr::pg::{masking, proxy};
+use agent_shieldr::{audit, config};
 ```
 
-(Adjust the existing `use dbshield::{audit, masking, proxy};` line and keep the
+(Adjust the existing `use agent_shieldr::{audit, masking, proxy};` line and keep the
 `config::{...}` import line as-is.)
 
 - [ ] **Step 5: Build and chase stragglers**
@@ -129,11 +129,11 @@ The MySQL upstream needs the same rustls connector the PG engine uses (same sslm
 - Modify: `src/pg/proxy/upstream.rs:290-405` (use `net::wrap_tls`; delete the moved `tls_connector`/`NoVerify`)
 
 **Interfaces:**
-- Consumes: `crate::config::SslMode`, `crate::errors::DbShieldError`.
+- Consumes: `crate::config::SslMode`, `crate::errors::AgentShieldrError`.
 - Produces:
   - `pub trait net::AsyncStream: AsyncRead + AsyncWrite + Unpin + Send` (+ blanket impl), `pub type net::BoxedStream = Box<dyn AsyncStream>`
   - `pub async fn net::wrap_tls(tcp: tokio::net::TcpStream, host: &str, mode: SslMode) -> anyhow::Result<BoxedStream>` — TLS-wraps an already-connected TCP stream (the caller has already done any protocol-specific "may I start TLS?" dance).
-  - `dbshield::pg::proxy::{AsyncStream, BoxedStream}` continue to resolve (re-exports), so no other pg file changes.
+  - `agent_shieldr::pg::proxy::{AsyncStream, BoxedStream}` continue to resolve (re-exports), so no other pg file changes.
 
 - [ ] **Step 1: Create `src/net.rs`**
 
@@ -141,12 +141,12 @@ Move — verbatim, cut from `src/pg/proxy/upstream.rs` — the `fn tls_connector
 
 ```rust
 //! Engine-agnostic networking: the boxed async-stream type both engines pass
-//! around, and the rustls client connector implementing dbshield's sslmode
+//! around, and the rustls client connector implementing agent-shieldr's sslmode
 //! semantics (require/prefer encrypt without verification; verify-ca and
 //! verify-full verify chain + hostname — stricter than libpq, see DECISIONS.md).
 
 use crate::config::SslMode;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -162,7 +162,7 @@ pub type BoxedStream = Box<dyn AsyncStream>;
 pub async fn wrap_tls(tcp: TcpStream, host: &str, mode: SslMode) -> Result<BoxedStream> {
     let connector = tls_connector(mode)?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| DbShieldError::InvalidUrl(format!("bad TLS host {host:?}")))?;
+        .map_err(|_| AgentShieldrError::InvalidUrl(format!("bad TLS host {host:?}")))?;
     let tls = connector
         .connect(server_name, tcp)
         .await
@@ -313,7 +313,7 @@ pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
     match scheme.as_str() {
         "postgres" | "postgresql" => Ok((Engine::Postgres, parse_pg_url(url)?)),
         "mysql" | "mariadb" => Ok((Engine::MySql, parse_mysql_url(url)?)),
-        other => bail!(DbShieldError::InvalidUrl(format!(
+        other => bail!(AgentShieldrError::InvalidUrl(format!(
             "unsupported scheme {other:?} (expected postgres:// or mysql://)"
         ))),
     }
@@ -327,7 +327,7 @@ fn mysql_ssl_mode(value: &str) -> Result<SslMode> {
         "required" | "require" => SslMode::Require,
         "verify_ca" => SslMode::VerifyCa,
         "verify_identity" | "verify_full" => SslMode::VerifyFull,
-        other => bail!(DbShieldError::InvalidUrl(format!("unknown ssl-mode {other:?}"))),
+        other => bail!(AgentShieldrError::InvalidUrl(format!("unknown ssl-mode {other:?}"))),
     })
 }
 ```
@@ -353,7 +353,7 @@ if engine == Engine::MySql {
 
 (Adapt variable names to `resolve()`'s locals — it builds these values before constructing `Settings`.)
 
-5. Fix every `Settings { ... }` literal the compiler now flags (three test files + any in `src/`): add `engine: Engine::Postgres,` (tests import `dbshield::config::Engine`). In `src/main.rs` `check()`, switch `parse_pg_url` to `parse_upstream_url` and for `Engine::MySql` print `"mysql upstream detected — engine checks land in Task 9"` and return Ok (temporary; Task 9 replaces it).
+5. Fix every `Settings { ... }` literal the compiler now flags (three test files + any in `src/`): add `engine: Engine::Postgres,` (tests import `agent_shieldr::config::Engine`). In `src/main.rs` `check()`, switch `parse_pg_url` to `parse_upstream_url` and for `Engine::MySql` print `"mysql upstream detected — engine checks land in Task 9"` and return Ok (temporary; Task 9 replaces it).
 
 - [ ] **Step 4: Verify**
 
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn err_packet_round_trip() {
-        let p = build_err(1235, "42000", "dbshield: nope");
+        let p = build_err(1235, "42000", "agent-shieldr: nope");
         assert_eq!(p[0], 0xFF);
         assert_eq!(u16::from_le_bytes([p[1], p[2]]), 1235);
         assert_eq!(p[3], b'#');
@@ -539,7 +539,7 @@ Above the tests module in `src/mysql/packets.rs`:
 //! `0xFFFFFF` bytes continue in the next packet; an exact multiple is
 //! terminated by an empty packet. The relay path forwards packets verbatim
 //! (`PacketWriter::forward`); assembly (`next_payload`) is only for packets
-//! dbshield itself must parse — client commands and handshakes — and is
+//! agent-shieldr itself must parse — client commands and handshakes — and is
 //! capped at `MAX_COMMAND_LEN`, deny-by-default.
 
 use anyhow::{bail, Result};
@@ -548,7 +548,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest single wire packet payload (2^24 - 1).
 pub const MAX_PAYLOAD: usize = 0xFF_FFFF;
-/// Cap on an assembled logical payload dbshield will parse. No legitimate
+/// Cap on an assembled logical payload agent-shieldr will parse. No legitimate
 /// agent statement needs more; bigger is rejected (fail closed).
 pub const MAX_COMMAND_LEN: usize = 16 * 1024 * 1024;
 
@@ -696,7 +696,7 @@ pub fn read_lenenc_int(buf: &mut &[u8]) -> Option<u64> {
     }
 }
 
-/// ERR packet payload (CLIENT_PROTOCOL_41 form, which dbshield always pins).
+/// ERR packet payload (CLIENT_PROTOCOL_41 form, which agent-shieldr always pins).
 pub fn build_err(code: u16, sqlstate: &str, msg: &str) -> Bytes {
     debug_assert_eq!(sqlstate.len(), 5);
     let mut b = BytesMut::with_capacity(9 + msg.len());
@@ -827,7 +827,7 @@ Create `tests/classifier_mysql.rs`:
 //! MySQL classifier unit tests — no Docker required. M1 scope: SELECT-only
 //! allowlist; M2 extends this file to the full spec matrix.
 
-use dbshield::mysql::classify::{classify, Verdict};
+use agent_shieldr::mysql::classify::{classify, Verdict};
 
 fn allowed(sql: &str) {
     match classify(sql) {
@@ -916,7 +916,7 @@ fn multi_statement_and_garbage_rejected() {
 - [ ] **Step 3: Run to verify failure**
 
 Run: `cargo test --test classifier_mysql`
-Expected: COMPILE ERROR — `dbshield::mysql::classify` does not exist.
+Expected: COMPILE ERROR — `agent_shieldr::mysql::classify` does not exist.
 
 - [ ] **Step 4: Implement**
 
@@ -1097,7 +1097,7 @@ pub mod upstream;
 
 use mysql_common::constants::CapabilityFlags;
 
-/// Everything dbshield is willing to speak, on either side. Both connections
+/// Everything agent-shieldr is willing to speak, on either side. Both connections
 /// are pinned to (client ∩ upstream ∩ this), so resultset frames stream
 /// through without re-framing. Deliberately excluded — never advertised,
 /// never requested (see spec §"Wire protocol & auth" and DECISIONS.md):
@@ -1119,7 +1119,7 @@ pub fn proxy_caps() -> CapabilityFlags {
         | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
 }
 
-/// The upstream must offer at least these or dbshield refuses at preflight.
+/// The upstream must offer at least these or agent-shieldr refuses at preflight.
 pub fn required_caps() -> CapabilityFlags {
     CapabilityFlags::CLIENT_PROTOCOL_41
         | CapabilityFlags::CLIENT_SECURE_CONNECTION
@@ -1200,7 +1200,7 @@ Run: `cargo test --lib mysql::proxy` — COMPILE ERROR (items missing). Add `pub
 //! plugins, session guards (layer 2 of read-only enforcement).
 
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::mysql::packets::{
     format_err, is_eof, read_lenenc_int, PacketReader, PacketWriter,
 };
@@ -1309,7 +1309,7 @@ pub fn parse_handshake(payload: &[u8]) -> Result<Handshake> {
     let mut b = payload;
     let proto = take(&mut b, 1)?[0];
     if proto != 0x0A {
-        bail!(DbShieldError::UpstreamProtocol(format!(
+        bail!(AgentShieldrError::UpstreamProtocol(format!(
             "unsupported handshake protocol version {proto}"
         )));
     }
@@ -1394,7 +1394,7 @@ fn auth_response(plugin: &str, password: &str, nonce: &[u8]) -> Result<Vec<u8>> 
         )
         .map(|a| a.to_vec())
         .unwrap_or_default()),
-        other => bail!(DbShieldError::UpstreamAuth(format!(
+        other => bail!(AgentShieldrError::UpstreamAuth(format!(
             "unsupported auth plugin {other:?} (supported: mysql_native_password, caching_sha2_password)"
         ))),
     }
@@ -1417,14 +1417,14 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         (seq, payload)
     };
     if hs_payload.first() == Some(&0xFF) {
-        bail!(DbShieldError::UpstreamProtocol(format_err(&hs_payload)));
+        bail!(AgentShieldrError::UpstreamProtocol(format_err(&hs_payload)));
     }
     let hs = parse_handshake(&hs_payload)?;
     let (flavor, version) = detect_flavor(&hs.server_version);
 
     let missing = super::required_caps() - hs.capabilities;
     if !missing.is_empty() {
-        bail!(DbShieldError::UpstreamProtocol(format!(
+        bail!(AgentShieldrError::UpstreamProtocol(format!(
             "server lacks required capabilities: {missing:?}"
         )));
     }
@@ -1435,7 +1435,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         SslMode::Prefer => hs.capabilities.contains(CapabilityFlags::CLIENT_SSL),
         _ => {
             if !hs.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
-                bail!(DbShieldError::UpstreamProtocol(
+                bail!(AgentShieldrError::UpstreamProtocol(
                     "server does not offer TLS but ssl-mode requires it".into()
                 ));
             }
@@ -1498,7 +1498,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
         seq = p.seq.wrapping_add(1);
         match p.payload.first() {
             Some(0x00) => break, // OK — authenticated
-            Some(0xFF) => bail!(DbShieldError::UpstreamAuth(format_err(&p.payload))),
+            Some(0xFF) => bail!(AgentShieldrError::UpstreamAuth(format_err(&p.payload))),
             Some(0xFE) => {
                 // AuthSwitchRequest: plugin name + new nonce.
                 let mut b = &p.payload[1..];
@@ -1515,7 +1515,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
                 Some(0x04) => {
                     // Full auth: cleartext password — only ever over TLS.
                     if !use_tls {
-                        bail!(DbShieldError::UpstreamAuth(
+                        bail!(AgentShieldrError::UpstreamAuth(
                             "caching_sha2_password full authentication requires an encrypted \
                              connection: add ?ssl-mode=REQUIRED to the upstream URL, or use a \
                              mysql_native_password account"
@@ -1526,11 +1526,11 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
                     pw.push(0);
                     seq = writer.write_payload(seq, &pw).await?;
                 }
-                other => bail!(DbShieldError::UpstreamAuth(format!(
+                other => bail!(AgentShieldrError::UpstreamAuth(format!(
                     "unexpected auth continuation {other:?}"
                 ))),
             },
-            other => bail!(DbShieldError::UpstreamProtocol(format!(
+            other => bail!(AgentShieldrError::UpstreamProtocol(format!(
                 "unexpected packet during authentication: {other:?}"
             ))),
         }
@@ -1551,7 +1551,7 @@ pub async fn connect(cfg: &UpstreamConfig, desired_caps: CapabilityFlags) -> Res
 
 impl Upstream {
     /// Sends COM_QUERY and parses a text resultset (classic EOF framing —
-    /// dbshield never negotiates CLIENT_DEPRECATE_EOF). For guard/preflight
+    /// agent-shieldr never negotiates CLIENT_DEPRECATE_EOF). For guard/preflight
     /// SQL only; the data path relays packets without parsing rows.
     pub async fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let mut cmd = Vec::with_capacity(1 + sql.len());
@@ -1561,7 +1561,7 @@ impl Upstream {
 
         let (_, head) = self.reader.next_payload().await?.context("upstream closed")?;
         match head.first() {
-            Some(0xFF) => bail!(DbShieldError::UpstreamProtocol(format_err(&head))),
+            Some(0xFF) => bail!(AgentShieldrError::UpstreamProtocol(format_err(&head))),
             Some(0x00) => return Ok(vec![]),
             Some(0xFB) => bail!("unexpected LOCAL INFILE request"),
             _ => {}
@@ -1582,7 +1582,7 @@ impl Upstream {
                 return Ok(rows);
             }
             if p.first() == Some(&0xFF) {
-                bail!(DbShieldError::UpstreamProtocol(format_err(&p)));
+                bail!(AgentShieldrError::UpstreamProtocol(format_err(&p)));
             }
             let mut cur = &p[..];
             let mut row = Vec::with_capacity(ncols);
@@ -1651,7 +1651,7 @@ Append to the `## MySQL engine (M1)` section of DECISIONS.md:
   framing is hand-rolled in `src/mysql/packets.rs` (repo style) and the data
   path relays raw packets.
 - **caching_sha2_password full authentication requires TLS.** Over plaintext
-  it needs an RSA key exchange dbshield deliberately does not implement (v1);
+  it needs an RSA key exchange agent-shieldr deliberately does not implement (v1);
   startup fails with an actionable message. Fast-path auth (server-side cached
   credentials) works on any channel.
 - **Capability pinning**: both connections speak one effective set
@@ -1734,7 +1734,7 @@ mod tests {
 ```rust
 //! Startup preflight: authenticate once, snapshot server identity and
 //! capabilities (drives the client-side advertisement), prove the guards
-//! apply and read back. Fail here → dbshield refuses to start.
+//! apply and read back. Fail here → agent-shieldr refuses to start.
 
 use super::upstream::{self, ServerInfo};
 use crate::config::UpstreamConfig;
@@ -1788,7 +1788,7 @@ pub(crate) fn parse_client_response(payload: &[u8]) -> Result<CapabilityFlags> {
     }
     if caps.contains(CapabilityFlags::CLIENT_SSL) {
         // Never advertised; a client demanding TLS to the proxy is misconfigured.
-        bail!("TLS between agent and dbshield is not supported (loopback plaintext trust)");
+        bail!("TLS between agent and agent-shieldr is not supported (loopback plaintext trust)");
     }
     Ok(caps)
 }
@@ -1821,7 +1821,7 @@ pub async fn serve_connection(
     let client_caps = match parse_client_response(&resp) {
         Ok(c) => c,
         Err(e) => {
-            let err = build_err(1043, "08S01", &format!("dbshield: {e}"));
+            let err = build_err(1043, "08S01", &format!("agent-shieldr: {e}"));
             let _ = writer.write_payload(resp_seq.wrapping_add(1), &err).await;
             bail!(e);
         }
@@ -1836,7 +1836,7 @@ pub async fn serve_connection(
     let mut up = match upstream::connect(&shared.settings.upstream, effective).await {
         Ok(u) => u,
         Err(e) => {
-            let err = build_err(2003, "08S01", &format!("dbshield: upstream connection failed: {e:#}"));
+            let err = build_err(2003, "08S01", &format!("agent-shieldr: upstream connection failed: {e:#}"));
             let _ = writer.write_payload(0, &err).await;
             bail!(e);
         }
@@ -1848,7 +1848,7 @@ pub async fn serve_connection(
         ev.reason = Some(format!("{e:#}"));
         ev.engine = Some(shared.server.flavor.as_str().into());
         shared.audit.emit(ev);
-        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+        let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
         let _ = writer.write_payload(0, &err).await;
         bail!(e);
     }
@@ -2072,7 +2072,7 @@ mod tests {
         client.write_all(&packet(0, b"\x03INSERT INTO t VALUES (1)")).await.unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         // Upstream must have seen nothing.
         let mut probe = [0u8; 1];
@@ -2226,7 +2226,7 @@ impl Session {
         let mut ev = self.event("rejected_command");
         ev.reason = Some(format!("command {name} is not permitted"));
         self.shared.audit.emit(ev);
-        let err = build_err(1235, "42000", &format!("dbshield: command {name} is not permitted"));
+        let err = build_err(1235, "42000", &format!("agent-shieldr: command {name} is not permitted"));
         self.client_w.write_payload(1, &err).await?;
         Ok(())
     }
@@ -2237,7 +2237,7 @@ impl Session {
         // (fail closed — ASCII-transparency is a classifier soundness
         // precondition, see spec).
         let Ok(sql) = std::str::from_utf8(&cmd[1..]) else {
-            let err = build_err(1064, "42000", "dbshield: query must be valid UTF-8");
+            let err = build_err(1064, "42000", "agent-shieldr: query must be valid UTF-8");
             self.client_w.write_payload(1, &err).await?;
             let mut ev = self.event("rejected");
             ev.reason = Some("non-UTF-8 query bytes".into());
@@ -2260,7 +2260,7 @@ impl Session {
                 ev.reason = Some(reason.clone());
                 ev.decision = Some("reject".into());
                 self.shared.audit.emit(ev);
-                let err = build_err(1235, "42000", &format!("dbshield: {reason}"));
+                let err = build_err(1235, "42000", &format!("agent-shieldr: {reason}"));
                 self.client_w.write_payload(1, &err).await?;
                 Ok(())
             }
@@ -2283,7 +2283,7 @@ impl Session {
                         ev.sql = Some(sql);
                         ev.reason = Some(format!("{e:#}"));
                         self.shared.audit.emit(ev);
-                        let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                        let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                         let _ = self.client_w.write_payload(1, &err).await;
                         Err(e)
                     }
@@ -2402,8 +2402,8 @@ git commit -m "feat: MySQL session loop — command allowlist, classify, relay, 
 - Modify: `src/main.rs`
 
 **Interfaces:**
-- Consumes: `config::{Engine, parse_upstream_url}`, `dbshield::mysql::proxy::{Proxy as MysqlProxy, preflight}`, existing pg path.
-- Produces: `dbshield mysql://...` starts the MySQL engine; `dbshield check mysql://...` runs the MySQL preflight. No new public library items.
+- Consumes: `config::{Engine, parse_upstream_url}`, `agent_shieldr::mysql::proxy::{Proxy as MysqlProxy, preflight}`, existing pg path.
+- Produces: `agent-shieldr mysql://...` starts the MySQL engine; `agent-shieldr check mysql://...` runs the MySQL preflight. No new public library items.
 
 - [ ] **Step 1: Dispatch `run()`**
 
@@ -2425,7 +2425,7 @@ match settings.engine {
         result
     }
     config::Engine::MySql => {
-        let proxy = dbshield::mysql::proxy::Proxy::bind(settings, audit).await?;
+        let proxy = agent_shieldr::mysql::proxy::Proxy::bind(settings, audit).await?;
         let addr = proxy.local_addr()?;
         print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
         let result = proxy.run_until(shutdown_signal()).await;
@@ -2454,7 +2454,7 @@ Replace the Task 3 placeholder arm:
 ```rust
 config::Engine::MySql => {
     println!("connecting to {}:{}/{} as {} ...", cfg.host, cfg.port, cfg.database, cfg.user);
-    let info = dbshield::mysql::proxy::preflight::snapshot(&cfg, std::time::Duration::from_secs(15))
+    let info = agent_shieldr::mysql::proxy::preflight::snapshot(&cfg, std::time::Duration::from_secs(15))
         .await
         .context("MySQL preflight failed")?;
     println!("✓ connected + authenticated");
@@ -2491,7 +2491,7 @@ git commit -m "feat: engine-dispatched run and check for mysql:// upstreams"
 - Modify: `Cargo.toml` (dev-deps), `justfile` (`test-integration`), `DECISIONS.md` (test images + client)
 
 **Interfaces:**
-- Consumes: the whole M1 engine via `dbshield::mysql::proxy::Proxy` (in-process, like the pg suite).
+- Consumes: the whole M1 engine via `agent_shieldr::mysql::proxy::Proxy` (in-process, like the pg suite).
 - Produces: the M1 gate evidence. Every test runs against **both** images via a `Server` enum parameter.
 
 - [ ] **Step 1: Add dev-dependencies**
@@ -2534,9 +2534,9 @@ Create `tests/integration_mysql.rs`:
 //! auth); MariaDB plaintext (mysql_native_password) — together they cover
 //! both auth paths.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::{audit, mysql};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::{audit, mysql};
 use mysql_async::prelude::*;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2684,7 +2684,7 @@ async fn scenario_write_rejected_by_classifier(server: Server) {
     let env = start_env(server, |_| {}).await;
     let mut agent = through_proxy(&env).await;
     let err = agent.query_drop("INSERT INTO users VALUES (3, 'evil@x.io')").await.unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
     // Session survives a rejection.
     let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
     assert_eq!(one, vec![1]);
@@ -2720,7 +2720,7 @@ async fn scenario_multi_statement_rejected(server: Server) {
     let env = start_env(server, |_| {}).await;
     let mut agent = through_proxy(&env).await;
     let err = agent.query_drop("SELECT 1; DROP TABLE users").await.unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
 }
 
 // --- entry points ------------------------------------------------------------
@@ -2786,7 +2786,7 @@ async fn mysql_caching_sha2_plaintext_cold_cache_fails_actionably() {
 **Implementation notes for the executor:**
 - If `testcontainers-modules` 0.11 lacks the `mysql`/`mariadb` features (check `cargo build` output), bump the dev-dependency to the latest 0.1x line that has them — dev-only, note it in DECISIONS.md next to the images.
 - If the MariaDB module rejects `MARIADB_*` env names, the `MYSQL_*` spellings work on the mariadb image too.
-- `mysql_async::Conn::new` against the proxy exercises the client-side handshake with a real driver; if it stalls, compare capability expectations first (`RUST_LOG=dbshield=trace`).
+- `mysql_async::Conn::new` against the proxy exercises the client-side handshake with a real driver; if it stalls, compare capability expectations first (`RUST_LOG=agent_shieldr=trace`).
 
 - [ ] **Step 3: Run the new suite**
 
@@ -2848,9 +2848,9 @@ In another terminal (needs the `mysql` CLI; `brew install mysql-client` if absen
 
 ```bash
 mysql -h 127.0.0.1 -P 16432 -u agent app -e "SELECT 1"                     # → returns 1
-mysql -h 127.0.0.1 -P 16432 -u agent app -e "CREATE TABLE x (a INT)"       # → ERROR ... dbshield
-mysql -h 127.0.0.1 -P 16432 -u agent app -e "INSERT INTO app.t VALUES(1)"  # → ERROR ... dbshield
-cargo run -- log --file dbshield-*.jsonl | tail -5                          # → events show engine=mysql
+mysql -h 127.0.0.1 -P 16432 -u agent app -e "CREATE TABLE x (a INT)"       # → ERROR ... agent-shieldr
+mysql -h 127.0.0.1 -P 16432 -u agent app -e "INSERT INTO app.t VALUES(1)"  # → ERROR ... agent-shieldr
+cargo run -- log --file agent-shieldr-*.jsonl | tail -5                          # → events show engine=mysql
 docker stop m1gate
 ```
 

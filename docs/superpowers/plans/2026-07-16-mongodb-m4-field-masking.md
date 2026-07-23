@@ -770,7 +770,7 @@ Create `src/mongo/catalog.rs`:
 ```rust
 //! View catalog for masking: a view reports its own namespace in replies, so a
 //! rule scoped to the source collection wouldn't match. At preflight (and on a
-//! one-time refresh) dbshield snapshots `listCollections` (`type: "view"` +
+//! one-time refresh) agent-shieldr snapshots `listCollections` (`type: "view"` +
 //! `options.viewOn`, and every relation name) and resolves view → source
 //! collection transitively, so a query on a view masks the source's fields.
 //! Mirrors the PG/MySQL view-catalog resolvers. A namespace ABSENT from the
@@ -1140,7 +1140,7 @@ Add to `tests/integration_mongo.rs` (both images, `for tag in TAGS`):
 async fn m4_masks_fields_top_level_nested_and_across_getmore() {
     for tag in TAGS {
         let env = start_env(tag, |s| s.masks = vec![
-            dbshield::masking::MaskRule::parse("people.email:redact").unwrap(),
+            agent_shieldr::masking::MaskRule::parse("people.email:redact").unwrap(),
         ]).await;
         let root = root_client(env.db_port).await;
         // 250 docs so the read spans getMore batches; each has an email +
@@ -1170,7 +1170,7 @@ async fn m4_masks_fields_top_level_nested_and_across_getmore() {
 async fn m4_non_string_field_degrades_to_null() {
     for tag in TAGS {
         let env = start_env(tag, |s| s.masks = vec![
-            dbshield::masking::MaskRule::parse("nums.secret:redact").unwrap(),
+            agent_shieldr::masking::MaskRule::parse("nums.secret:redact").unwrap(),
         ]).await;
         let root = root_client(env.db_port).await;
         root.database("app").collection::<mongodb::bson::Document>("nums")
@@ -1187,7 +1187,7 @@ async fn m4_non_string_field_degrades_to_null() {
 async fn m4_masks_through_a_view() {
     for tag in TAGS {
         let env = start_env(tag, |s| s.masks = vec![
-            dbshield::masking::MaskRule::parse("app.users.email:redact").unwrap(),
+            agent_shieldr::masking::MaskRule::parse("app.users.email:redact").unwrap(),
         ]).await;
         let root = root_client(env.db_port).await;
         root.database("app").collection::<mongodb::bson::Document>("users")
@@ -1202,7 +1202,7 @@ async fn m4_masks_through_a_view() {
 }
 ```
 
-(Add `use dbshield::masking;` if needed. If `Settings.masks` mutation in `start_env`'s closure needs a helper, mirror the M2/M3 pattern.)
+(Add `use agent_shieldr::masking;` if needed. If `Settings.masks` mutation in `start_env`'s closure needs a helper, mirror the M2/M3 pattern.)
 
 - [ ] **Step 3: Run integration tests**
 
@@ -1241,7 +1241,7 @@ git commit -m "test: MongoDB M4 masking integration suite (fields/nested/view, d
 - Task order is strict: 1 (fence) → 2 (mask core) → 3 (ns + resolution) → 4 (reply masking + cursor context) → 5 (views) → 6 ($lookup) → 7 (audit + integration). Each keeps `cargo test --lib && cargo test --test classifier_mongo` green.
 - **The streaming exception is the sharpest constraint.** Masking DOES full-parse + re-encode a reply (materializing its batch) — but ONLY when the resolved `MaskPlan` is non-empty, decided after a zero-copy `extract_ns`/cursor-context lookup. Any reviewer of Tasks 4/6 must confirm a Data reply with no applicable rule is never `parse_op_msg`'d (it streams verbatim, M3 behavior). This is the documented exception ("only replies with a masked field are frame-rewritten"), not a blanket buffering.
 - **Masking composes with deny-filtering and the getMore known-id policy**: a listCollections reply is deny-filtered (M2/M3), a find/aggregate reply is masked (M4); the reply-decision tries deny first, then masking, at most one applies. The single-audit-per-relay invariant must hold; the `masked` event is an additional per-statement record (reconciled in Task 7).
-- **Scope decision (recorded, flagged for review): the post-preflight-view case is fail-closed by-name, not refreshed.** A view/collection created after dbshield started is absent from the preflight `listCollections` snapshot, so Task 5 case 3 masks it **by name document-wide** (over-mask, never leak). The spec also describes a one-time between-commands catalog *refresh* to upgrade that over-mask into precise view-source masking. M4 ships the fail-closed by-name behavior (which is the *safety* requirement); the refresh is a pure optimization to reduce over-masking and is deferred (record it in DECISIONS as a known follow-up). The `*.field` wildcard rule form always masks regardless of collection/view, so users needing guaranteed precise masking of a post-startup relation have that escape hatch. The reviewer should confirm this trade-off (safe over-mask now) or send it back for the full refresh.
+- **Scope decision (recorded, flagged for review): the post-preflight-view case is fail-closed by-name, not refreshed.** A view/collection created after agent-shieldr started is absent from the preflight `listCollections` snapshot, so Task 5 case 3 masks it **by name document-wide** (over-mask, never leak). The spec also describes a one-time between-commands catalog *refresh* to upgrade that over-mask into precise view-source masking. M4 ships the fail-closed by-name behavior (which is the *safety* requirement); the refresh is a pure optimization to reduce over-masking and is deferred (record it in DECISIONS as a known follow-up). The `*.field` wildcard rule form always masks regardless of collection/view, so users needing guaranteed precise masking of a post-startup relation have that escape hatch. The reviewer should confirm this trade-off (safe over-mask now) or send it back for the full refresh.
 - M5 (result caps) is next: it adds the per-cursor row counter to `CursorEntry` and the runtime cap + upstream `killCursors`, building on the M3 registry and this milestone's reply-parse path.
 
 

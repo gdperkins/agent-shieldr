@@ -338,7 +338,7 @@ impl Session {
                     // Best-effort notice; the frame boundary is unknowable, so we
                     // cannot keep the session alive regardless of the write result.
                     let _ = self
-                        .reply_raw(wire::encode_error("ERR dbshield: upstream timeout"))
+                        .reply_raw(wire::encode_error("ERR agent-shieldr: upstream timeout"))
                         .await;
                     bail!("upstream reply timed out for command '{}'", plan.name);
                 }
@@ -633,7 +633,7 @@ impl Session {
             Ok(Err(e)) => return Err(e), // upstream/frame error — tear down
             Err(_elapsed) => {
                 let _ = self
-                    .reply_raw(wire::encode_error("ERR dbshield: upstream timeout"))
+                    .reply_raw(wire::encode_error("ERR agent-shieldr: upstream timeout"))
                     .await;
                 bail!("upstream reply timed out for command '{}'", plan.name);
             }
@@ -785,7 +785,7 @@ impl Session {
             Err(e) => {
                 let _ = self
                     .reply_raw(wire::encode_error(&format!(
-                        "ERR dbshield: upstream connection failed: {e:#}"
+                        "ERR agent-shieldr: upstream connection failed: {e:#}"
                     )))
                     .await;
                 Err(e.context("lazy upstream dial"))
@@ -793,12 +793,14 @@ impl Session {
         }
     }
 
-    /// Refuses a command in-proxy: `-NOPERM dbshield: {reason}`, no upstream
+    /// Refuses a command in-proxy: `-NOPERM agent-shieldr: {reason}`, no upstream
     /// contact, and a `rejected` audit event. The connection stays healthy —
     /// the client can issue further commands.
     async fn refuse(&mut self, args: &[Vec<u8>], reason: &str) -> Result<()> {
-        self.reply_raw(wire::encode_error(&format!("NOPERM dbshield: {reason}")))
-            .await?;
+        self.reply_raw(wire::encode_error(&format!(
+            "NOPERM agent-shieldr: {reason}"
+        )))
+        .await?;
         let mut ev = AuditEvent::base(&self.session_id, "rejected");
         ev.engine = Some("redis".into());
         ev.kind = Some(command_name(args));
@@ -912,7 +914,7 @@ fn render(args: &[Vec<u8>]) -> String {
 }
 
 /// The proxy-built RESP2 HELLO reply: a flat array of `field, value` pairs
-/// (RESP2 has no map type), honest about what dbshield is. Never relayed — a
+/// (RESP2 has no map type), honest about what agent-shieldr is. Never relayed — a
 /// relayed HELLO would leak the upstream's real topology, auth mechanisms, and
 /// module list. `role` and `version` come from the preflight snapshot; `id` is
 /// this session's random connection id; `mode` is always `standalone` (cluster

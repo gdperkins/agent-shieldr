@@ -1,4 +1,4 @@
-//! Pooler integration tests: dbshield behind PgBouncer (stand-in for
+//! Pooler integration tests: agent-shieldr behind PgBouncer (stand-in for
 //! Supabase's Supavisor). Session mode must work end-to-end; transaction
 //! mode must be refused at startup by the behavioral probe.
 //!
@@ -8,9 +8,9 @@
 //! same image content, including the identical `1.23.1` tag. See
 //! DECISIONS.md.)
 
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::pg::masking::MaskRule;
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::pg::masking::MaskRule;
+use agent_shieldr::{audit, Proxy};
 use std::sync::atomic::{AtomicU32, Ordering};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -19,7 +19,7 @@ use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::NoTls;
 
 const PGBOUNCER_TAG: &str = "1.23.1";
-const NETWORK: &str = "dbshield-pooler-test";
+const NETWORK: &str = "agent-shieldr-pooler-test";
 
 static NAME_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -38,12 +38,12 @@ struct PoolerEnv {
     _bouncer: ContainerAsync<GenericImage>,
     /// Direct host port to postgres (seeding, bypasses pgbouncer).
     pg_port: u16,
-    /// Host port to pgbouncer (dbshield's upstream).
+    /// Host port to pgbouncer (agent-shieldr's upstream).
     bouncer_port: u16,
 }
 
 async fn start_pooler_env(pool_mode: &str) -> PoolerEnv {
-    let pg_name = unique("dbshield-pg");
+    let pg_name = unique("agent-shieldr-pg");
     let pg = Postgres::default()
         .with_tag("16-alpine")
         .with_network(NETWORK)

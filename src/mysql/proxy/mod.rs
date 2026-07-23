@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-/// Everything dbshield is willing to speak, on either side. Both connections
+/// Everything agent-shieldr is willing to speak, on either side. Both connections
 /// are pinned to (client ∩ upstream ∩ this), so resultset frames stream
 /// through without re-framing. Deliberately excluded — never advertised,
 /// never requested (see spec §"Wire protocol & auth" and DECISIONS.md):
@@ -36,7 +36,7 @@ pub fn proxy_caps() -> CapabilityFlags {
         | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
 }
 
-/// The upstream must offer at least these or dbshield refuses at preflight.
+/// The upstream must offer at least these or agent-shieldr refuses at preflight.
 pub fn required_caps() -> CapabilityFlags {
     CapabilityFlags::CLIENT_PROTOCOL_41
         | CapabilityFlags::CLIENT_SECURE_CONNECTION

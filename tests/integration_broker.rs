@@ -4,10 +4,10 @@
 //! stripped); body/method/query forward intact; an audit row is written with
 //! no secret; unknown upstream -> 404.
 
+use agent_shieldr::audit::AuditHandle;
+use agent_shieldr::broker::config::{BrokerFileConfig, UpstreamDef};
+use agent_shieldr::broker::serve::Broker;
 use bytes::Bytes;
-use dbshield::audit::AuditHandle;
-use dbshield::broker::config::{BrokerFileConfig, UpstreamDef};
-use dbshield::broker::serve::Broker;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -85,7 +85,7 @@ async fn start_broker_with_audit(base_url: &str, audit: AuditHandle) -> String {
             secret: Some("${DBS_IT_SECRET}".into()),
         }],
     };
-    let settings = dbshield::broker::config::resolve_broker(&file, false).unwrap();
+    let settings = agent_shieldr::broker::config::resolve_broker(&file, false).unwrap();
     let broker = Broker::bind(settings, audit).await.unwrap();
     let addr = broker.local_addr().unwrap();
     tokio::spawn(async move {
@@ -104,14 +104,14 @@ async fn start_broker_with_audit(base_url: &str, audit: AuditHandle) -> String {
 async fn await_http_request_audit(
     audit: &AuditHandle,
     path: &std::path::Path,
-) -> dbshield::audit::AuditEvent {
+) -> agent_shieldr::audit::AuditEvent {
     for _ in 0..20 {
         audit.flush().await;
         let contents = std::fs::read_to_string(path).unwrap_or_default();
         if let Some(ev) = contents
             .lines()
             .filter(|l| !l.is_empty())
-            .filter_map(|l| serde_json::from_str::<dbshield::audit::AuditEvent>(l).ok())
+            .filter_map(|l| serde_json::from_str::<agent_shieldr::audit::AuditEvent>(l).ok())
             .rfind(|e| e.event == "http_request")
         {
             return ev;
@@ -179,7 +179,9 @@ async fn emits_audit_row_with_metered_byte_counts() {
     // Real audit handle backed by a temp file.
     let tmp = tempfile::tempdir().unwrap();
     let audit_path = tmp.path().join("audit.jsonl");
-    let audit = dbshield::audit::spawn_writer(&audit_path).await.unwrap();
+    let audit = agent_shieldr::audit::spawn_writer(&audit_path)
+        .await
+        .unwrap();
     let broker = start_broker_with_audit(&upstream, audit.clone()).await;
 
     // Known request body length; the mock's response size is measured from the
@@ -255,7 +257,7 @@ async fn emits_audit_row_with_metered_byte_counts() {
 }
 
 /// Config-wiring smoke test for Task 5: a broker-only `BrokerFileConfig`
-/// resolves and binds exactly like it would under `dbshield broker` (no DB
+/// resolves and binds exactly like it would under `agent-shieldr broker` (no DB
 /// upstream involved), proving the standalone run mode's dependency chain
 /// (`resolve_broker` -> `Broker::bind`) works end to end.
 #[tokio::test]
@@ -266,18 +268,21 @@ async fn broker_only_resolution_roundtrips() {
     // installed explicitly here, unlike the production binary.
     ensure_crypto_provider();
     std::env::set_var("DBS_IT_SMOKE", "s3cr3t");
-    let file = dbshield::broker::config::BrokerFileConfig {
+    let file = agent_shieldr::broker::config::BrokerFileConfig {
         listen: Some("127.0.0.1:0".into()),
-        upstream: vec![dbshield::broker::config::UpstreamDef {
+        upstream: vec![agent_shieldr::broker::config::UpstreamDef {
             name: "svc".into(),
             base_url: "https://example.com".into(),
             header: None,
             secret: Some("${DBS_IT_SMOKE}".into()),
         }],
     };
-    let settings = dbshield::broker::config::resolve_broker(&file, false).unwrap();
-    let broker = dbshield::broker::Broker::bind(settings, dbshield::audit::AuditHandle::disabled())
-        .await
-        .unwrap();
+    let settings = agent_shieldr::broker::config::resolve_broker(&file, false).unwrap();
+    let broker = agent_shieldr::broker::Broker::bind(
+        settings,
+        agent_shieldr::audit::AuditHandle::disabled(),
+    )
+    .await
+    .unwrap();
     assert!(broker.local_addr().unwrap().port() > 0);
 }

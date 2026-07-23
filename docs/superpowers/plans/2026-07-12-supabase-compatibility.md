@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** dbshield works end-to-end against Supabase (direct or session-mode pooling) and detects + refuses transaction-mode pooling, where its layer-2 read-only guard silently stops persisting.
+**Goal:** agent-shieldr works end-to-end against Supabase (direct or session-mode pooling) and detects + refuses transaction-mode pooling, where its layer-2 read-only guard silently stops persisting.
 
-**Architecture:** A new `src/proxy/preflight.rs` module provides three fail-closed detection layers: a deterministic host heuristic for Supabase's documented transaction-mode endpoint, a behavioral startup probe (false positives impossible by construction), and a per-session guard read-back. `Proxy::bind` runs the preflight before binding; `dbshield check` reuses it. No data-path changes.
+**Architecture:** A new `src/proxy/preflight.rs` module provides three fail-closed detection layers: a deterministic host heuristic for Supabase's documented transaction-mode endpoint, a behavioral startup probe (false positives impossible by construction), and a per-session guard read-back. `Proxy::bind` runs the preflight before binding; `agent-shieldr check` reuses it. No data-path changes.
 
 **Tech Stack:** Rust, tokio, postgres-protocol (existing). Test-only additions: `bitnami/pgbouncer:1.23.1` and `supabase/postgres` (pinned) docker images via the existing testcontainers 0.23 dev-dependency. No new crates.
 
@@ -33,7 +33,7 @@
 - Modify: `src/config.rs` (tests module only — URL regression tests)
 
 **Interfaces:**
-- Produces: `preflight::known_transaction_pooler(&UpstreamConfig) -> Option<String>`, `preflight::verdict(&[ProbeSample]) -> Option<String>`, `pub struct ProbeSample { read_only: String, statement_timeout: String, backend_pid: String }`, `pub const DEFAULT_PROBE_ITERATIONS: usize = 10`, `pub const SENTINEL_TIMEOUT_MS: u64 = 31_417`, `DbShieldError::TransactionPooling(String)`.
+- Produces: `preflight::known_transaction_pooler(&UpstreamConfig) -> Option<String>`, `preflight::verdict(&[ProbeSample]) -> Option<String>`, `pub struct ProbeSample { read_only: String, statement_timeout: String, backend_pid: String }`, `pub const DEFAULT_PROBE_ITERATIONS: usize = 10`, `pub const SENTINEL_TIMEOUT_MS: u64 = 31_417`, `AgentShieldrError::TransactionPooling(String)`.
 - Consumes: `crate::config::UpstreamConfig` (existing).
 
 - [ ] **Step 1: Write the failing unit tests**
@@ -43,7 +43,7 @@ Create `src/proxy/preflight.rs` containing ONLY the tests module for now:
 ```rust
 //! Upstream pooler preflight: refuse transaction-mode pooling before serving.
 //!
-//! dbshield's layer-2 read-only guard is a session-level `SET`; behind a
+//! agent-shieldr's layer-2 read-only guard is a session-level `SET`; behind a
 //! transaction-mode pooler (Supavisor, PgBouncer) each transaction may run on
 //! a different backend and the guard silently stops persisting. Three
 //! fail-closed layers:
@@ -277,7 +277,7 @@ Note on test order: this async code is exercised by integration tests written in
 Add to `src/proxy/preflight.rs` (below `verdict`, above the tests module). Also extend the `use` block at the top of the file:
 
 ```rust
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 ```
@@ -364,8 +364,8 @@ fn parse_sample(rows: &[Vec<Option<String>>]) -> Option<ProbeSample> {
 /// Heuristic, then probe. `Err` means: refuse to serve this upstream.
 pub async fn ensure_session_safe(cfg: &UpstreamConfig, iterations: usize) -> Result<()> {
     let refusal = |reason: String| {
-        DbShieldError::TransactionPooling(format!(
-            "transaction-mode pooling detected ({reason}): dbshield's read-only guard \
+        AgentShieldrError::TransactionPooling(format!(
+            "transaction-mode pooling detected ({reason}): agent-shieldr's read-only guard \
              cannot be enforced. Use a direct connection or session-mode pooling — \
              for Supabase, port 5432 instead of 6543."
         ))
@@ -499,7 +499,7 @@ git commit -m "feat: refuse transaction-mode pooling at proxy startup"
 - Modify: `src/proxy/client_side.rs:71` (wire read-back + audit + client error)
 
 **Interfaces:**
-- Consumes: `Upstream::simple_query`, `DbShieldError::TransactionPooling` (Task 1), `AuditEvent::base` (`src/audit/mod.rs:56`), `build_error_response` (`src/proxy/mod.rs:130`).
+- Consumes: `Upstream::simple_query`, `AgentShieldrError::TransactionPooling` (Task 1), `AuditEvent::base` (`src/audit/mod.rs:56`), `build_error_response` (`src/proxy/mod.rs:130`).
 - Produces: `Upstream::verify_guards(&mut self) -> Result<()>`; audit event `event: "guard_verification_failed"` with `reason` and `client_addr` set.
 
 - [ ] **Step 1: Implement `verify_guards`**
@@ -518,7 +518,7 @@ In `src/proxy/upstream.rs`, inside `impl Upstream`, directly after `apply_guards
             .context("guard read-back query")?;
         let got = rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref());
         if got != Some("on") {
-            bail!(DbShieldError::TransactionPooling(format!(
+            bail!(AgentShieldrError::TransactionPooling(format!(
                 "read-only guard did not persist (default_transaction_read_only = {:?}); \
                  transaction-mode pooling suspected. Use a direct connection or \
                  session-mode pooling — for Supabase, port 5432 instead of 6543.",
@@ -542,7 +542,7 @@ In `src/proxy/client_side.rs`, replace line 71 (`upstream.apply_guards(shared.se
         ev.client_addr = Some(peer.to_string());
         ev.reason = Some(format!("{e:#}"));
         shared.audit.emit(ev);
-        let err = super::build_error_response("08004", &format!("dbshield: {e:#}"), None);
+        let err = super::build_error_response("08004", &format!("agent-shieldr: {e:#}"), None);
         let _ = write_all(&mut socket, &err).await;
         bail!(e);
     }
@@ -564,7 +564,7 @@ git commit -m "feat: per-session read-only guard verification"
 
 ---
 
-### Task 5: `dbshield check` preflight verdict
+### Task 5: `agent-shieldr check` preflight verdict
 
 **Files:**
 - Modify: `src/main.rs` (the `check()` function, lines 126-182)
@@ -579,7 +579,7 @@ In `src/main.rs` `check()`, immediately after `let cfg = config::parse_pg_url(&u
 ```rust
     if let Some(reason) = proxy::preflight::known_transaction_pooler(&cfg) {
         println!("✗ transaction-mode pooling: {reason}");
-        println!("  dbshield's read-only guard cannot be enforced there.");
+        println!("  agent-shieldr's read-only guard cannot be enforced there.");
         println!("  Use session mode — for Supabase, port 5432 instead of 6543.");
         anyhow::bail!("transaction-mode pooling detected");
     }
@@ -604,10 +604,10 @@ Immediately before `println!("all checks passed");`:
 
 Run:
 ```bash
-docker run -d --rm --name dbshield-check-test -e POSTGRES_PASSWORD=pw -p 15432:5432 postgres:16-alpine
+docker run -d --rm --name agent-shieldr-check-test -e POSTGRES_PASSWORD=pw -p 15432:5432 postgres:16-alpine
 sleep 3
 cargo run -- check "postgres://postgres:pw@127.0.0.1:15432/postgres"
-docker stop dbshield-check-test
+docker stop agent-shieldr-check-test
 ```
 Expected output ends with:
 ```
@@ -627,7 +627,7 @@ Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
 git add src/main.rs
-git commit -m "feat: pooler preflight verdict in dbshield check"
+git commit -m "feat: pooler preflight verdict in agent-shieldr check"
 ```
 
 ---
@@ -640,7 +640,7 @@ git commit -m "feat: pooler preflight verdict in dbshield check"
 - Modify: `.github/workflows/ci.yml` (pre-pull + test step)
 
 **Interfaces:**
-- Consumes: `dbshield::{Proxy, audit, config::{Settings, SslMode, UpstreamConfig}, masking::MaskRule}` (existing lib surface), `Settings.probe_iterations` (Task 3).
+- Consumes: `agent_shieldr::{Proxy, audit, config::{Settings, SslMode, UpstreamConfig}, masking::MaskRule}` (existing lib surface), `Settings.probe_iterations` (Task 3).
 
 - [ ] **Step 1: Verify the pinned pgbouncer image locally**
 
@@ -654,15 +654,15 @@ pick the newest 1.x tag, and use it everywhere this plan says `1.23.1`.
 Create `tests/pooler.rs`:
 
 ```rust
-//! Pooler integration tests: dbshield behind PgBouncer (stand-in for
+//! Pooler integration tests: agent-shieldr behind PgBouncer (stand-in for
 //! Supabase's Supavisor). Session mode must work end-to-end; transaction
 //! mode must be refused at startup by the behavioral probe.
 //!
 //! Requires Docker. Images: postgres:16-alpine, bitnami/pgbouncer:1.23.1.
 
-use dbshield::config::{Settings, SslMode, UpstreamConfig};
-use dbshield::masking::MaskRule;
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{Settings, SslMode, UpstreamConfig};
+use agent_shieldr::masking::MaskRule;
+use agent_shieldr::{audit, Proxy};
 use std::sync::atomic::{AtomicU32, Ordering};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -671,7 +671,7 @@ use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::NoTls;
 
 const PGBOUNCER_TAG: &str = "1.23.1";
-const NETWORK: &str = "dbshield-pooler-test";
+const NETWORK: &str = "agent-shieldr-pooler-test";
 
 static NAME_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -690,12 +690,12 @@ struct PoolerEnv {
     _bouncer: ContainerAsync<GenericImage>,
     /// Direct host port to postgres (seeding, bypasses pgbouncer).
     pg_port: u16,
-    /// Host port to pgbouncer (dbshield's upstream).
+    /// Host port to pgbouncer (agent-shieldr's upstream).
     bouncer_port: u16,
 }
 
 async fn start_pooler_env(pool_mode: &str) -> PoolerEnv {
-    let pg_name = unique("dbshield-pg");
+    let pg_name = unique("agent-shieldr-pg");
     let pg = Postgres::default()
         .with_tag("16-alpine")
         .with_network(NETWORK)
@@ -941,9 +941,9 @@ Create `tests/supabase_engine.rs`:
 //!
 //! Requires Docker. Image: supabase/postgres:15.8.1.085 (pinned).
 
-use dbshield::config::{Settings, SslMode, UpstreamConfig};
-use dbshield::masking::MaskRule;
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{Settings, SslMode, UpstreamConfig};
+use agent_shieldr::masking::MaskRule;
+use agent_shieldr::{audit, Proxy};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
@@ -1101,7 +1101,7 @@ git commit -m "test: engine-delta suite against supabase/postgres image"
 - Modify: `.github/workflows/ci.yml` (new gated job)
 
 **Interfaces:**
-- Consumes: `dbshield::proxy::preflight::{ensure_session_safe, known_transaction_pooler}`, `dbshield::proxy::upstream::connect` (as the TLS-capable seeding client — avoids a new `tokio-postgres-rustls` dev-dependency), `config::parse_pg_url`, plus the lib surface from Task 6.
+- Consumes: `agent_shieldr::proxy::preflight::{ensure_session_safe, known_transaction_pooler}`, `agent_shieldr::proxy::upstream::connect` (as the TLS-capable seeding client — avoids a new `tokio-postgres-rustls` dev-dependency), `config::parse_pg_url`, plus the lib surface from Task 6.
 
 - [ ] **Step 1: Write the test file**
 
@@ -1109,28 +1109,28 @@ Create `tests/supabase_live.rs`:
 
 ```rust
 //! Live smoke test against a real Supabase project. Ignored by default;
-//! gated on DBSHIELD_SUPABASE_URL (a SESSION-pooler URL, port 5432):
+//! gated on AGENT_SHIELDR_SUPABASE_URL (a SESSION-pooler URL, port 5432):
 //!   postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 //! Run: just test-supabase
 //!
-//! Seeding uses dbshield's own upstream client (TLS-capable) rather than a
+//! Seeding uses agent-shieldr's own upstream client (TLS-capable) rather than a
 //! new TLS-enabled tokio-postgres dev-dependency.
 
-use dbshield::config::{parse_pg_url, Settings};
-use dbshield::proxy::{preflight, upstream};
-use dbshield::{audit, Proxy};
+use agent_shieldr::config::{parse_pg_url, Settings};
+use agent_shieldr::proxy::{preflight, upstream};
+use agent_shieldr::{audit, Proxy};
 use tokio_postgres::NoTls;
 
-const SMOKE_TABLE: &str = "dbshield_smoke_test";
+const SMOKE_TABLE: &str = "agent_shieldr_smoke_test";
 
 #[tokio::test]
-#[ignore = "live test; needs DBSHIELD_SUPABASE_URL (Supabase session-pooler URL)"]
+#[ignore = "live test; needs AGENT_SHIELDR_SUPABASE_URL (Supabase session-pooler URL)"]
 async fn live_supabase_smoke() {
-    let Ok(url) = std::env::var("DBSHIELD_SUPABASE_URL") else {
-        eprintln!("DBSHIELD_SUPABASE_URL not set; skipping live smoke test");
+    let Ok(url) = std::env::var("AGENT_SHIELDR_SUPABASE_URL") else {
+        eprintln!("AGENT_SHIELDR_SUPABASE_URL not set; skipping live smoke test");
         return;
     };
-    let cfg = parse_pg_url(&url).expect("DBSHIELD_SUPABASE_URL must be a valid postgres URL");
+    let cfg = parse_pg_url(&url).expect("AGENT_SHIELDR_SUPABASE_URL must be a valid postgres URL");
     assert_ne!(cfg.port, 6543, "use the SESSION pooler URL (port 5432)");
 
     // 1. Preflight passes against the real session pooler (TLS + SCRAM here).
@@ -1149,7 +1149,7 @@ async fn live_supabase_smoke() {
     );
     println!("✓ port-6543 variant refused by heuristic");
 
-    // 3. Seed via dbshield's own upstream client (no guards applied here).
+    // 3. Seed via agent-shieldr's own upstream client (no guards applied here).
     let mut seed = upstream::connect(&cfg).await.expect("direct seed connection");
     seed.simple_query(&format!(
         "DROP TABLE IF EXISTS {SMOKE_TABLE}; \
@@ -1168,7 +1168,7 @@ async fn live_supabase_smoke() {
         max_rows: 100,
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
-        masks: vec![dbshield::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap()],
+        masks: vec![agent_shieldr::masking::MaskRule::parse(&format!("{SMOKE_TABLE}.email:email")).unwrap()],
         audit_path: tmp.path().join("audit.jsonl"),
         allow_copy_to: false,
         layer1_enforce: true,
@@ -1239,7 +1239,7 @@ Expected: `1 ignored` (compiles, does not run).
 
 Run:
 ```bash
-DBSHIELD_SUPABASE_URL='postgres://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require' \
+AGENT_SHIELDR_SUPABASE_URL='postgres://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require' \
   cargo test --test supabase_live -- --ignored --nocapture
 ```
 Expected: PASS with the `✓` lines above; the CancelRequest line may print `⚠` — record which in the PR/commit notes.
@@ -1249,7 +1249,7 @@ Expected: PASS with the `✓` lines above; the CancelRequest line may print `⚠
 `justfile` — append:
 
 ```makefile
-# Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
+# Live Supabase smoke test. Needs AGENT_SHIELDR_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 test-supabase:
     cargo test --test supabase_live -- --ignored --nocapture
@@ -1266,10 +1266,10 @@ test-supabase:
       - uses: Swatinem/rust-cache@v2
       - name: Live Supabase smoke test
         env:
-          DBSHIELD_SUPABASE_URL: ${{ secrets.DBSHIELD_SUPABASE_URL }}
+          AGENT_SHIELDR_SUPABASE_URL: ${{ secrets.AGENT_SHIELDR_SUPABASE_URL }}
         run: |
-          if [ -z "$DBSHIELD_SUPABASE_URL" ]; then
-            echo "DBSHIELD_SUPABASE_URL secret not set; skipping live smoke test"
+          if [ -z "$AGENT_SHIELDR_SUPABASE_URL" ]; then
+            echo "AGENT_SHIELDR_SUPABASE_URL secret not set; skipping live smoke test"
             exit 0
           fi
           cargo test --test supabase_live -- --ignored --nocapture
@@ -1302,19 +1302,19 @@ Insert the new section after the configuration/usage section and before any deve
 ```markdown
 ## Supabase
 
-dbshield works against Supabase over its **session-mode pooler** (or a direct
+agent-shieldr works against Supabase over its **session-mode pooler** (or a direct
 connection). Use the session pooler URL — port **5432**, not 6543:
 
 ```
-dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+agent-shieldr "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
 ```
 
 - Username is `postgres.<project-ref>` (Supabase's pooled format); TLS is
   required (`sslmode=require`, or `verify-full` for certificate pinning).
-- **Port 6543 (transaction-mode pooling) is refused at startup.** dbshield's
+- **Port 6543 (transaction-mode pooling) is refused at startup.** agent-shieldr's
   second read-only layer is a session-level `SET`; behind a transaction-mode
   pooler each transaction can run on a different backend and that layer
-  silently stops applying. dbshield detects this (a Supabase endpoint
+  silently stops applying. agent-shieldr detects this (a Supabase endpoint
   heuristic plus a behavioral probe that also catches self-hosted PgBouncer
   in transaction mode) and exits rather than serve with degraded enforcement.
 - Direct connections (`db.<project-ref>.supabase.co:5432`) also work but are
@@ -1322,7 +1322,7 @@ dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler
 - Preflight a URL without starting the proxy:
 
 ```
-dbshield check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+agent-shieldr check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
 ```
 ```
 
@@ -1374,6 +1374,6 @@ git commit -m "docs: Supabase support, pooler preflight decisions"
 
 ## Plan Self-Review (completed)
 
-- **Spec coverage**: heuristic (Task 1), probe + churn fallback (Task 2), startup refusal (Task 3), per-session read-back + audit event + 08004 (Task 4), `dbshield check` verdict (Task 5), PgBouncer session/transaction tests (Task 6), supabase/postgres engine-delta scenarios (Task 7), live smoke incl. CancelRequest observation + `just test-supabase` + gated CI (Task 8), README + DECISIONS (Task 9). Non-goals untouched: no data-path changes anywhere (`session.rs` is never modified).
+- **Spec coverage**: heuristic (Task 1), probe + churn fallback (Task 2), startup refusal (Task 3), per-session read-back + audit event + 08004 (Task 4), `agent-shieldr check` verdict (Task 5), PgBouncer session/transaction tests (Task 6), supabase/postgres engine-delta scenarios (Task 7), live smoke incl. CancelRequest observation + `just test-supabase` + gated CI (Task 8), README + DECISIONS (Task 9). Non-goals untouched: no data-path changes anywhere (`session.rs` is never modified).
 - **Placeholders**: docker tags are pinned with explicit resolution commands where external drift is possible (Tasks 6/7, Step 1) — deliberate, not a placeholder.
 - **Type consistency**: `ProbeSample { read_only, statement_timeout, backend_pid: String }` used identically in Tasks 1-2; `Settings.probe_iterations: usize` set in every `Settings` literal (Tasks 3, 6, 7, 8); refusal string `"transaction-mode pooling detected"` produced in Task 2 and asserted in Task 6.

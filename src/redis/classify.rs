@@ -14,7 +14,7 @@
 //! request array and returns a `Verdict` — `Relay` (forward, carrying the
 //! keys/shape metadata later tasks need for masking and row-cap
 //! accounting), `Refuse` (a reason string the session turns into
-//! `-NOPERM dbshield: {reason}`), or one of the proxy-terminated connection
+//! `-NOPERM agent-shieldr: {reason}`), or one of the proxy-terminated connection
 //! verbs (`Hello`/`Auth`/`Reset`/`Quit`) the session answers itself without
 //! ever forwarding upstream.
 //!
@@ -72,7 +72,7 @@ pub struct RelayPlan {
 #[derive(Debug)]
 pub enum Verdict {
     Relay(RelayPlan),
-    /// The session sends `-NOPERM dbshield: {reason}`.
+    /// The session sends `-NOPERM agent-shieldr: {reason}`.
     Refuse(String),
     Hello {
         protover: Option<i64>,

@@ -1,5 +1,5 @@
 [package]
-name = "dbshield"
+name = "agent-shieldr"
 version = "0.1.0"
 edition = "2021"
 description = "Read-only PostgreSQL wire-protocol proxy for AI coding agents: policy enforcement, column masking, row caps, audit logging"
@@ -60,11 +60,11 @@ futures-util = "0.3"
 redis = { version = "1.4.1", features = ["tokio-comp"] }
 
 [lib]
-name = "dbshield"
+name = "agent_shieldr"
 path = "src/lib.rs"
 
 [[bin]]
-name = "dbshield"
+name = "agent-shieldr"
 path = "src/main.rs"
 
 [profile.release]

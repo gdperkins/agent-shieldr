@@ -79,8 +79,8 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v4
         with:
-          name: dbshield-x86_64-musl
-          path: target/x86_64-unknown-linux-musl/release/dbshield
+          name: agent-shieldr-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/agent-shieldr
 
   supabase-smoke:
     runs-on: ubuntu-latest
@@ -90,10 +90,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Live Supabase smoke test
         env:
-          DBSHIELD_SUPABASE_URL: ${{ secrets.DBSHIELD_SUPABASE_URL }}
+          AGENT_SHIELDR_SUPABASE_URL: ${{ secrets.AGENT_SHIELDR_SUPABASE_URL }}
         run: |
-          if [ -z "$DBSHIELD_SUPABASE_URL" ]; then
-            echo "DBSHIELD_SUPABASE_URL secret not set; skipping live smoke test"
+          if [ -z "$AGENT_SHIELDR_SUPABASE_URL" ]; then
+            echo "AGENT_SHIELDR_SUPABASE_URL secret not set; skipping live smoke test"
             exit 0
           fi
           cargo test --test supabase_live -- --ignored --nocapture

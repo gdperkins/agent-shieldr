@@ -2,7 +2,7 @@
 //! `0xFFFFFF` bytes continue in the next packet; an exact multiple is
 //! terminated by an empty packet. The relay path forwards packets verbatim
 //! (`PacketWriter::forward`); assembly (`next_payload`) is only for packets
-//! dbshield itself must parse — client commands and handshakes — and is
+//! agent-shieldr itself must parse — client commands and handshakes — and is
 //! capped at `MAX_COMMAND_LEN`, deny-by-default.
 
 use anyhow::{bail, Result};
@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest single wire packet payload (2^24 - 1).
 pub const MAX_PAYLOAD: usize = 0xFF_FFFF;
-/// Cap on an assembled logical payload dbshield will parse. No legitimate
+/// Cap on an assembled logical payload agent-shieldr will parse. No legitimate
 /// agent statement needs more; bigger is rejected (fail closed).
 pub const MAX_COMMAND_LEN: usize = 16 * 1024 * 1024;
 
@@ -159,7 +159,7 @@ pub fn read_lenenc_int(buf: &mut &[u8]) -> Option<u64> {
     }
 }
 
-/// ERR packet payload (CLIENT_PROTOCOL_41 form, which dbshield always pins).
+/// ERR packet payload (CLIENT_PROTOCOL_41 form, which agent-shieldr always pins).
 pub fn build_err(code: u16, sqlstate: &str, msg: &str) -> Bytes {
     debug_assert_eq!(sqlstate.len(), 5);
     let mut b = BytesMut::with_capacity(9 + msg.len());
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn err_packet_round_trip() {
-        let p = build_err(1235, "42000", "dbshield: nope");
+        let p = build_err(1235, "42000", "agent-shieldr: nope");
         assert_eq!(p[0], 0xFF);
         assert_eq!(u16::from_le_bytes([p[1], p[2]]), 1235);
         assert_eq!(p[3], b'#');

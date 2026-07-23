@@ -4,7 +4,7 @@
 //! frames without buffering full values.
 
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::net::{wrap_tls, BoxedStream};
 use crate::redis::wire;
 use anyhow::{bail, Context, Result};
@@ -60,7 +60,7 @@ pub async fn connect(cfg: &UpstreamConfig, timeout: Duration) -> Result<Upstream
     if !cfg.password.is_empty() {
         // Always the ACL-era (Redis 6+) two-argument form. No fallback to
         // legacy one-argument AUTH — an upstream that rejects this with
-        // "wrong number of arguments" is a pre-6 server, which dbshield
+        // "wrong number of arguments" is a pre-6 server, which agent-shieldr
         // does not support.
         let reply = tokio::time::timeout(
             timeout,
@@ -76,16 +76,16 @@ pub async fn connect(cfg: &UpstreamConfig, timeout: Duration) -> Result<Upstream
                     .to_ascii_lowercase()
                     .contains("wrong number of arguments")
                 {
-                    bail!(DbShieldError::UpstreamAuth(format!(
+                    bail!(AgentShieldrError::UpstreamAuth(format!(
                         "AUTH rejected ({msg}) — the server may be pre-Redis-6 and not \
-                         support ACL-era two-argument AUTH, which dbshield requires"
+                         support ACL-era two-argument AUTH, which agent-shieldr requires"
                     )));
                 }
-                bail!(DbShieldError::UpstreamAuth(format!(
+                bail!(AgentShieldrError::UpstreamAuth(format!(
                     "AUTH failed ({msg}) — check the configured user/password"
                 )));
             }
-            other => bail!(DbShieldError::UpstreamAuth(format!(
+            other => bail!(AgentShieldrError::UpstreamAuth(format!(
                 "AUTH returned an unexpected reply ({other:?}) — check the configured \
                  user/password"
             ))),

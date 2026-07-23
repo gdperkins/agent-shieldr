@@ -4,10 +4,10 @@
 //! protocol. The upstream container authenticates via SCRAM-SHA-256, so
 //! every test exercises the SCRAM path.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::pg::masking::MaskRule;
-use dbshield::{audit, Proxy};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::pg::masking::MaskRule;
+use agent_shieldr::{audit, Proxy};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use testcontainers_modules::postgres::Postgres;
@@ -235,7 +235,7 @@ async fn m2_policy_end_to_end() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{err}");
-    assert!(db_msg(&err).contains("dbshield"), "{}", db_msg(&err));
+    assert!(db_msg(&err).contains("agent-shieldr"), "{}", db_msg(&err));
 
     // Pipeline error semantics: the connection recovers cleanly.
     let one: i32 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
@@ -246,7 +246,7 @@ async fn m2_policy_end_to_end() {
         .simple_query("SELECT 1; DROP TABLE tt;")
         .await
         .unwrap_err();
-    assert!(db_msg(&err).contains("dbshield"), "{}", db_msg(&err));
+    assert!(db_msg(&err).contains("agent-shieldr"), "{}", db_msg(&err));
     // table still exists
     assert_eq!(
         admin
@@ -263,7 +263,7 @@ async fn m2_policy_end_to_end() {
         .simple_query("INSERT INTO tt VALUES (2)")
         .await
         .unwrap_err();
-    assert!(db_msg(&err).contains("dbshield"), "{}", db_msg(&err));
+    assert!(db_msg(&err).contains("agent-shieldr"), "{}", db_msg(&err));
     client.simple_query("ROLLBACK").await.unwrap();
 
     // §13.7: side-effectful function unknown to the blocklist is forwarded
@@ -293,7 +293,11 @@ async fn m2_policy_end_to_end() {
         "SET default_transaction_read_only = off",
     ] {
         let err = client.simple_query(sql).await.unwrap_err();
-        assert!(db_msg(&err).contains("dbshield"), "{sql}: {}", db_msg(&err));
+        assert!(
+            db_msg(&err).contains("agent-shieldr"),
+            "{sql}: {}",
+            db_msg(&err)
+        );
     }
 
     // Pipelined batch with a rejected statement in the middle: neighbors
@@ -304,7 +308,7 @@ async fn m2_policy_end_to_end() {
         client.query("SELECT 30", &[]),
     );
     assert_eq!(r1.unwrap()[0].get::<_, i32>(0), 10);
-    assert!(db_msg(&r2.unwrap_err()).contains("dbshield"));
+    assert!(db_msg(&r2.unwrap_err()).contains("agent-shieldr"));
     assert_eq!(r3.unwrap()[0].get::<_, i32>(0), 30);
 
     // And the connection is still healthy afterwards.
@@ -323,7 +327,7 @@ async fn m2_policy_end_to_end() {
         .simple_query("INSERT INTO tt VALUES (3)")
         .await
         .unwrap_err();
-    assert!(db_msg(&err).contains("dbshield"), "{}", db_msg(&err));
+    assert!(db_msg(&err).contains("agent-shieldr"), "{}", db_msg(&err));
     // Even with layer 1 bypassed hypothetically, guards were re-applied:
     let row = client
         .simple_query("SHOW default_transaction_read_only")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dbshield demo: spins up a throwaway Redis, configures a behaviorally
+# agent-shieldr demo: spins up a throwaway Redis, configures a behaviorally
 # read-only ACL user, seeds sensitive data, starts the proxy, and drives a
 # redis-cli session showing a working GET, a blocked write, a masked
 # HGETALL, a deny-listed key refused, a deny-filtered SCAN, and a capped
@@ -14,11 +14,11 @@
 # Docker Desktop it uses `--add-host=host.docker.internal:host-gateway`.
 set -euo pipefail
 
-BIN="${DBSHIELD_BIN:-target/release/dbshield}"
+BIN="${AGENT_SHIELDR_BIN:-target/release/agent-shieldr}"
 DB_PORT=55379
 PROXY_PORT=56379
-CONTAINER=dbshield-demo-redis
-AUDIT="$(mktemp -t dbshield-demo-redis.XXXX.jsonl)"
+CONTAINER=agent-shieldr-demo-redis
+AUDIT="$(mktemp -t agent-shieldr-demo-redis.XXXX.jsonl)"
 ADMIN_PW=admin_pw
 RO_PW=ro_pw
 
@@ -54,7 +54,7 @@ for _ in $(seq 1 30); do
 done
 
 echo "== seeding sensitive data + a behaviorally read-only ACL user =="
-# dbshield's Redis preflight REFUSES to start unless its upstream user is
+# agent-shieldr's Redis preflight REFUSES to start unless its upstream user is
 # verified read-only (by behavioral probing, not by parsing ACL GETUSER
 # output — see src/redis/proxy/preflight.rs), so the proxy connects as a
 # dedicated `shield_ro` ACL user (NOT the requirepass admin). This recipe
@@ -75,7 +75,7 @@ docker exec "$CONTAINER" redis-cli -a "$ADMIN_PW" --no-auth-warning \
 docker exec "$CONTAINER" redis-cli -a "$ADMIN_PW" --no-auth-warning \
   RPUSH biglist $(seq 1 300 | sed 's/^/item/') >/dev/null
 
-echo "== starting dbshield =="
+echo "== starting agent-shieldr =="
 "$BIN" "redis://shield_ro:$RO_PW@127.0.0.1:$DB_PORT/0" \
   --listen "127.0.0.1:$PROXY_PORT" \
   --mask "user:*.email:email,user:*.ssn:partial" \
@@ -87,7 +87,7 @@ sleep 2
 
 run() { echo; echo "agent> $*"; "${CLI[@]}" "$@" || true; }
 
-echo; echo "########## agent session (through dbshield) ##########"
+echo; echo "########## agent session (through agent-shieldr) ##########"
 run GET session:abc123                 # works — plain read
 run SET session:abc123 "hijacked"      # blocked (read-only)
 run HGETALL user:1000                  # masked email + partial ssn, name untouched

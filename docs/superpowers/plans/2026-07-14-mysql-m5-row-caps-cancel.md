@@ -15,7 +15,7 @@
 - sqlparser 0.62: `Query.limit_clause: Option<LimitClause>` (`ast/query.rs:48`); `LimitClause::LimitOffset { limit: Option<Expr>, offset: Option<Offset>, limit_by: Vec<Expr> }` (`ast/query.rs:3055-3066`). `Expr::value(impl Into<ValueWithSpan>)` exists (`ast/mod.rs:1378`) and `impl From<Value> for ValueWithSpan` exists (`ast/value.rs:109`), so `Expr::value(Value::Number(n.to_string(), false))` builds a numeric literal. `Statement::Kill { modifier: Option<KillType>, id: u64 }` (`ast/mod.rs:4574-4580`); `KillType::{Connection, Query, Mutation}` (`ast/mod.rs:8514-8521`). The `id` is a bare `u64` — non-literal KILL arguments do not parse and therefore fail closed as parse errors.
 - `?` placeholders deparse unchanged (`Expr::Value(Value::Placeholder)` Displays as `?`) — a rewritten prepared statement keeps its parameter markers.
 - `Settings.max_rows: i64`, validated `> 0` at resolve time (`src/config.rs:218,287-288`). The M5 startup warning to remove: `src/config.rs:345` (`tracing::warn!("MySQL engine: row caps are not enforced yet (spec milestone M5)")`); no test pins it.
-- PG parity strings: client ERR "dbshield: result exceeded the row cap…" is PG-specific wording; the **audit reason** to reuse verbatim is `"row cap exceeded; upstream canceled"` (`src/pg/proxy/session.rs:1017`). PG's cancel map is `Mutex<HashMap<..>>` on the proxy-wide shared struct (`src/pg/proxy/mod.rs:232`) — std `Mutex`, lock scopes kept synchronous.
+- PG parity strings: client ERR "agent-shieldr: result exceeded the row cap…" is PG-specific wording; the **audit reason** to reuse verbatim is `"row cap exceeded; upstream canceled"` (`src/pg/proxy/session.rs:1017`). PG's cancel map is `Mutex<HashMap<..>>` on the proxy-wide shared struct (`src/pg/proxy/mod.rs:232`) — std `Mutex`, lock scopes kept synchronous.
 - `mysql_common` capability plumbing: `Upstream { thread_id: u32, effective_caps: CapabilityFlags, .. }` (`src/mysql/proxy/upstream.rs:37-43`); `upstream::connect(cfg, desired_caps) -> Result<Upstream>` (`upstream.rs:202`) is reusable for side connections; `Upstream::query_rows` treats an OK-only response as `Ok(vec![])` and a server ERR as `Err` (`upstream.rs:354-371`) — so it can execute `KILL QUERY` but loses the raw OK/ERR packet; Task 2 adds `exec_ok` to preserve it for client-relay.
 - `mysql_async 0.37`: `Conn::id() -> u32` returns the connection id from the server handshake (`conn/mod.rs:207-209`) — through the proxy that is the **synthetic** id `client_side.rs` already generates (`NEXT_THREAD_ID`, `src/mysql/proxy/client_side.rs:17,54-56`) and sends in HandshakeV10. Nothing maps it to the upstream thread id yet — that map is this milestone's `cancel_map`.
 - Current seams this plan touches: `Allowed { kind, forward_sql, use_db }` with `allow()` helper (`src/mysql/classify.rs:21-43`); `Statement::Query(_) => allow("select")` (`classify.rs:117`); KILL currently rejected via the `other =>` arm with `kind_name` "KILL" (`classify.rs:632`); the prepare fence rejects every `forward_sql`/`use_db` verdict (`session.rs:329-336`); `Relayed { rows, server_err, masked }` (`session.rs:30-38`); `relay_masked_rows(...) -> Result<(u64, bool)>` threads proxy seqs (`session.rs:770-819`); `ClassifyCtx { deny_tables, current_db }` built at `session.rs:305-311` and `session.rs:326-331` and in `tests/classifier_mysql.rs::classify_with`.
@@ -28,7 +28,7 @@
 - `postgres-protocol` never touches the MySQL path; `mysql_async` is a dev-dependency test client only — never on the data path.
 - Data path streams raw frames/packets; no buffering of full result sets. Only masked resultsets reassemble rows (M4, capped); the cap drain consumes packets without buffering them.
 - No network calls other than to the upstream database. The side connection for KILL QUERY targets the same configured upstream. No telemetry.
-- Deny-by-default: only `KILL QUERY <integer>` with a proxy-issued id translates; every other KILL form is rejected; unknown ids get a synthetic ERR and never reach upstream. Row-cap side-connection failure tears the session down (a runaway query must never be left running). Client-initiated KILL side-connection failure answers ERR and keeps the session (the target query is the client's own concern; nothing dbshield owes interruption to is left running).
+- Deny-by-default: only `KILL QUERY <integer>` with a proxy-issued id translates; every other KILL form is rejected; unknown ids get a synthetic ERR and never reach upstream. Row-cap side-connection failure tears the session down (a runaway query must never be left running). Client-initiated KILL side-connection failure answers ERR and keeps the session (the target query is the client's own concern; nothing agent-shieldr owes interruption to is left running).
 - Must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` at every commit.
 - Keep the full existing suite green at every commit: unit tasks gate on `just lint && just test-unit`; tasks touching the session/relay/integration surface also run `cargo test --test integration_mysql -- --test-threads=1` (Docker with `mysql:8.0` + `mariadb:10.6` pre-pulled); the final task runs `just lint && just test`.
 - Conventional commits (`feat:`, `fix:`, `test:`, `refactor:`, `docs:`, `chore:`). NEVER add AI/Claude attribution lines.
@@ -489,7 +489,7 @@ Add the handler (after `handle_query`):
     /// and execute on a fresh side connection. The client's statement text is
     /// never forwarded. Unknown ids answer the authentic ER_NO_SUCH_THREAD.
     /// A side-connection failure answers ERR but keeps the session — unlike
-    /// the row-cap kill, nothing dbshield owes an interruption to is running.
+    /// the row-cap kill, nothing agent-shieldr owes an interruption to is running.
     async fn handle_kill_query(&mut self, reply_seq: u8, sql: &str, client_id: u64) -> Result<()> {
         let target = u32::try_from(client_id)
             .ok()
@@ -507,7 +507,7 @@ Add the handler (after `handle_query`):
             ev.kind = Some("kill_query".into());
             ev.reason = Some(format!("unknown connection id {client_id}"));
             self.shared.audit.emit(ev);
-            let err = build_err(1094, "HY000", "dbshield: unknown connection id");
+            let err = build_err(1094, "HY000", "agent-shieldr: unknown connection id");
             self.client_w.write_payload(reply_seq, &err).await?;
             return Ok(());
         };
@@ -543,7 +543,7 @@ Add the handler (after `handle_query`):
                 ev.kind = Some("kill_query".into());
                 ev.reason = Some(format!("cancel side connection failed: {e:#}"));
                 self.shared.audit.emit(ev);
-                let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+                let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
                 self.client_w.write_payload(reply_seq, &err).await?;
                 Ok(())
             }
@@ -591,7 +591,7 @@ Update the two `Shared` test literals in session.rs (`shared_settings_layer1_off
             .unwrap();
         let err = read_packet(&mut client).await;
         assert_eq!(err[0], 0xFF);
-        assert!(String::from_utf8_lossy(&err).contains("dbshield"));
+        assert!(String::from_utf8_lossy(&err).contains("agent-shieldr"));
 
         let mut probe = [0u8; 1];
         let got =
@@ -659,7 +659,7 @@ A row counter in both relay loops: when a row would exceed `max_rows`, the sessi
 
 **Interfaces:**
 - Consumes: `upstream::connect`, `Upstream::query_rows` (OK-only aware), `Upstream.thread_id`, `Settings.max_rows`.
-- Produces: `Relayed { rows, server_err, masked, capped: bool }`; `relay_masked_rows(...) -> Result<(u64, bool, bool)>` (rows, server_err, capped). Audit: capped statements carry `reason: "row cap exceeded; upstream canceled"` (PG-parity string) with `rows` = the cap. Client ERR: code 1317, SQLSTATE `70100`, message `dbshield: row cap (<max>) exceeded; upstream query canceled`.
+- Produces: `Relayed { rows, server_err, masked, capped: bool }`; `relay_masked_rows(...) -> Result<(u64, bool, bool)>` (rows, server_err, capped). Audit: capped statements carry `reason: "row cap exceeded; upstream canceled"` (PG-parity string) with `rows` = the cap. Client ERR: code 1317, SQLSTATE `70100`, message `agent-shieldr: row cap (<max>) exceeded; upstream query canceled`.
 
 - [x] **Step 1: Write the failing tests**
 
@@ -914,7 +914,7 @@ initialize `#[cfg(test)] skip_side_kill: false` in `Session::new` (use a struct-
         let err = build_err(
             1317,
             "70100",
-            &format!("dbshield: row cap ({max}) exceeded; upstream query canceled"),
+            &format!("agent-shieldr: row cap ({max}) exceeded; upstream query canceled"),
         );
         self.client_w.write_payload(err_seq, &err).await?;
         Ok(())
@@ -1159,7 +1159,7 @@ async fn scenario_prepared_row_cap(server: Server) {
 async fn scenario_masked_and_capped(server: Server) {
     let env = start_env(server, |s| {
         s.max_rows = 50;
-        s.masks = dbshield::masking::MaskRule::parse_list("big.email:redact").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("big.email:redact").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -1214,7 +1214,7 @@ async fn scenario_kill_translation(server: Server) {
         format!("KILL {conn1_id}"),
     ] {
         let err = conn2.query_drop(sql.as_str()).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
 
     let events = read_audit(&env).await;
@@ -1297,10 +1297,10 @@ Insert after the "## MySQL engine (M4)" section:
   cap. Masked resultsets discard the overflowing row unrewritten — it never
   reaches the wire in any form.
 - **Side-connection failure is asymmetric by design.** The row-cap kill
-  fails closed (session teardown — a runaway query dbshield started
+  fails closed (session teardown — a runaway query agent-shieldr started
   streaming must never be left unattended); a client-initiated KILL QUERY
   failure answers ERR and keeps the session (the target query is the
-  client's own, and nothing dbshield owes an interruption to is running).
+  client's own, and nothing agent-shieldr owes an interruption to is running).
 - **Catalog-refresh failure now audits** (`protocol_violation`, reason
   `catalog refresh failed: …`) before the fail-closed teardown recorded in
   the M4 section.

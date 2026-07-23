@@ -4,9 +4,9 @@
 //! auth); MariaDB plaintext (mysql_native_password) — together they cover
 //! both auth paths.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::{audit, mysql};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::{audit, mysql};
 use mysql_async::prelude::*;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -30,10 +30,10 @@ struct TestEnv {
 /// `rustls`'s automatic per-process `CryptoProvider` detection panics when two
 /// backends are linked into one binary. In this test binary that happens
 /// because `testcontainers`' Docker client (via `bollard`) pulls in `ring`,
-/// while dbshield's own upstream TLS path uses `rustls`'s default
+/// while agent-shieldr's own upstream TLS path uses `rustls`'s default
 /// (`aws-lc-rs`) — both features end up enabled on the one `rustls` crate
 /// instance Cargo unifies for the test binary. Installing the default
-/// explicitly (once) resolves the ambiguity; production dbshield never links
+/// explicitly (once) resolves the ambiguity; production agent-shieldr never links
 /// testcontainers, so this is purely a test-harness concern.
 fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -202,7 +202,7 @@ async fn scenario_write_rejected_by_classifier(server: Server) {
         .query_drop("INSERT INTO users VALUES (3, 'evil@x.io')")
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
     // Session survives a rejection.
     let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
     assert_eq!(one, vec![1]);
@@ -247,7 +247,7 @@ async fn scenario_multi_statement_rejected(server: Server) {
         .query_drop("SELECT 1; DROP TABLE users")
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
     // Session survives a multi-statement rejection.
     let one: Vec<i64> = agent.query("SELECT 1").await.unwrap();
     assert_eq!(one, vec![1]);
@@ -270,7 +270,7 @@ async fn scenario_metadata_and_set_flow(server: Server) {
     agent.query_drop("SET NAMES utf8mb4").await.unwrap();
     agent.query_drop("SET autocommit = 1").await.unwrap();
     agent.query_drop("SET time_zone = '+00:00'").await.unwrap();
-    // …and the smuggling vectors are refused with a dbshield ERR.
+    // …and the smuggling vectors are refused with a agent-shieldr ERR.
     for sql in [
         "SET sql_mode = 'ANSI_QUOTES'",
         "SET GLOBAL max_connections = 100",
@@ -278,7 +278,7 @@ async fn scenario_metadata_and_set_flow(server: Server) {
         "SET SESSION transaction_read_only = OFF",
     ] {
         let err = agent.query_drop(sql).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
     agent.disconnect().await.unwrap();
 }
@@ -317,7 +317,7 @@ async fn scenario_deny_tables_follow_use(server: Server) {
         "EXPLAIN SELECT * FROM payments",
     ] {
         let err = agent.query_drop(sql).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
     // Switch database: the same unqualified name now refers to app2.payments,
     // which no rule covers.
@@ -329,7 +329,7 @@ async fn scenario_deny_tables_follow_use(server: Server) {
         .query_drop("SELECT * FROM app.payments")
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"));
+    assert!(err.to_string().contains("agent-shieldr"));
     agent.disconnect().await.unwrap();
 }
 
@@ -434,12 +434,12 @@ async fn scenario_prepared_statement_read_path(server: Server) {
         .unwrap();
     assert_eq!(rows, vec![(2, "b@x.io".to_string())]);
 
-    // A prepared write dies at COM_STMT_PREPARE with a dbshield error.
+    // A prepared write dies at COM_STMT_PREPARE with a agent-shieldr error.
     let err = agent
         .exec_drop("INSERT INTO users VALUES (?, ?)", (3, "evil@x.io"))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("dbshield"), "got: {err}");
+    assert!(err.to_string().contains("agent-shieldr"), "got: {err}");
 
     // …and provably never executed.
     let n: Vec<i64> = admin.query("SELECT COUNT(*) FROM users").await.unwrap();
@@ -470,7 +470,7 @@ async fn scenario_prepared_statement_read_path(server: Server) {
 
 async fn scenario_masking_text_protocol(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list(
+        s.masks = agent_shieldr::masking::MaskRule::parse_list(
             "users.email:redact,*.ssn:partial,users.id:hash",
         )
         .unwrap();
@@ -523,8 +523,8 @@ async fn scenario_masking_text_protocol(server: Server) {
 
 async fn scenario_masking_binary_protocol(server: Server) {
     let env = start_env(server, |s| {
-        s.masks =
-            dbshield::masking::MaskRule::parse_list("users.email:email,users.id:redact").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("users.email:email,users.id:redact")
+            .unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -567,7 +567,7 @@ async fn scenario_masking_binary_protocol(server: Server) {
 
 async fn scenario_masking_through_view_and_join(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list("users.email:redact").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("users.email:redact").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -608,7 +608,7 @@ async fn scenario_masking_through_view_and_join(server: Server) {
 
 async fn scenario_masking_wildcard_rule(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list("*.ssn:partial").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("*.ssn:partial").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -739,7 +739,7 @@ async fn scenario_prepared_row_cap(server: Server) {
 async fn scenario_masked_and_capped(server: Server) {
     let env = start_env(server, |s| {
         s.max_rows = 50;
-        s.masks = dbshield::masking::MaskRule::parse_list("big.email:redact").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("big.email:redact").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -815,9 +815,9 @@ async fn scenario_masked_and_capped(server: Server) {
 
 async fn scenario_check_preflight_succeeds(server: Server) {
     let env = start_env(server, |_| {}).await;
-    // `dbshield check` runs the same preflight snapshot against the upstream;
+    // `agent-shieldr check` runs the same preflight snapshot against the upstream;
     // drive it directly (the CLI wrapper is a thin println shell over this).
-    let cfg = dbshield::config::UpstreamConfig {
+    let cfg = agent_shieldr::config::UpstreamConfig {
         host: "127.0.0.1".into(),
         port: env.db_port,
         user: "root".into(),
@@ -825,14 +825,14 @@ async fn scenario_check_preflight_succeeds(server: Server) {
         database: "app".into(),
         auth_database: None,
         sslmode: match server {
-            Server::MySql => dbshield::config::SslMode::Require,
-            Server::MariaDb => dbshield::config::SslMode::Prefer,
+            Server::MySql => agent_shieldr::config::SslMode::Require,
+            Server::MariaDb => agent_shieldr::config::SslMode::Prefer,
         },
     };
-    let info = dbshield::mysql::proxy::preflight::snapshot(
+    let info = agent_shieldr::mysql::proxy::preflight::snapshot(
         &cfg,
         std::time::Duration::from_secs(15),
-        dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+        agent_shieldr::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
     )
     .await
     .expect("check preflight should succeed against a direct upstream");
@@ -871,7 +871,7 @@ async fn scenario_kill_translation(server: Server) {
         format!("KILL {conn1_id}"),
     ] {
         let err = conn2.query_drop(sql.as_str()).await.unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{sql}: {err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{sql}: {err}");
     }
 
     let events = read_audit(&env).await;

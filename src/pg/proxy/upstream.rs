@@ -3,7 +3,7 @@
 
 use super::{format_error_payload, read_cstr, read_untagged, BoxedStream, Frame, FrameReader};
 use crate::config::{SslMode, UpstreamConfig};
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use postgres_protocol::authentication;
@@ -42,7 +42,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
         [
             ("user", cfg.user.as_str()),
             ("database", cfg.database.as_str()),
-            ("application_name", "dbshield"),
+            ("application_name", "agent-shieldr"),
         ],
         &mut buf,
     )?;
@@ -54,7 +54,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
     loop {
         let frame = match reader.next_frame().await? {
             Some(f) => f,
-            None => bail!(DbShieldError::UpstreamProtocol(
+            None => bail!(AgentShieldrError::UpstreamProtocol(
                 "connection closed during authentication".into()
             )),
         };
@@ -62,7 +62,9 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             b'R' => {
                 let mut p = frame.payload.clone();
                 if p.remaining() < 4 {
-                    bail!(DbShieldError::UpstreamProtocol("short auth message".into()));
+                    bail!(AgentShieldrError::UpstreamProtocol(
+                        "short auth message".into()
+                    ));
                 }
                 let code = p.get_i32();
                 match code {
@@ -75,7 +77,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                     }
                     5 => {
                         if p.remaining() < 4 {
-                            bail!(DbShieldError::UpstreamProtocol("short md5 salt".into()));
+                            bail!(AgentShieldrError::UpstreamProtocol("short md5 salt".into()));
                         }
                         let mut salt = [0u8; 4];
                         p.copy_to_slice(&mut salt);
@@ -96,7 +98,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                             mechanisms.push(read_cstr(&mut p)?);
                         }
                         if !mechanisms.iter().any(|m| m == "SCRAM-SHA-256") {
-                            bail!(DbShieldError::UpstreamAuth(format!(
+                            bail!(AgentShieldrError::UpstreamAuth(format!(
                                 "server offers {mechanisms:?}, only SCRAM-SHA-256 is supported"
                             )));
                         }
@@ -112,10 +114,10 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                     }
                     11 => {
                         let s = scram.as_mut().ok_or_else(|| {
-                            DbShieldError::UpstreamProtocol("SASLContinue before SASL".into())
+                            AgentShieldrError::UpstreamProtocol("SASLContinue before SASL".into())
                         })?;
                         s.update(&frame.payload[4..])
-                            .map_err(|e| DbShieldError::UpstreamAuth(e.to_string()))?;
+                            .map_err(|e| AgentShieldrError::UpstreamAuth(e.to_string()))?;
                         let mut out = BytesMut::new();
                         frontend::sasl_response(s.message(), &mut out)?;
                         writer.write_all(&out).await?;
@@ -123,21 +125,21 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
                     }
                     12 => {
                         let s = scram.as_mut().ok_or_else(|| {
-                            DbShieldError::UpstreamProtocol("SASLFinal before SASL".into())
+                            AgentShieldrError::UpstreamProtocol("SASLFinal before SASL".into())
                         })?;
                         s.finish(&frame.payload[4..])
-                            .map_err(|e| DbShieldError::UpstreamAuth(e.to_string()))?;
+                            .map_err(|e| AgentShieldrError::UpstreamAuth(e.to_string()))?;
                     }
-                    other => bail!(DbShieldError::UpstreamAuth(format!(
+                    other => bail!(AgentShieldrError::UpstreamAuth(format!(
                         "unsupported authentication method {other}"
                     ))),
                 }
             }
-            b'E' => bail!(DbShieldError::UpstreamAuth(format_error_payload(
+            b'E' => bail!(AgentShieldrError::UpstreamAuth(format_error_payload(
                 &frame.payload
             ))),
             b'N' | b'S' => {} // NoticeResponse / ParameterStatus during startup
-            other => bail!(DbShieldError::UpstreamProtocol(format!(
+            other => bail!(AgentShieldrError::UpstreamProtocol(format!(
                 "unexpected message {:?} during authentication",
                 other as char
             ))),
@@ -151,7 +153,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
     loop {
         let frame = match reader.next_frame().await? {
             Some(f) => f,
-            None => bail!(DbShieldError::UpstreamProtocol(
+            None => bail!(AgentShieldrError::UpstreamProtocol(
                 "connection closed during startup".into()
             )),
         };
@@ -165,7 +167,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             b'K' => {
                 let mut p = frame.payload.clone();
                 if p.remaining() < 8 {
-                    bail!(DbShieldError::UpstreamProtocol(
+                    bail!(AgentShieldrError::UpstreamProtocol(
                         "short BackendKeyData".into()
                     ));
                 }
@@ -174,10 +176,10 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
             }
             b'Z' => break,
             b'N' => {}
-            b'E' => bail!(DbShieldError::UpstreamProtocol(format_error_payload(
+            b'E' => bail!(AgentShieldrError::UpstreamProtocol(format_error_payload(
                 &frame.payload
             ))),
-            other => bail!(DbShieldError::UpstreamProtocol(format!(
+            other => bail!(AgentShieldrError::UpstreamProtocol(format!(
                 "unexpected message {:?} during startup",
                 other as char
             ))),
@@ -195,7 +197,7 @@ pub async fn connect(cfg: &UpstreamConfig) -> Result<Upstream> {
 
 impl Upstream {
     /// Runs a simple-protocol query, returning text-format rows. Used only
-    /// for dbshield's own control statements (guard SETs, catalog snapshot),
+    /// for agent-shieldr's own control statements (guard SETs, catalog snapshot),
     /// never for agent traffic.
     pub async fn simple_query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let mut buf = BytesMut::new();
@@ -208,7 +210,7 @@ impl Upstream {
         loop {
             let frame = match self.reader.next_frame().await? {
                 Some(f) => f,
-                None => bail!(DbShieldError::UpstreamProtocol(
+                None => bail!(AgentShieldrError::UpstreamProtocol(
                     "connection closed during query".into()
                 )),
             };
@@ -235,7 +237,7 @@ impl Upstream {
             }
         }
         match error {
-            Some(e) => bail!(DbShieldError::UpstreamProtocol(format!(
+            Some(e) => bail!(AgentShieldrError::UpstreamProtocol(format!(
                 "control query failed: {e}"
             ))),
             None => Ok(rows),
@@ -265,7 +267,7 @@ impl Upstream {
             .and_then(|r| r.first())
             .and_then(|v| v.as_deref());
         if got != Some("on") {
-            bail!(DbShieldError::TransactionPooling(format!(
+            bail!(AgentShieldrError::TransactionPooling(format!(
                 "read-only guard did not persist (default_transaction_read_only = {:?}); \
                  transaction-mode pooling suspected. Use a direct connection or \
                  session-mode pooling — for Supabase, port 5432 instead of 6543.",
@@ -309,12 +311,12 @@ async fn open_stream(cfg: &UpstreamConfig) -> Result<BoxedStream> {
             if cfg.sslmode == SslMode::Prefer {
                 Ok(Box::new(tcp))
             } else {
-                bail!(DbShieldError::UpstreamProtocol(
+                bail!(AgentShieldrError::UpstreamProtocol(
                     "server refused TLS but sslmode requires it".into()
                 ))
             }
         }
-        other => bail!(DbShieldError::UpstreamProtocol(format!(
+        other => bail!(AgentShieldrError::UpstreamProtocol(format!(
             "unexpected SSLRequest response {other:#x}"
         ))),
     }
@@ -322,7 +324,7 @@ async fn open_stream(cfg: &UpstreamConfig) -> Result<BoxedStream> {
 
 /// Sends a CancelRequest to the upstream over a fresh connection using the
 /// upstream's real cancel key. Used both for client-initiated cancels and for
-/// dbshield's own row-cap cancels.
+/// agent-shieldr's own row-cap cancels.
 pub async fn send_cancel(cfg: &UpstreamConfig, pid: i32, key: i32) -> Result<()> {
     let mut stream = open_stream(cfg).await?;
     let mut buf = BytesMut::new();

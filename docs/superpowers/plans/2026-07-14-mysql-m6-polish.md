@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Close the MySQL/MariaDB parity project (M1→M6). Unify the audit vocabulary so `dbshield log` colorizes MySQL events, harden cross-session KILL ids, document the engine in README + ARCHITECTURE at parity with PostgreSQL, ship a MySQL demo, and gate the full three-database matrix in CI — leaving the engine shippable with no new capability surface.
+**Goal:** Close the MySQL/MariaDB parity project (M1→M6). Unify the audit vocabulary so `agent-shieldr log` colorizes MySQL events, harden cross-session KILL ids, document the engine in README + ARCHITECTURE at parity with PostgreSQL, ship a MySQL demo, and gate the full three-database matrix in CI — leaving the engine shippable with no new capability surface.
 
-**Architecture:** Almost entirely polish. Two small code changes: (1) the MySQL engine's audit `decision` strings move from present-tense (`"allow"/"reject"`) to the past-tense vocabulary the shared `audit/viewer.rs` and the PG engine already use (`"allowed"/"rewritten"/"rejected"`), and every MySQL reject path sets `decision`; a shared `degraded_to_null` suffix is reworded to be protocol-accurate in both engines. (2) The synthetic MySQL connection id handed to clients in HandshakeV10 becomes a random nonzero `u32` instead of a sequential counter, so a client cannot cancel another client's query by enumerating ids. Everything else is docs, a demo script, and CI config. `dbshield check`/`init` are **already** engine-aware (verified) — that work is test coverage + docs only.
+**Architecture:** Almost entirely polish. Two small code changes: (1) the MySQL engine's audit `decision` strings move from present-tense (`"allow"/"reject"`) to the past-tense vocabulary the shared `audit/viewer.rs` and the PG engine already use (`"allowed"/"rewritten"/"rejected"`), and every MySQL reject path sets `decision`; a shared `degraded_to_null` suffix is reworded to be protocol-accurate in both engines. (2) The synthetic MySQL connection id handed to clients in HandshakeV10 becomes a random nonzero `u32` instead of a sequential counter, so a client cannot cancel another client's query by enumerating ids. Everything else is docs, a demo script, and CI config. `agent-shieldr check`/`init` are **already** engine-aware (verified) — that work is test coverage + docs only.
 
 **Tech Stack:** Rust, tokio. No new dependencies (`rand` 0.8 already a dep; the flate2 `zlib-rs` pin for musl already in Cargo.toml).
 
@@ -12,8 +12,8 @@
 
 **Verified current-state facts** (checked against the codebase at merge-base `813b876`; trust these):
 
-- **`dbshield check` is already engine-aware** — `src/main.rs:148-244` has both `Engine::MySql` (dispatches to `mysql::proxy::preflight::snapshot`) and `Engine::Postgres` branches. `dbshield run` likewise (`main.rs:46-70`). No wiring needed; M6 adds test coverage + docs.
-- **`dbshield init`** (`main.rs:244-257`) writes the static `config::INIT_TEMPLATE` (`src/config.rs`), which is PostgreSQL-flavored. Engine-agnostic file write; M6 adds a MySQL example line to the template's comments.
+- **`agent-shieldr check` is already engine-aware** — `src/main.rs:148-244` has both `Engine::MySql` (dispatches to `mysql::proxy::preflight::snapshot`) and `Engine::Postgres` branches. `agent-shieldr run` likewise (`main.rs:46-70`). No wiring needed; M6 adds test coverage + docs.
+- **`agent-shieldr init`** (`main.rs:244-257`) writes the static `config::INIT_TEMPLATE` (`src/config.rs`), which is PostgreSQL-flavored. Engine-agnostic file write; M6 adds a MySQL example line to the template's comments.
 - **Audit vocabulary mismatch (confirmed):** `src/audit/viewer.rs:45-56` `format_event` colorizes `decision` values `"allowed"`→green, `"rewritten"`→yellow, `"rejected"`→red; anything else falls through to an event-name match (only `connect`/`disconnect`/`mask_summary` are special) then `other.normal()` (uncolored). The PG engine emits `"allowed"/"rewritten"/"rejected"` (`src/pg/proxy/session.rs:364,1005-1008,1079-1082,1149,1170,1228`). The MySQL engine emits `"allow"` (statement/prepare/execute/kill success: `src/mysql/proxy/session.rs:252,287,378,445,561,570,683`) and `"reject"` (`session.rs:345,523`), and several MySQL reject paths set no `decision` at all (`session.rs:231` non-UTF-8 init_db, `session.rs:293` `reject_command`, `session.rs:418` unknown KILL id, `session.rs:454` KILL side-conn failure, plus other `self.event("rejected")` sites). So all MySQL events render uncolored today.
 - **PG rewritten-vs-allowed rule** (`pg/proxy/session.rs:1005-1008`): `decision = if rewritten { "rewritten" } else { "allowed" }`. The MySQL statement/prepare paths set `ev.sql_forwarded = allowed.forward_sql.clone()` (may be `None`), so `forward_sql.is_some()` is the exact "was rewritten" signal (BEGIN→START TRANSACTION READ ONLY; layer-A LIMIT injection).
 - **`degraded_to_null` suffix** is the byte-identical string `" (degraded_to_null: non-text binary column)"` in both `src/mysql/proxy/session.rs:1079` and `src/pg/proxy/session.rs:1131`. No test asserts it (grep-verified). It is inaccurate on the text protocol (a degraded column is non-*string*, not necessarily "binary").
@@ -38,7 +38,7 @@
 
 ### Task 1: Unify the audit `decision` vocabulary + reject-decision + degraded wording
 
-Move the MySQL engine onto the shared past-tense `decision` vocabulary (`"allowed"`/`"rewritten"`/`"rejected"`) so `dbshield log` colorizes MySQL events identically to PG, ensure every MySQL reject path sets `decision`, and reword the shared `degraded_to_null` suffix to be protocol-accurate in both engines. `mask_summary`-on-teardown stays deferred (PG parity; documented in Task 7's DECISIONS entry).
+Move the MySQL engine onto the shared past-tense `decision` vocabulary (`"allowed"`/`"rewritten"`/`"rejected"`) so `agent-shieldr log` colorizes MySQL events identically to PG, ensure every MySQL reject path sets `decision`, and reword the shared `degraded_to_null` suffix to be protocol-accurate in both engines. `mask_summary`-on-teardown stays deferred (PG parity; documented in Task 7's DECISIONS entry).
 
 **Files:**
 - Modify: `src/mysql/proxy/session.rs` (all `decision` emit sites + the degraded suffix + unit-test assertions)
@@ -255,14 +255,14 @@ git commit -m "fix: randomize MySQL synthetic connection ids (cross-session KILL
 
 ### Task 3: `check`/`init` MySQL test coverage + init template example
 
-`dbshield check` is already engine-aware; this task pins the MySQL check path with an integration test and adds a MySQL example to the `init` template comments so the shipped scaffold documents both engines.
+`agent-shieldr check` is already engine-aware; this task pins the MySQL check path with an integration test and adds a MySQL example to the `init` template comments so the shipped scaffold documents both engines.
 
 **Files:**
-- Modify: `tests/integration_mysql.rs` (a `dbshield check` scenario)
+- Modify: `tests/integration_mysql.rs` (a `agent-shieldr check` scenario)
 - Modify: `src/config.rs` (`INIT_TEMPLATE` comment — add a MySQL example line; adjust the `init_template_parses` test if it asserts exact contents)
 
 **Interfaces:**
-- Consumes: `dbshield::mysql::proxy::preflight::snapshot` (already public), the `check`-equivalent preflight the CLI calls.
+- Consumes: `agent_shieldr::mysql::proxy::preflight::snapshot` (already public), the `check`-equivalent preflight the CLI calls.
 - Produces: test coverage; no product behavior change.
 
 - [x] **Step 1: Write the `check` integration scenario**
@@ -272,23 +272,23 @@ Add to `tests/integration_mysql.rs` (engine-parametrized, both images):
 ```rust
 async fn scenario_check_preflight_succeeds(server: Server) {
     let env = start_env(server, |_| {}).await;
-    // `dbshield check` runs the same preflight snapshot against the upstream;
+    // `agent-shieldr check` runs the same preflight snapshot against the upstream;
     // drive it directly (the CLI wrapper is a thin println shell over this).
-    let cfg = dbshield::config::UpstreamConfig {
+    let cfg = agent_shieldr::config::UpstreamConfig {
         host: "127.0.0.1".into(),
         port: env.db_port,
         user: "root".into(),
         password: "shield".into(),
         database: "app".into(),
         sslmode: match server {
-            Server::MySql => dbshield::config::SslMode::Require,
-            Server::MariaDb => dbshield::config::SslMode::Prefer,
+            Server::MySql => agent_shieldr::config::SslMode::Require,
+            Server::MariaDb => agent_shieldr::config::SslMode::Prefer,
         },
     };
-    let info = dbshield::mysql::proxy::preflight::snapshot(
+    let info = agent_shieldr::mysql::proxy::preflight::snapshot(
         &cfg,
         std::time::Duration::from_secs(15),
-        dbshield::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
+        agent_shieldr::mysql::proxy::preflight::DEFAULT_PROBE_ITERATIONS,
     )
     .await
     .expect("check preflight should succeed against a direct upstream");
@@ -356,11 +356,11 @@ Add a new `## MySQL / MariaDB` section (after the `## Supabase` section, before 
 ```markdown
 ## MySQL / MariaDB
 
-Point dbshield at a `mysql://` or `mariadb://` upstream and it serves the same
+Point agent-shieldr at a `mysql://` or `mariadb://` upstream and it serves the same
 read-only, masked, row-capped, audited view over the MySQL classic protocol:
 
 ```
-dbshield "mysql://user:pass@db.internal:3306/app?ssl-mode=REQUIRED" \
+agent-shieldr "mysql://user:pass@db.internal:3306/app?ssl-mode=REQUIRED" \
   --mask 'users.email:redact' --deny-table payments
 ```
 
@@ -395,7 +395,7 @@ TLS uses MySQL-convention `ssl-mode=` values (`DISABLED`, `PREFERRED`,
 plumbing as the PG engine (the stricter-than-libmysql hostname verification for
 `VERIFY_CA` is documented under Config).
 
-`dbshield check "mysql://…"` runs the MySQL preflight (connectivity, auth,
+`agent-shieldr check "mysql://…"` runs the MySQL preflight (connectivity, auth,
 guard verification, multiplexing-pooler probe) standalone.
 ```
 
@@ -462,11 +462,11 @@ engine-agnostic layers (`src/config.rs`, `src/audit/`, `src/masking.rs`,
   connection ids are random and nonzero).
 - **Preflight** (`mysql/proxy/preflight.rs`): connectivity, flavor/version
   detection, capability snapshot, session-persistence (multiplexing-pooler)
-  probe, view snapshot for masking. `dbshield check` runs it standalone.
+  probe, view snapshot for masking. `agent-shieldr check` runs it standalone.
 
 Audit events use the shared JSONL schema plus an `engine` field
 (`"mysql"`/`"mariadb"`) and the shared `decision` vocabulary
-(`allowed`/`rewritten`/`rejected`), so `dbshield log` renders both engines
+(`allowed`/`rewritten`/`rejected`), so `agent-shieldr log` renders both engines
 identically.
 ```
 
@@ -492,7 +492,7 @@ Add a MySQL demo mirroring the PG demo, and extend CI to pull the MySQL/MariaDB 
 
 - [x] **Step 1: Create the MySQL demo script**
 
-Create `scripts/demo-mysql.sh`, structurally mirroring `scripts/demo.sh` (read it first for the exact style/flow) but for MySQL: spin up `mysql:8.0`, seed a `users`/`payments` schema with sensitive data, start `dbshield` against `mysql://root:secret@127.0.0.1:<port>/app`, and drive a `mysql` CLI session showing a blocked write, a masked SELECT, a deny-listed table, and the audit tail. Use the same `set -euo pipefail`, `cleanup`/`trap`, and `DBSHIELD_BIN` conventions. Gate on `command -v mysql` (the MySQL CLI) instead of `psql`. Make it executable (`chmod +x`).
+Create `scripts/demo-mysql.sh`, structurally mirroring `scripts/demo.sh` (read it first for the exact style/flow) but for MySQL: spin up `mysql:8.0`, seed a `users`/`payments` schema with sensitive data, start `agent-shieldr` against `mysql://root:secret@127.0.0.1:<port>/app`, and drive a `mysql` CLI session showing a blocked write, a masked SELECT, a deny-listed table, and the audit tail. Use the same `set -euo pipefail`, `cleanup`/`trap`, and `AGENT_SHIELDR_BIN` conventions. Gate on `command -v mysql` (the MySQL CLI) instead of `psql`. Make it executable (`chmod +x`).
 
 The script's exact commands mirror `demo.sh`'s postgres flow; key differences: `docker run ... -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=app -p <port>:3306 mysql:8.0`, wait via `mysqladmin ping`, seed with `docker exec ... mysql -uroot -psecret app -e "..."`, and connect the demo client with `mysql -h 127.0.0.1 -P <proxy_port> -u agent app`.
 
@@ -534,7 +534,7 @@ In `.github/workflows/ci.yml`, in the `test` job:
 The `build-musl` job already builds the whole crate (MySQL included) and the `flate2`/`zlib-rs` pin exists precisely so `mysql_common` builds without a C toolchain. Confirm locally if the target is installed:
 
 Run: `just build-musl`
-Expected: a static binary at `target/x86_64-unknown-linux-musl/release/dbshield`. If the musl target/toolchain isn't available in this environment, note that in the report — CI's `build-musl` job covers it — and do not block on it.
+Expected: a static binary at `target/x86_64-unknown-linux-musl/release/agent-shieldr`. If the musl target/toolchain isn't available in this environment, note that in the report — CI's `build-musl` job covers it — and do not block on it.
 
 - [x] **Step 5: Commit**
 
@@ -565,7 +565,7 @@ Insert after the existing "## MySQL engine (M5)" section (before "## Roadmap: ne
 - **Audit vocabulary is unified across engines.** The MySQL engine now emits
   `decision` values `allowed`/`rewritten`/`rejected` (past tense), matching the
   PostgreSQL engine and the shared `audit/viewer.rs` colorizer — previously it
-  emitted `allow`/`reject`, which rendered uncolored in `dbshield log`. Every
+  emitted `allow`/`reject`, which rendered uncolored in `agent-shieldr log`. Every
   MySQL reject path (including protocol-command rejects and the two client-KILL
   reject paths) sets `decision = "rejected"`. Statements with a `forward_sql`
   rewrite (BEGIN→START TRANSACTION READ ONLY; layer-A LIMIT injection) report
@@ -589,7 +589,7 @@ Insert after the existing "## MySQL engine (M5)" section (before "## Roadmap: ne
   same-trust query cancel, no worse than the guessable-id behavior it replaces.
   `KILL` remains confined to `KILL QUERY` of proxy-issued ids (never
   `KILL CONNECTION`, never a raw upstream thread id).
-- **`dbshield check`/`init` were already engine-aware** (since the earlier
+- **`agent-shieldr check`/`init` were already engine-aware** (since the earlier
   milestones' `main.rs` dispatch); M6 added MySQL `check`-preflight test
   coverage and a `mysql://` example in the `init` template. No wiring change.
 - **CI runs the full three-database matrix** (`postgres:16-alpine` +

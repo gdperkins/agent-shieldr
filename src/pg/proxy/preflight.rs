@@ -1,6 +1,6 @@
 //! Upstream pooler preflight: refuse transaction-mode pooling before serving.
 //!
-//! dbshield's layer-2 read-only guard is a session-level `SET`; behind a
+//! agent-shieldr's layer-2 read-only guard is a session-level `SET`; behind a
 //! transaction-mode pooler (Supavisor, PgBouncer) each transaction may run on
 //! a different backend and the guard silently stops persisting. Three
 //! fail-closed layers:
@@ -12,7 +12,7 @@
 //!   3. `Upstream::verify_guards` — per-session read-back (client_side.rs).
 
 use crate::config::UpstreamConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
@@ -156,8 +156,8 @@ fn parse_sample(rows: &[Vec<Option<String>>]) -> Option<ProbeSample> {
 /// Heuristic, then probe. `Err` means: refuse to serve this upstream.
 pub async fn ensure_session_safe(cfg: &UpstreamConfig, iterations: usize) -> Result<()> {
     let refusal = |reason: String| {
-        DbShieldError::TransactionPooling(format!(
-            "transaction-mode pooling detected ({reason}): dbshield's read-only guard \
+        AgentShieldrError::TransactionPooling(format!(
+            "transaction-mode pooling detected ({reason}): agent-shieldr's read-only guard \
              cannot be enforced. Use a direct connection or session-mode pooling — \
              for Supabase, port 5432 instead of 6543."
         ))

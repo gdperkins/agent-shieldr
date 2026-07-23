@@ -1,9 +1,9 @@
 //! Classifier unit tests: every ALLOW/REJECT rule from PRD §8 plus the §13
 //! security-invariant matrix items that don't need a live database.
 
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::pg::masking::MaskRule;
-use dbshield::pg::policy::{Outcome, PolicyEngine};
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::pg::masking::MaskRule;
+use agent_shieldr::pg::policy::{Outcome, PolicyEngine};
 
 fn settings() -> Settings {
     Settings {

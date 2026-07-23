@@ -1,4 +1,4 @@
-# dbshield
+# agent-shieldr
 
 A single-binary read-only **PostgreSQL, MySQL/MariaDB, MongoDB, and Redis**
 proxy for AI coding agents. Point it at your real database and hand the agent
@@ -9,10 +9,10 @@ capped, and every statement the agent attempts is written to a structured
 audit log.
 
 ```
-agent ──postgres wire, plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real PostgreSQL
-agent ──mysql wire,    plaintext, 127.0.0.1──▶ dbshield ──TLS, caching_sha2──▶ your real MySQL/MariaDB
-agent ──mongodb wire,  plaintext, 127.0.0.1──▶ dbshield ──TLS, SCRAM─────────▶ your real MongoDB
-agent ──RESP2,         plaintext, 127.0.0.1──▶ dbshield ──TLS, AUTH──────────▶ your real Redis
+agent ──postgres wire, plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, SCRAM─────────▶ your real PostgreSQL
+agent ──mysql wire,    plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, caching_sha2──▶ your real MySQL/MariaDB
+agent ──mongodb wire,  plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, SCRAM─────────▶ your real MongoDB
+agent ──RESP2,         plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, AUTH──────────▶ your real Redis
 ```
 
 The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
@@ -34,14 +34,14 @@ accounts, **no telemetry, ever**.
 ```sh
 cargo build --release
 
-# Point dbshield at your real database:
-dbshield "postgres://user:pass@db.internal:5432/app?sslmode=require" \
+# Point agent-shieldr at your real database:
+agent-shieldr "postgres://user:pass@db.internal:5432/app?sslmode=require" \
   --mask "users.email:email,*.ssn:partial" \
   --deny-table payments \
   --max-rows 1000
 ```
 
-dbshield prints the connection string to give your agent:
+agent-shieldr prints the connection string to give your agent:
 
 ```
   postgres://agent@127.0.0.1:6432/app
@@ -50,9 +50,9 @@ dbshield prints the connection string to give your agent:
 That's it. The agent connects to `127.0.0.1:6432` with no password (trust auth,
 loopback only) and gets a read-only, masked, audited view of your database.
 
-dbshield validates the upstream at startup (connectivity + a pooler preflight)
+agent-shieldr validates the upstream at startup (connectivity + a pooler preflight)
 and exits non-zero if it is unreachable or is a transaction-mode pooler. If the
-database may start after the proxy (docker-compose, Kubernetes), pair dbshield
+database may start after the proxy (docker-compose, Kubernetes), pair agent-shieldr
 with a process-manager restart policy.
 
 Try the whole thing end to end (needs Docker + `psql`):
@@ -66,7 +66,7 @@ Try the whole thing end to end (needs Docker + `psql`):
 
 ## Using it — connect your agent
 
-`dbshield` prints an `agent@…` connection string with **no password**. Point
+`agent-shieldr` prints an `agent@…` connection string with **no password**. Point
 any client or driver at it exactly as you would the real database: reads pass
 through (masked and row-capped), writes are rejected. One example per engine —
 the reads succeed, the writes come back as errors.
@@ -103,10 +103,10 @@ mongosh "mongodb://127.0.0.1:6432/app?directConnection=true"
 ```js
 db.users.find().limit(5)                                          // ✅
 db.users.aggregate([{ $group: { _id: null, n: { $sum: 1 } } }])  // ✅
-db.users.insertOne({ email: "x@example.com" })                   // ❌ dbshield: command "insert" is not permitted
+db.users.insertOne({ email: "x@example.com" })                   // ❌ agent-shieldr: command "insert" is not permitted
 ```
 
-**Redis** — `redis-cli`, or any client (dbshield speaks RESP2; a client's
+**Redis** — `redis-cli`, or any client (agent-shieldr speaks RESP2; a client's
 `HELLO 3` is answered `-NOPROTO` and every mainstream client falls back
 transparently):
 
@@ -116,15 +116,15 @@ redis-cli -h 127.0.0.1 -p 6432
 ```
 HGETALL user:1000          # ✅ (email masked if a --mask rule matches)
 SCAN 0                     # ✅ (deny-listed keys filtered out)
-SET user:1000 x            # ❌ NOPERM dbshield: command 'set' is not allowed (read-only proxy)
-KEYS *                     # ❌ NOPERM dbshield: KEYS scans and returns the entire keyspace; use SCAN instead
+SET user:1000 x            # ❌ NOPERM agent-shieldr: command 'set' is not allowed (read-only proxy)
+KEYS *                     # ❌ NOPERM agent-shieldr: KEYS scans and returns the entire keyspace; use SCAN instead
 ```
 
 Every attempt above — allowed or rejected — is written to the audit log.
 Follow it live:
 
 ```sh
-dbshield log --tail
+agent-shieldr log --tail
 ```
 
 ## What it enforces
@@ -139,7 +139,7 @@ layer has a gap:
 2. **Session guard**: `SET default_transaction_read_only = on` on the upstream
    connection. Catches anything the classifier forwards — e.g. a
    side-effectful user function the blocklist doesn't know about.
-3. **Optional restricted upstream role**: point `dbshield` at a role that only
+3. **Optional restricted upstream role**: point `agent-shieldr` at a role that only
    has `SELECT` for defense in depth (your call, not required).
 
 **Column masking**, applied to result rows on the wire. Origin columns are
@@ -155,7 +155,7 @@ query if the cap is exceeded anyway (cursor `FETCH` loops, parameterized
 
 **Complete audit log** — append-only JSONL, one row per statement (allowed,
 rewritten, or rejected), written off the data path. View it with
-`dbshield log --tail`.
+`agent-shieldr log --tail`.
 
 Both the **simple** and **extended** (Parse/Bind/Execute) protocols are
 enforced — there is no prepared-statement bypass, and pipelined batches keep
@@ -164,11 +164,11 @@ correct error semantics.
 ## CLI
 
 ```
-dbshield <UPSTREAM_URL> [flags]     # start the proxy (default subcommand)
-dbshield run --profile prod         # start from a named profile in the config
-dbshield log [--tail] [--file P]    # pretty-print / follow the audit log
-dbshield check <UPSTREAM_URL>       # connectivity + catalog snapshot test
-dbshield init                       # write a commented dbshield.toml template
+agent-shieldr <UPSTREAM_URL> [flags]     # start the proxy (default subcommand)
+agent-shieldr run --profile prod         # start from a named profile in the config
+agent-shieldr log [--tail] [--file P]    # pretty-print / follow the audit log
+agent-shieldr check <UPSTREAM_URL>       # connectivity + catalog snapshot test
+agent-shieldr init                       # write a commented agent-shieldr.toml template
 ```
 
 Key `run` flags:
@@ -180,13 +180,13 @@ Key `run` flags:
 | `--deny-table <name>[,…]` | — | Reject any statement referencing the relation (any alias/join/subquery/CTE). Repeatable. Redis: raw key globs, e.g. `'secret:*'` — see [Redis](#redis). |
 | `--max-rows <n>` | `1000` | Row cap per statement. |
 | `--timeout <dur>` | `15s` | Upstream `statement_timeout`. |
-| `--audit <path>` | `./dbshield-YYYY-MM-DD.jsonl` | Audit log location. |
+| `--audit <path>` | `./agent-shieldr-YYYY-MM-DD.jsonl` | Audit log location. |
 | `--allow-copy-to` | off | Permit `COPY … TO STDOUT` (inner query still classified, rows capped). Blocked while masking is configured. |
-| `--config <path>` | `./dbshield.toml`, then `~/.config/dbshield/config.toml` | Config file. |
+| `--config <path>` | `./agent-shieldr.toml`, then `~/.config/agent-shieldr/config.toml` | Config file. |
 
 ### Config file
 
-`dbshield init` writes a template. CLI flags override profile values, and
+`agent-shieldr init` writes a template. CLI flags override profile values, and
 `${ENV_VAR}` interpolation works in `upstream` so credentials stay in the
 environment:
 
@@ -208,7 +208,7 @@ strategy = "partial"
 ```
 
 ```sh
-DB_PASSWORD=… dbshield run --profile prod
+DB_PASSWORD=… agent-shieldr run --profile prod
 ```
 
 ## Masking strategies
@@ -232,19 +232,19 @@ degradation. See `DECISIONS.md`.
 
 ## Supabase
 
-dbshield works against Supabase over its **session-mode pooler** (or a direct
+agent-shieldr works against Supabase over its **session-mode pooler** (or a direct
 connection). Use the session pooler URL — port **5432**, not 6543:
 
 ```
-dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+agent-shieldr "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
 ```
 
 - Username is `postgres.<project-ref>` (Supabase's pooled format); TLS is
   required (`sslmode=require`, or `verify-full` for certificate pinning).
-- **Port 6543 (transaction-mode pooling) is refused at startup.** dbshield's
+- **Port 6543 (transaction-mode pooling) is refused at startup.** agent-shieldr's
   second read-only layer is a session-level `SET`; behind a transaction-mode
   pooler each transaction can run on a different backend and that layer
-  silently stops applying. dbshield detects this (a Supabase endpoint
+  silently stops applying. agent-shieldr detects this (a Supabase endpoint
   heuristic plus a behavioral probe that also catches self-hosted PgBouncer
   in transaction mode) and exits rather than serve with degraded enforcement.
 - Direct connections (`db.<project-ref>.supabase.co:5432`) also work but are
@@ -252,16 +252,16 @@ dbshield "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler
 - Preflight a URL without starting the proxy:
 
 ```
-dbshield check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
+agent-shieldr check "postgres://postgres.<project-ref>:${DB_PASSWORD}@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
 ```
 
 ## MySQL / MariaDB
 
-Point dbshield at a `mysql://` or `mariadb://` upstream and it serves the same
+Point agent-shieldr at a `mysql://` or `mariadb://` upstream and it serves the same
 read-only, masked, row-capped, audited view over the MySQL classic protocol:
 
 ```
-dbshield "mysql://user:pass@db.internal:3306/app?ssl-mode=REQUIRED" \
+agent-shieldr "mysql://user:pass@db.internal:3306/app?ssl-mode=REQUIRED" \
   --mask 'users.email:redact' --deny-table payments
 ```
 
@@ -297,16 +297,16 @@ plumbing as the PG engine. As on the PG path, `VERIFY_CA` also verifies the
 hostname and fails closed on a mismatch — stricter than libmysql, which checks
 it only for `VERIFY_IDENTITY` (see `DECISIONS.md`).
 
-`dbshield check "mysql://…"` runs the MySQL preflight (connectivity, auth,
+`agent-shieldr check "mysql://…"` runs the MySQL preflight (connectivity, auth,
 guard verification, multiplexing-pooler probe) standalone.
 
 ## MongoDB
 
-Point dbshield at a `mongodb://` upstream and it serves a read-only, audited
+Point agent-shieldr at a `mongodb://` upstream and it serves a read-only, audited
 view over the MongoDB wire protocol (`OP_MSG`):
 
 ```
-dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" \
+agent-shieldr "mongodb://user:pass@db.internal:27017/app?tls=true" \
   --mask "users.email:redact" --deny-table payments
 ```
 
@@ -328,7 +328,7 @@ startup — 8.0 is also tested). Three independent layers apply:
    `$function`/`$accumulator`, rejected at any nesting depth) and
    tailable/awaitData cursors.
 2. **Mandatory privilege-verified upstream user** — unlike the PG/MySQL
-   "optional restricted role" pattern, dbshield refuses to start unless the
+   "optional restricted role" pattern, agent-shieldr refuses to start unless the
    configured upstream user's roles resolve to read-only actions (an
    allowlist of action names; an unrecognized action name fails closed).
 3. **Deny-collections** — `--deny-table` rejects a denied collection as a
@@ -394,35 +394,35 @@ uncapped one: caps and field masking compose. The cap counts result
 instead by MongoDB's 16 MB document limit.
 
 ```sh
-dbshield "mongodb://user:pass@db.internal:27017/app?tls=true" --max-rows 500
+agent-shieldr "mongodb://user:pass@db.internal:27017/app?tls=true" --max-rows 500
 ```
 
-Auth is SCRAM-SHA-256/SHA-1, same as the driver. `dbshield check
+Auth is SCRAM-SHA-256/SHA-1, same as the driver. `agent-shieldr check
 "mongodb://…"` runs the MongoDB preflight (connectivity, auth, privilege
 verification) standalone. Audit uses the shared JSONL schema with
 `engine: "mongodb"` and the unified `allowed`/`rewritten`/`rejected`
-decisions — a command whose forwarded *request* dbshield rewrote (maxTimeMS
+decisions — a command whose forwarded *request* agent-shieldr rewrote (maxTimeMS
 clamping, `limit`/`$limit` injection) is recorded `rewritten`, matching the
 PG/MySQL engines; a reply-side row-cap truncation or field masking is reported
-via the event's `reason`/`rows`/`masked` fields instead, so `dbshield log`
+via the event's `reason`/`rows`/`masked` fields instead, so `agent-shieldr log`
 reads identically across all engines.
 
 ## Redis
 
-Point dbshield at a `redis://` (or `rediss://` for TLS) upstream and it serves
+Point agent-shieldr at a `redis://` (or `rediss://` for TLS) upstream and it serves
 a read-only, masked, capped, audited view over the Redis protocol (RESP2):
 
 ```
-dbshield "redis://shield_ro:${DB_PASSWORD}@db.internal:6379/0" \
+agent-shieldr "redis://shield_ro:${DB_PASSWORD}@db.internal:6379/0" \
   --mask 'user:*.email:email' --deny-table 'secret:*'
 ```
 
 Supported servers: **Redis 7 and 8** (both tested), **standalone only** — a
 cluster-enabled upstream is refused at startup (MOVED/ASK redirects can never
-reach a client through dbshield) and Sentinel discovery is out of scope;
+reach a client through agent-shieldr) and Sentinel discovery is out of scope;
 replica upstreams are fine (reads are valid there). Valkey, KeyDB,
 ElastiCache, and Upstash speak the same protocol and are expected to work but
-are untested and unpromised. dbshield speaks **RESP2 on both sides**: a
+are untested and unpromised. agent-shieldr speaks **RESP2 on both sides**: a
 client's `HELLO 3` is answered `-NOPROTO`, the standard downgrade every
 mainstream client follows transparently. Three independent layers apply:
 
@@ -441,7 +441,7 @@ mainstream client follows transparently. Three independent layers apply:
    (read-shaped writes), `TOUCH` (mutates access clocks), and all
    admin/introspection (`CONFIG`/`ACL`/`OBJECT`/`DEBUG`/`MONITOR`/…).
 2. **Mandatory verified read-only ACL user** — like MongoDB's privilege
-   preflight (and unlike the PG/MySQL optional-role pattern), dbshield
+   preflight (and unlike the PG/MySQL optional-role pattern), agent-shieldr
    refuses to start unless the upstream user is verified read-only. Redis
    has no privilege introspection a restricted user may run, so the check is
    *behavioral*: admin probes (`ACL GETUSER`, `CONFIG GET`) must **fail**,
@@ -493,7 +493,7 @@ over-cap elements are read and discarded by the proxy to stay frame-synced
 The client side is trust-on-loopback like every engine: a client `AUTH` is
 answered `+OK` without being checked or relayed, and `HELLO`/`RESET`/`QUIT`
 are also answered by the proxy directly — these connection-level verbs are
-not audited (every classified command, allowed or refused, is). `dbshield
+not audited (every classified command, allowed or refused, is). `agent-shieldr
 check "redis://…"` runs the Redis preflight (connectivity, auth, cluster
 refusal, behavioral read-only verification) standalone. Audit uses the
 shared JSONL schema with `engine: "redis"`: relayed commands log
@@ -504,25 +504,25 @@ cap" event.
 ## HTTP secret broker
 
 Give an agent the ability to *call* a third-party API without handing it the
-API key. dbshield holds each key in *its own* environment and injects it at
+API key. agent-shieldr holds each key in *its own* environment and injects it at
 egress; the agent points its SDK at a loopback URL.
 
 ```
-agent tool ──http, 127.0.0.1:7070/openai──▶ dbshield broker ──TLS, +Authorization──▶ api.openai.com
+agent tool ──http, 127.0.0.1:7070/openai──▶ agent-shieldr broker ──TLS, +Authorization──▶ api.openai.com
 ```
 
 The broker runs three ways:
 
 ```sh
-OPENAI_KEY=sk-… dbshield broker                        # standalone (needs a [broker] section)
-OPENAI_KEY=sk-… dbshield "postgres://…"                 # co-launched with a DB proxy, same config
-OPENAI_KEY=sk-… dbshield run --profile prod             # co-launched via a named profile's [broker]
+OPENAI_KEY=sk-… agent-shieldr broker                        # standalone (needs a [broker] section)
+OPENAI_KEY=sk-… agent-shieldr "postgres://…"                 # co-launched with a DB proxy, same config
+OPENAI_KEY=sk-… agent-shieldr run --profile prod             # co-launched via a named profile's [broker]
 ```
 
-The DB proxy and `dbshield broker` both resolve `[broker]` from the same
-`dbshield.toml` (top-level, or nested under the active `[profiles.<name>]`);
-whenever a `[broker]` section is present, `dbshield <UPSTREAM_URL>` and
-`dbshield run --profile …` bring it up alongside the DB proxy and shut it down
+The DB proxy and `agent-shieldr broker` both resolve `[broker]` from the same
+`agent-shieldr.toml` (top-level, or nested under the active `[profiles.<name>]`);
+whenever a `[broker]` section is present, `agent-shieldr <UPSTREAM_URL>` and
+`agent-shieldr run --profile …` bring it up alongside the DB proxy and shut it down
 together. `--broker-listen` overrides the listen address on any of the three
 forms.
 
@@ -537,9 +537,9 @@ secret = "${OPENAI_KEY}"          # default header: Authorization: Bearer {secre
 ```
 
 ```sh
-dbshield broker add openai https://api.openai.com   # write the (non-secret) block for you
-dbshield broker list                                # shows OPENAI_KEY: set/unset, never the value
-dbshield broker rm openai                           # remove the block
+agent-shieldr broker add openai https://api.openai.com   # write the (non-secret) block for you
+agent-shieldr broker list                                # shows OPENAI_KEY: set/unset, never the value
+agent-shieldr broker rm openai                           # remove the block
 ```
 
 The agent sets `OPENAI_BASE_URL=http://127.0.0.1:7070/openai` and calls it
@@ -549,7 +549,7 @@ injected, any client-supplied `Authorization` (or the injected header itself)
 stripped, and the request/response bodies streamed through unbuffered. An
 unconfigured upstream name (e.g. `/stripe/…`) gets a `404` without ever
 leaving the machine. Secrets are **env-only**: the `secret` field must be a
-single whole `${ENV_VAR}` reference — dbshield never writes a secret to disk
+single whole `${ENV_VAR}` reference — agent-shieldr never writes a secret to disk
 and never takes one as a CLI argument, and a literal or partially-templated
 `secret` value is rejected at startup.
 
@@ -561,8 +561,8 @@ allowlist, so an agent can call the API freely — including, on some services,
 endpoints that mint or echo a new key — and response bodies are not redacted.
 The one deny-by-default point is routing: an upstream name not in
 `[[broker.upstream]]` is refused. Run the agent in a **separate environment**
-from dbshield: a child process inherits its parent's environment, where the
-real secrets live, so co-locating the agent process with dbshield's own env
+from agent-shieldr: a child process inherits its parent's environment, where the
+real secrets live, so co-locating the agent process with agent-shieldr's own env
 defeats the point.
 
 ## Development
@@ -596,7 +596,7 @@ cancel.
 ## Limitations (v1)
 
 - PostgreSQL, MySQL/MariaDB, MongoDB, and Redis are all supported. The MySQL X
-  Protocol (`mysqlx`, port 33060) is out of scope — dbshield speaks the
+  Protocol (`mysqlx`, port 33060) is out of scope — agent-shieldr speaks the
   classic protocol only — and `caching_sha2_password` *full* authentication
   requires TLS (fast-path cached auth works on any channel).
 - Read-only only — no write approval workflow.

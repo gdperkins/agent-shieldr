@@ -121,7 +121,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     })?;
     if cluster_enabled {
         bail!(
-            "Redis Cluster upstreams are not supported (standalone only). Point dbshield at a \
+            "Redis Cluster upstreams are not supported (standalone only). Point agent-shieldr at a \
              standalone (or standalone-replica) instance. Configure a properly restricted \
              read-only user:\n  {READ_ONLY_ACL_RECIPE}"
         );
@@ -129,7 +129,10 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     let role = role.unwrap_or_else(|| "master".to_string());
 
     // Step 3: a random probe key nobody else could be relying on.
-    let key = format!("dbshield:probe:{}", hex::encode(rand::random::<[u8; 16]>()));
+    let key = format!(
+        "agent-shieldr:probe:{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    );
 
     // Step 4: ACL GETUSER <user> must fail (success = admin reach = bail).
     let acl_reply = timed_command(
@@ -142,7 +145,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     if !admin_probe_ok(&acl_reply) {
         bail!(
             "upstream user holds admin privileges (ACL GETUSER succeeded instead of being \
-             denied) — dbshield requires a behaviorally-verified read-only user. Configure one:\n  \
+             denied) — agent-shieldr requires a behaviorally-verified read-only user. Configure one:\n  \
              {READ_ONLY_ACL_RECIPE}"
         );
     }
@@ -158,7 +161,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     if !admin_probe_ok(&config_reply) {
         bail!(
             "upstream user holds admin privileges (CONFIG GET succeeded instead of being \
-             denied) — dbshield requires a behaviorally-verified read-only user. Configure one:\n  \
+             denied) — agent-shieldr requires a behaviorally-verified read-only user. Configure one:\n  \
              {READ_ONLY_ACL_RECIPE}"
         );
     }
@@ -167,7 +170,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     let del_reply = timed_command(&mut conn, timeout, "DEL", &[b"DEL", key.as_bytes()]).await?;
     if !write_probe_ok(&del_reply) {
         bail!(
-            "upstream user can write (DEL was not denied) — dbshield requires a behaviorally- \
+            "upstream user can write (DEL was not denied) — agent-shieldr requires a behaviorally- \
              verified read-only user. Configure one:\n  {READ_ONLY_ACL_RECIPE}"
         );
     }
@@ -182,7 +185,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
     .await?;
     if !write_probe_ok(&expire_reply) {
         bail!(
-            "upstream user can write (EXPIRE was not denied) — dbshield requires a behaviorally- \
+            "upstream user can write (EXPIRE was not denied) — agent-shieldr requires a behaviorally- \
              verified read-only user. Configure one:\n  {READ_ONLY_ACL_RECIPE}"
         );
     }
@@ -194,7 +197,7 @@ pub async fn snapshot(cfg: &UpstreamConfig, timeout: Duration) -> Result<ServerS
         wire::RespValue::NullBulk | wire::RespValue::Bulk(_) => {}
         other => bail!(
             "upstream user cannot read (GET returned {other:?} instead of a bulk reply) — \
-             dbshield requires a behaviorally-verified read-only user. Configure one:\n  \
+             agent-shieldr requires a behaviorally-verified read-only user. Configure one:\n  \
              {READ_ONLY_ACL_RECIPE}"
         ),
     }

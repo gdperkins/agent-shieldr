@@ -5,7 +5,7 @@ Status: approved (brainstorm complete, pending implementation plan)
 
 ## Summary
 
-Add a Redis engine to dbshield as the fourth engine, with full feature parity
+Add a Redis engine to agent-shieldr as the fourth engine, with full feature parity
 to the PostgreSQL, MySQL, and MongoDB engines: command-allowlist
 classification, verified read-only enforcement, deny-keys, masking, two-layer
 result caps, and the same audit log — behind the same CLI and config. One
@@ -28,7 +28,7 @@ per-engine under `src/redis/`.
 This **reverses the 2026-07-14 roadmap survey's deprioritization of Redis**
 ("native ACLs already solve read-only; proxy adds little beyond audit").
 Rationale for the reversal, to be recorded in DECISIONS.md: ACLs solve
-read-only but not deny-keys, masking, row caps, or audit, and dbshield's pitch
+read-only but not deny-keys, masking, row caps, or audit, and agent-shieldr's pitch
 is one uniform read-only tool an agent can be pointed at any of the four
 databases. The ACL observation survives in the design: a `+@read`-style ACL
 user is *required* and *verified* as layer 2.
@@ -41,7 +41,7 @@ user is *required* and *verified* as layer 2.
    masks), per explicit user choice over a deny-keys-only v1.
 2. **Topology: standalone only.** Preflight refuses a cluster-enabled
    upstream (`INFO` `cluster_enabled:1`) — MOVED/ASK redirects can never
-   reach a client through dbshield. Sentinel discovery is out of scope.
+   reach a client through agent-shieldr. Sentinel discovery is out of scope.
    Replica upstreams are allowed (reads are valid there; `role` is reported
    honestly in the proxy-built `HELLO` reply).
 3. **Read-only layer 2 is a mandatory, startup-verified read-only ACL user —
@@ -106,7 +106,7 @@ user is *required* and *verified* as layer 2.
   replies (`SCAN` family filtering — the `listCollections` analog).
 - Two-layer caps: request-side clamps where the protocol allows (Layer A) and
   reply-side truncation with cross-batch `SCAN` accounting (Layer B).
-- Same CLI, config file, profiles, audit JSONL, and `dbshield check`/`init`
+- Same CLI, config file, profiles, audit JSONL, and `agent-shieldr check`/`init`
   behavior as the other engines; broker co-launch unaffected.
 
 ## Non-goals
@@ -180,7 +180,7 @@ if the upstream reply doesn't complete in time, the session fails closed
 ### Classifier (layer 1)
 
 Command-name allowlist; unknown or unlisted commands are refused with
-`-NOPERM dbshield: command not allowed` (the error class SDKs already handle
+`-NOPERM agent-shieldr: command not allowed` (the error class SDKs already handle
 as a normal ACL denial) and audited. Allowed surface:
 
 - **Strings/keys**: `GET`, `MGET`, `STRLEN`, `GETRANGE`, `EXISTS`, `TYPE`,
@@ -275,7 +275,7 @@ name). `reply.rs` applies them:
 Per-command JSONL events with `engine:"redis"`: command name, db index,
 key(s) (capped list), decision (allowed / denied+reason), logical rows
 returned, cap-truncation flag, mask tallies. Connect/disconnect events as in
-`client_side.rs` today. `dbshield log` renders them with no changes beyond
+`client_side.rs` today. `agent-shieldr log` renders them with no changes beyond
 the engine tag.
 
 ## Dependencies (to be justified in DECISIONS.md)

@@ -1,4 +1,4 @@
-# dbshield — agent guide
+# agent-shieldr — agent guide
 
 Read-only PostgreSQL wire-protocol proxy for AI agents. Rust, tokio, single binary.
 The authoritative spec is the PRD (see README + DECISIONS.md for deltas). Build
@@ -120,11 +120,11 @@ Engine-agnostic layers stay at the crate root: `src/net.rs` shared TLS
 connector + stream types; `src/masking.rs` mask strategies (all engines) + the
 `table.column` rule form (PG/MySQL/Mongo; Redis rules live in
 `src/redis/masks.rs`); `src/rules.rs` deny-table rules; `src/audit/`
-JSONL writer + `dbshield log` viewer; `src/config.rs` TOML + flags + profiles +
+JSONL writer + `agent-shieldr log` viewer; `src/config.rs` TOML + flags + profiles +
 engine detection. `src/broker/` HTTP secret broker (hyper reverse proxy):
 `config.rs` env-only secret resolution + upstream validation, `router.rs`
 name→upstream match + header injection/hygiene, `body.rs` metered streaming
 body, `serve.rs` hyper serve loop + client relay, `manage.rs` `broker
-add|list|rm` config editing. Runs standalone (`dbshield broker`) or
+add|list|rm` config editing. Runs standalone (`agent-shieldr broker`) or
 co-launched with a DB proxy. `src/lib.rs` exposes the crate so integration
 tests can drive the proxy in-process.

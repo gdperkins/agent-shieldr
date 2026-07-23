@@ -5,9 +5,9 @@ Status: approved (brainstorm complete, pending implementation plan)
 
 ## Summary
 
-Make dbshield work reliably against Supabase-hosted Postgres, and make the one
-unsafe path — transaction-mode pooling, where dbshield's layer-2 read-only
-guard silently stops persisting — impossible to hit by accident. dbshield
+Make agent-shieldr work reliably against Supabase-hosted Postgres, and make the one
+unsafe path — transaction-mode pooling, where agent-shieldr's layer-2 read-only
+guard silently stops persisting — impossible to hit by accident. agent-shieldr
 detects transaction pooling and **refuses to start** (deny-by-default, no
 opt-out flag).
 
@@ -17,19 +17,19 @@ new SQL parser, and a masking redesign — not an increment on this work.
 
 ## Background
 
-dbshield's transport layer already speaks everything Supabase needs: TLS via
+agent-shieldr's transport layer already speaks everything Supabase needs: TLS via
 the SSLRequest dance with all five sslmodes, and SCRAM-SHA-256 auth
 (`src/proxy/upstream.rs`). `parse_pg_url` handles Supabase's
 `postgres.<project-ref>` usernames and percent-encoded passwords.
 
-The gap is layer 2. dbshield enforces read-only two ways: the SQL classifier
+The gap is layer 2. agent-shieldr enforces read-only two ways: the SQL classifier
 (layer 1, per-statement, pooler-proof) and
 `SET default_transaction_read_only = on` applied once per upstream session
 (layer 2, `upstream.rs::guard_sql`). Supabase's default dashboard connection
 string points at Supavisor in **transaction mode** (port 6543), where each
 transaction may run on a different backend, so session-level `SET`s do not
 reliably persist. Layer 2 evaporates silently. Direct connections and
-session-mode pooling (port 5432) are safe: dbshield holds one upstream
+session-mode pooling (port 5432) are safe: agent-shieldr holds one upstream
 connection per client session, which session mode pins to one backend.
 
 ## Decisions (made during brainstorm)
@@ -51,12 +51,12 @@ connection per client session, which session mode pins to one backend.
 
 ## Goals
 
-- dbshield works end-to-end (guards, classifier, masking, row cap, audit)
+- agent-shieldr works end-to-end (guards, classifier, masking, row cap, audit)
   against Supabase via direct connection or session-mode pooling.
 - Transaction-mode pooling — Supabase's or any other (self-hosted PgBouncer,
   Supavisor on custom ports) — is detected and refused with an actionable
   error, at startup where possible and at session setup as a safety net.
-- Users can validate a Supabase URL before deploying via `dbshield check`.
+- Users can validate a Supabase URL before deploying via `agent-shieldr check`.
 
 ## Non-goals
 
@@ -114,7 +114,7 @@ terminates the session **before any agent statement is forwarded**. This is
 the continuous safety net for drift after startup (infrastructure changed
 under a running proxy) and for pooling the startup probe missed.
 
-### `dbshield check`
+### `agent-shieldr check`
 
 Runs the same heuristic + probe and prints a verdict line alongside the
 existing connectivity/catalog output.
@@ -123,7 +123,7 @@ existing connectivity/catalog output.
 
 - **Refusal message** names the evidence and the fix, e.g.:
   `transaction-mode pooling detected (statement_timeout did not persist across
-  statements): dbshield's read-only guard cannot be enforced. Use a direct
+  statements): agent-shieldr's read-only guard cannot be enforced. Use a direct
   connection or session-mode pooling — for Supabase, port 5432 instead of
   6543.`
 - **Probe outcomes**: detection → refuse. Clean run → proceed (the probe can
@@ -158,7 +158,7 @@ existing connectivity/catalog output.
     masked SELECT, classifier write-rejection.
   - New pinned test images get a DECISIONS.md entry (test-only, no runtime
     deps).
-- **Live smoke** (`#[ignore]`, gated on `DBSHIELD_SUPABASE_URL`): real
+- **Live smoke** (`#[ignore]`, gated on `AGENT_SHIELDR_SUPABASE_URL`): real
   Supabase project — TLS+SCRAM via the session pooler, guards verified,
   catalog snapshot, masked SELECT, a write blocked by both layers,
   CancelRequest behavior observed, and the same URL on port 6543 refused by
@@ -170,7 +170,7 @@ existing connectivity/catalog output.
 - **README**: "Supabase" subsection under compatibility — exact
   connection-string shape (session pooler host, port 5432,
   `postgres.<ref>` username, `sslmode=require`), why port 6543 is refused,
-  `dbshield check` as the preflight, IPv6 caveat for direct connections.
+  `agent-shieldr check` as the preflight, IPv6 caveat for direct connections.
 - **DECISIONS.md**: detect-and-refuse rationale; the probe's
   false-positive-impossible property and churn-connection fallback; pinned
   test images.

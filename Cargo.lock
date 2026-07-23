@@ -9,6 +9,57 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-shieldr"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bson",
+ "bytes",
+ "clap",
+ "colored",
+ "crc32c",
+ "flate2",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "md-5 0.10.6",
+ "mongodb",
+ "mysql_async",
+ "mysql_common",
+ "pbkdf2 0.12.2",
+ "pg_query",
+ "postgres-protocol",
+ "rand 0.8.7",
+ "redis",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "sqlparser",
+ "stringprep",
+ "tempfile",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -717,57 +768,6 @@ name = "data-encoding"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
-
-[[package]]
-name = "dbshield"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "bson",
- "bytes",
- "clap",
- "colored",
- "crc32c",
- "flate2",
- "futures-util",
- "hex",
- "hmac 0.12.1",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "md-5 0.10.6",
- "mongodb",
- "mysql_async",
- "mysql_common",
- "pbkdf2 0.12.2",
- "pg_query",
- "postgres-protocol",
- "rand 0.8.7",
- "redis",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "sqlparser",
- "stringprep",
- "tempfile",
- "testcontainers",
- "testcontainers-modules",
- "thiserror 2.0.18",
- "time",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "deranged"

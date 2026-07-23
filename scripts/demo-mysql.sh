@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# dbshield demo: spins up a throwaway MySQL, seeds sensitive data, starts
+# agent-shieldr demo: spins up a throwaway MySQL, seeds sensitive data, starts
 # the proxy, and drives a mysql CLI session showing a blocked write, a masked
 # SELECT, a deny-listed table, and the audit tail.
 #
 # Requirements: docker, mysql (client), and a release build (`cargo build --release`).
 set -euo pipefail
 
-BIN="${DBSHIELD_BIN:-target/release/dbshield}"
+BIN="${AGENT_SHIELDR_BIN:-target/release/agent-shieldr}"
 DB_PORT=55306
 PROXY_PORT=56306
-CONTAINER=dbshield-demo-mysql
-AUDIT="$(mktemp -t dbshield-demo-mysql.XXXX.jsonl)"
+CONTAINER=agent-shieldr-demo-mysql
+AUDIT="$(mktemp -t agent-shieldr-demo-mysql.XXXX.jsonl)"
 
 cleanup() {
   set +e
@@ -40,7 +40,7 @@ docker exec "$CONTAINER" mysql -uroot -psecret app -e "
   CREATE TABLE payments (id INT, amount DECIMAL(10,2));
   INSERT INTO payments VALUES (1, 42.00);"
 
-echo "== starting dbshield =="
+echo "== starting agent-shieldr =="
 "$BIN" "mysql://root:secret@127.0.0.1:$DB_PORT/app" \
   --listen "127.0.0.1:$PROXY_PORT" \
   --mask "users.email:email,*.ssn:partial" \
@@ -53,7 +53,7 @@ sleep 2
 MYSQL="mysql -h 127.0.0.1 -P $PROXY_PORT -u agent app"
 run() { echo; echo "agent> $1"; $MYSQL -e "$1" || true; }
 
-echo; echo "########## agent session (through dbshield) ##########"
+echo; echo "########## agent session (through agent-shieldr) ##########"
 run "SELECT id, email, ssn FROM users ORDER BY id;"   # masked
 run "DROP TABLE users;"                                # blocked
 run "DELETE FROM users;"                               # blocked (read-only)

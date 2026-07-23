@@ -5,7 +5,7 @@ Status: approved (brainstorm complete, pending implementation plan)
 
 ## Summary
 
-Add a MongoDB engine to dbshield as the third engine, with full feature parity
+Add a MongoDB engine to agent-shieldr as the third engine, with full feature parity
 to the PostgreSQL and MySQL engines: command-allowlist classification, verified
 read-only enforcement, deny-collections, field masking, two-layer result caps,
 and the same audit log — behind the same CLI and config. One binary; the
@@ -42,7 +42,7 @@ opcodes).
    granted action is within a known read-action allowlist. Same no-opt-out
    posture as the transaction-pooler refusal.
 4. **Approach: raw-frame man-in-the-middle with dual auth termination**
-   (the PG/MySQL shape). dbshield answers the client's handshake itself
+   (the PG/MySQL shape). agent-shieldr answers the client's handshake itself
    (trust on loopback), authenticates upstream via SCRAM over TLS, and relays
    raw `OP_MSG` frames after classification; only replies needing masking or
    cap-truncation are re-encoded. The `bson` crate is the codec (the
@@ -72,7 +72,7 @@ opcodes).
   actionable message — Atlas and friends all display a standard `mongodb://`
   string. No DNS dependency in v1.
 - Replica-set topology awareness. Single-host upstream, direct-connection
-  semantics; the given host is the one dbshield speaks to.
+  semantics; the given host is the one agent-shieldr speaks to.
 - Multi-document transactions (`txnNumber`/`startTransaction` rejected),
   change streams (`$changeStream`, tailable/`awaitData` cursors), and
   `mapReduce` (deprecated, runs JavaScript).
@@ -103,7 +103,7 @@ main.rs                        scheme -> engine dispatch (one new arm)
 ### Engine selection & CLI
 
 - `mongodb://` upstream → MongoDB engine. Same default listen
-  (`127.0.0.1:6432`). dbshield prints `mongodb://127.0.0.1:6432/<db>` for the
+  (`127.0.0.1:6432`). agent-shieldr prints `mongodb://127.0.0.1:6432/<db>` for the
   agent.
 - `--mask`, `--deny-table`, `--max-rows`, `--timeout`, `--audit`, profiles,
   and `${ENV_VAR}` interpolation work unchanged. `--deny-table` denotes
@@ -115,7 +115,7 @@ main.rs                        scheme -> engine dispatch (one new arm)
   verify-full against native roots. Unknown URI query parameters are rejected
   (the `parse_mysql_url` posture: a typo'd option must fail loudly, not
   silently downgrade).
-- `dbshield check mongodb://…` runs the preflight standalone; `init` gains a
+- `agent-shieldr check mongodb://…` runs the preflight standalone; `init` gains a
   `mongodb://` example.
 
 ### Wire protocol (mongo/wire)
@@ -144,7 +144,7 @@ Deny-by-default framing policy:
 
 ### Handshake termination & pinning (mongo/proxy/client_side)
 
-dbshield answers the client's `hello` itself (it must — it terminates auth):
+agent-shieldr answers the client's `hello` itself (it must — it terminates auth):
 
 - `isWritablePrimary: true`, `readOnly: true` (the proxy honestly advertises
   a read-only node), `ok: 1`.
@@ -233,7 +233,7 @@ dbshield answers the client's `hello` itself (it must — it terminates auth):
    This layer catches anything layer 1 misses (an allowlist gap, a
    `$lookup`-smuggled write primitive in a future server), so it is
    load-bearing and lands in M1 exactly as the session guard did on the
-   other engines. It is also re-verifiable: `dbshield check` reports the
+   other engines. It is also re-verifiable: `agent-shieldr check` reports the
    effective privilege set.
 
 3. **Scope narrowing (documentation).** Prefer the built-in `read` role on
@@ -347,7 +347,7 @@ Same JSONL schema:
 
 ### Preflight (mongo/proxy/preflight)
 
-At startup (and standalone via `dbshield check`): TCP/TLS connectivity;
+At startup (and standalone via `agent-shieldr check`): TCP/TLS connectivity;
 upstream `hello` snapshot (wire versions, size limits,
 `logicalSessionTimeoutMinutes`, `saslSupportedMechs`); SCRAM auth;
 **privilege verification** (`connectionStatus {showPrivileges: true}` →

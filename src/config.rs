@@ -5,7 +5,7 @@
 //! live in the environment.
 
 use crate::broker::config::BrokerFileConfig;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use crate::masking::MaskRule;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "dbshield",
+    name = "agent-shieldr",
     version,
     about = "Read-only PostgreSQL proxy for AI coding agents",
     args_conflicts_with_subcommands = true
@@ -26,7 +26,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Default subcommand: `dbshield <UPSTREAM_URL> [flags]` == `dbshield run …`
+    /// Default subcommand: `agent-shieldr <UPSTREAM_URL> [flags]` == `agent-shieldr run …`
     #[command(flatten)]
     pub run: RunArgs,
 }
@@ -39,7 +39,7 @@ pub enum Command {
     Log(LogArgs),
     /// Connectivity + catalog snapshot test against the upstream
     Check(CheckArgs),
-    /// Write a commented dbshield.toml template
+    /// Write a commented agent-shieldr.toml template
     Init(InitArgs),
     /// Run or manage the HTTP secret broker
     Broker(BrokerArgs),
@@ -87,11 +87,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub timeout: Option<String>,
 
-    /// Audit log path (default ./dbshield-YYYY-MM-DD.jsonl)
+    /// Audit log path (default ./agent-shieldr-YYYY-MM-DD.jsonl)
     #[arg(long)]
     pub audit: Option<PathBuf>,
 
-    /// Config file path (default ./dbshield.toml, then ~/.config/dbshield/config.toml)
+    /// Config file path (default ./agent-shieldr.toml, then ~/.config/agent-shieldr/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -110,7 +110,7 @@ pub struct LogArgs {
     #[arg(long)]
     pub tail: bool,
 
-    /// Audit file to read (default: today's ./dbshield-YYYY-MM-DD.jsonl)
+    /// Audit file to read (default: today's ./agent-shieldr-YYYY-MM-DD.jsonl)
     #[arg(long)]
     pub file: Option<PathBuf>,
 }
@@ -123,8 +123,8 @@ pub struct CheckArgs {
 
 #[derive(Args, Debug)]
 pub struct InitArgs {
-    /// Where to write the template (default ./dbshield.toml)
-    #[arg(long, default_value = "dbshield.toml")]
+    /// Where to write the template (default ./agent-shieldr.toml)
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub path: PathBuf,
 }
 
@@ -133,7 +133,7 @@ pub struct BrokerArgs {
     #[command(subcommand)]
     pub action: Option<BrokerAction>,
 
-    /// Config file path (default ./dbshield.toml, then ~/.config/dbshield/config.toml)
+    /// Config file path (default ./agent-shieldr.toml, then ~/.config/agent-shieldr/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -149,7 +149,7 @@ pub struct BrokerArgs {
     #[arg(long)]
     pub allow_remote: bool,
 
-    /// Audit log path (default ./dbshield-YYYY-MM-DD.jsonl)
+    /// Audit log path (default ./agent-shieldr-YYYY-MM-DD.jsonl)
     #[arg(long)]
     pub audit: Option<PathBuf>,
 }
@@ -171,21 +171,21 @@ pub struct BrokerAddArgs {
     /// Header template, default "Authorization: Bearer {secret}"
     #[arg(long)]
     pub header: Option<String>,
-    /// Config file to edit (default ./dbshield.toml)
-    #[arg(long, default_value = "dbshield.toml")]
+    /// Config file to edit (default ./agent-shieldr.toml)
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 
 #[derive(Args, Debug)]
 pub struct BrokerListArgs {
-    #[arg(long, default_value = "dbshield.toml")]
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 
 #[derive(Args, Debug)]
 pub struct BrokerRmArgs {
     pub name: String,
-    #[arg(long, default_value = "dbshield.toml")]
+    #[arg(long, default_value = "agent-shieldr.toml")]
     pub config: PathBuf,
 }
 
@@ -229,9 +229,9 @@ pub fn load_config_file(explicit: Option<&Path>) -> Result<Option<ConfigFile>> {
     let candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_path_buf()],
         None => {
-            let mut v = vec![PathBuf::from("dbshield.toml")];
+            let mut v = vec![PathBuf::from("agent-shieldr.toml")];
             if let Some(home) = std::env::var_os("HOME") {
-                v.push(Path::new(&home).join(".config/dbshield/config.toml"));
+                v.push(Path::new(&home).join(".config/agent-shieldr/config.toml"));
             }
             v
         }
@@ -320,7 +320,7 @@ pub struct Settings {
 pub fn default_audit_path() -> PathBuf {
     let now = time::OffsetDateTime::now_utc();
     PathBuf::from(format!(
-        "dbshield-{:04}-{:02}-{:02}.jsonl",
+        "agent-shieldr-{:04}-{:02}-{:02}.jsonl",
         now.year(),
         now.month() as u8,
         now.day()
@@ -333,7 +333,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
 
     let profile: Profile = match (&args.profile, &file) {
         (Some(name), Some(f)) => f.profiles.get(name).cloned().ok_or_else(|| {
-            DbShieldError::Config(format!("profile {name:?} not found in config"))
+            AgentShieldrError::Config(format!("profile {name:?} not found in config"))
         })?,
         (Some(name), None) => {
             bail!("--profile {name} given but no config file found");
@@ -352,7 +352,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         .clone()
         .or(profile.upstream.clone())
         .ok_or_else(|| {
-            DbShieldError::Config(
+            AgentShieldrError::Config(
                 "no upstream: pass <UPSTREAM_URL> or --profile with an `upstream` entry".into(),
             )
         })?;
@@ -481,13 +481,13 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
     })
 }
 
-/// Load the broker section for `dbshield broker` (no DB upstream required).
+/// Load the broker section for `agent-shieldr broker` (no DB upstream required).
 pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
     let file = load_config_file(args.config.as_deref())?;
     let from_profile = match (&args.profile, &file) {
         (Some(name), Some(f)) => {
             let p = f.profiles.get(name).ok_or_else(|| {
-                DbShieldError::Config(format!("profile {name:?} not found in config"))
+                AgentShieldrError::Config(format!("profile {name:?} not found in config"))
             })?;
             p.broker.clone()
         }
@@ -496,7 +496,7 @@ pub fn load_broker_file(args: &BrokerArgs) -> Result<BrokerFileConfig> {
     };
     let broker = from_profile
         .or_else(|| file.as_ref().and_then(|f| f.broker.clone()))
-        .ok_or_else(|| DbShieldError::Config("no [broker] section found in config".into()))?;
+        .ok_or_else(|| AgentShieldrError::Config("no [broker] section found in config".into()))?;
     Ok(apply_broker_listen_override(Some(broker), args.listen.as_deref()).unwrap())
 }
 
@@ -526,10 +526,11 @@ pub fn interpolate_env(input: &str) -> Result<String> {
         let after = &rest[start + 2..];
         let end = after
             .find('}')
-            .ok_or_else(|| DbShieldError::Config(format!("unclosed ${{ in {input:?}")))?;
+            .ok_or_else(|| AgentShieldrError::Config(format!("unclosed ${{ in {input:?}")))?;
         let var = &after[..end];
-        let val = std::env::var(var)
-            .map_err(|_| DbShieldError::Config(format!("environment variable {var} is not set")))?;
+        let val = std::env::var(var).map_err(|_| {
+            AgentShieldrError::Config(format!("environment variable {var} is not set"))
+        })?;
         out.push_str(&val);
         rest = &after[end + 1..];
     }
@@ -562,7 +563,7 @@ fn percent_decode(s: &str) -> Result<String> {
 
 /// Parses `postgres://user[:pass]@host[:port]/db[?sslmode=...]`.
 pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
-    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+    let invalid = |reason: &str| AgentShieldrError::InvalidUrl(format!("{reason} (in {url:?})"));
 
     let rest = url
         .strip_prefix("postgres://")
@@ -626,7 +627,7 @@ pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
         for pair in q.split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             // Only sslmode is honored; other libpq params (application_name
-            // etc.) are ignored — dbshield sets its own.
+            // etc.) are ignored — agent-shieldr sets its own.
             if k == "sslmode" {
                 sslmode = match v {
                     "disable" => SslMode::Disable,
@@ -654,7 +655,7 @@ pub fn parse_pg_url(url: &str) -> Result<UpstreamConfig> {
 /// Parses `mysql://user[:pass]@host[:port]/db[?ssl-mode=...]`.
 /// Also accepts the `mariadb://` scheme alias and pg-style `?sslmode=`.
 pub fn parse_mysql_url(url: &str) -> Result<UpstreamConfig> {
-    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+    let invalid = |reason: &str| AgentShieldrError::InvalidUrl(format!("{reason} (in {url:?})"));
 
     let rest = url
         .strip_prefix("mysql://")
@@ -741,7 +742,7 @@ pub fn parse_mysql_url(url: &str) -> Result<UpstreamConfig> {
 
 /// Parses `mongodb://user[:pass]@host[:port]/db[?tls=...&authSource=...]`.
 pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
-    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+    let invalid = |reason: &str| AgentShieldrError::InvalidUrl(format!("{reason} (in {url:?})"));
 
     let rest = url
         .strip_prefix("mongodb://")
@@ -809,14 +810,14 @@ pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
                     sslmode = match value.to_ascii_lowercase().as_str() {
                         "true" => SslMode::VerifyFull,
                         "false" => SslMode::Disable,
-                        other => bail!(DbShieldError::InvalidUrl(format!(
+                        other => bail!(AgentShieldrError::InvalidUrl(format!(
                             "tls must be true or false, got {other:?}"
                         ))),
                     }
                 }
                 "authsource" => auth_database = Some(value.to_string()),
-                other => bail!(DbShieldError::InvalidUrl(format!(
-                    "unsupported mongodb URL parameter {other:?} (dbshield supports tls/ssl and authSource)"
+                other => bail!(AgentShieldrError::InvalidUrl(format!(
+                    "unsupported mongodb URL parameter {other:?} (agent-shieldr supports tls/ssl and authSource)"
                 ))),
             }
         }
@@ -836,7 +837,7 @@ pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
 /// Parses `redis://[user[:pass]@]host[:port][/db][?tls=...|sslmode=...]`.
 /// `rediss://` implies TLS (sslmode=require unless a stricter verify-* is given).
 pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
-    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+    let invalid = |reason: &str| AgentShieldrError::InvalidUrl(format!("{reason} (in {url:?})"));
 
     let (secure, rest) = if let Some(r) = url.strip_prefix("rediss://") {
         (true, r)
@@ -916,7 +917,7 @@ pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
                     sslmode = match value.to_ascii_lowercase().as_str() {
                         "true" => SslMode::Require,
                         "false" => SslMode::Disable,
-                        other => bail!(DbShieldError::InvalidUrl(format!(
+                        other => bail!(AgentShieldrError::InvalidUrl(format!(
                             "tls must be true or false, got {other:?}"
                         ))),
                     }
@@ -924,8 +925,8 @@ pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
                 "sslmode" | "ssl-mode" => {
                     sslmode = mysql_ssl_mode(value).map_err(|e| invalid(&e.to_string()))?;
                 }
-                other => bail!(DbShieldError::InvalidUrl(format!(
-                    "unsupported query parameter {other:?} (dbshield supports tls and sslmode/ssl-mode)"
+                other => bail!(AgentShieldrError::InvalidUrl(format!(
+                    "unsupported query parameter {other:?} (agent-shieldr supports tls and sslmode/ssl-mode)"
                 ))),
             }
         }
@@ -963,14 +964,14 @@ pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
         "postgres" | "postgresql" => Ok((Engine::Postgres, parse_pg_url(url)?)),
         "mysql" | "mariadb" => Ok((Engine::MySql, parse_mysql_url(url)?)),
         "mongodb" => Ok((Engine::MongoDb, parse_mongo_url(url)?)),
-        "mongodb+srv" => bail!(DbShieldError::InvalidUrl(
+        "mongodb+srv" => bail!(AgentShieldrError::InvalidUrl(
             "mongodb+srv:// (DNS seed lists) is not supported; use the standard \
              mongodb:// connection string (Atlas: Connect → Drivers → \
              'standard connection string')"
                 .into()
         )),
         "redis" | "rediss" => Ok((Engine::Redis, parse_redis_url(url)?)),
-        other => bail!(DbShieldError::InvalidUrl(format!(
+        other => bail!(AgentShieldrError::InvalidUrl(format!(
             "unsupported scheme {other:?} (expected postgres://, mysql://, mongodb://, \
              or redis://)"
         ))),
@@ -987,7 +988,7 @@ fn mysql_ssl_mode(value: &str) -> Result<SslMode> {
             "required" | "require" => SslMode::Require,
             "verify_ca" => SslMode::VerifyCa,
             "verify_identity" | "verify_full" => SslMode::VerifyFull,
-            other => bail!(DbShieldError::InvalidUrl(format!(
+            other => bail!(AgentShieldrError::InvalidUrl(format!(
                 "unknown ssl-mode {other:?}"
             ))),
         },
@@ -997,7 +998,7 @@ fn mysql_ssl_mode(value: &str) -> Result<SslMode> {
 /// Parses `15s`, `500ms`, `2m`, `1h`, or a bare integer (seconds).
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
-    let err = || DbShieldError::InvalidDuration(s.to_string());
+    let err = || AgentShieldrError::InvalidDuration(s.to_string());
     let (num, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
         Some(idx) => s.split_at(idx),
         None => (s, "s"),
@@ -1016,8 +1017,8 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     Ok(Duration::from_millis(millis))
 }
 
-pub const INIT_TEMPLATE: &str = r#"# dbshield configuration
-# Start with: dbshield run --profile prod
+pub const INIT_TEMPLATE: &str = r#"# agent-shieldr configuration
+# Start with: agent-shieldr run --profile prod
 
 [profiles.prod]
 # Real credentials; ${ENV_VAR} interpolation is supported.
@@ -1052,7 +1053,7 @@ match = "*.ssn"
 strategy = "partial"
 
 # HTTP secret broker (optional). Agents point each SDK's base URL at
-# http://127.0.0.1:7070/<name>; dbshield injects the real key from its own
+# http://127.0.0.1:7070/<name>; agent-shieldr injects the real key from its own
 # environment. Secrets are env-only — never written here.
 # [broker]
 # listen = "127.0.0.1:7070"
@@ -1112,12 +1113,12 @@ mod tests {
 
     #[test]
     fn env_interpolation() {
-        std::env::set_var("DBSHIELD_TEST_PW", "hunter2");
+        std::env::set_var("AGENT_SHIELDR_TEST_PW", "hunter2");
         assert_eq!(
-            interpolate_env("postgres://u:${DBSHIELD_TEST_PW}@h/db").unwrap(),
+            interpolate_env("postgres://u:${AGENT_SHIELDR_TEST_PW}@h/db").unwrap(),
             "postgres://u:hunter2@h/db"
         );
-        assert!(interpolate_env("${DBSHIELD_TEST_UNSET_VAR_XYZ}").is_err());
+        assert!(interpolate_env("${AGENT_SHIELDR_TEST_UNSET_VAR_XYZ}").is_err());
         assert!(interpolate_env("${unclosed").is_err());
     }
 
@@ -1160,7 +1161,7 @@ mod tests {
 
     #[test]
     fn init_template_documents_every_engine_scheme() {
-        // `dbshield init` must hand the user a starting point for all four
+        // `agent-shieldr init` must hand the user a starting point for all four
         // engines. The postgres line is live; mysql://, mongodb://, and
         // redis:// are commented examples (uncomment + edit to switch
         // engines).
@@ -1265,8 +1266,8 @@ mod tests {
 
     /// Builds `RunArgs` for the MySQL-fence tests below, pointing `config` at
     /// an explicit, empty-but-valid TOML file in a fresh tempdir so
-    /// `load_config_file` never falls back to probing `./dbshield.toml` or
-    /// `~/.config/dbshield/config.toml` (an ambient file there would make
+    /// `load_config_file` never falls back to probing `./agent-shieldr.toml` or
+    /// `~/.config/agent-shieldr/config.toml` (an ambient file there would make
     /// these tests cwd-dependent and non-hermetic). The `TempDir` must be
     /// kept alive for the duration of the test (its `Drop` removes the dir).
     fn mysql_fence_args(mutate: impl FnOnce(&mut RunArgs)) -> (tempfile::TempDir, RunArgs) {

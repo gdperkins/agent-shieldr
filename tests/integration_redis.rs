@@ -11,10 +11,10 @@
 //! (Task 13 review) inertness of hash-field rules on stream (`Values`-shape)
 //! replies.
 
-use dbshield::audit::AuditEvent;
-use dbshield::config::{Engine, Settings, SslMode, UpstreamConfig};
-use dbshield::redis::masks::RedisMaskRule;
-use dbshield::{audit, redis as redis_engine};
+use agent_shieldr::audit::AuditEvent;
+use agent_shieldr::config::{Engine, Settings, SslMode, UpstreamConfig};
+use agent_shieldr::redis::masks::RedisMaskRule;
+use agent_shieldr::{audit, redis as redis_engine};
 use redis::AsyncCommands;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -200,12 +200,12 @@ async fn reads_flow_writes_refused() {
             .query_async::<String>(&mut c)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{err}");
         let err = redis::cmd("FLUSHALL")
             .query_async::<String>(&mut c)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{err}");
     }
 }
 
@@ -360,7 +360,7 @@ async fn deny_keys_refuse_and_filter() {
             .query_async::<String>(&mut c)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("dbshield"), "{err}");
+        assert!(err.to_string().contains("agent-shieldr"), "{err}");
 
         // Full SCAN iteration through the proxy: 300+ `bulk:*` keys plus
         // `greeting`/`biglist`/`user:1`/`secret:1` guarantee COUNT 10 takes
@@ -694,7 +694,7 @@ async fn scan_budget_zeroes_cursor() {
 /// classify — an unrecognized SCAN-family option is deny-by-default, closing
 /// the masking-stride bypass where odd-index members would be forwarded
 /// plaintext. The refusal is in-proxy (never reaches the upstream), so the
-/// error names `dbshield` and the connection stays healthy for a plain ZSCAN.
+/// error names `agent-shieldr` and the connection stays healthy for a plain ZSCAN.
 #[tokio::test]
 async fn zscan_noscores_refused_no_leak() {
     for &tag in TAGS {
@@ -730,7 +730,7 @@ async fn zscan_noscores_refused_no_leak() {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("dbshield"),
+            err.to_string().contains("agent-shieldr"),
             "ZSCAN NOSCORES must be refused in-proxy (tag {tag}): {err}"
         );
 

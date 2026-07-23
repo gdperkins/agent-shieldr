@@ -4,7 +4,7 @@
 //! `*.column[:strategy]`. Strategies are deterministic per input value so
 //! GROUP BY / joins over masked columns stay consistent within a session.
 
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -54,8 +54,8 @@ pub struct MaskRule {
 impl MaskRule {
     /// Parses a single rule: `table.column`, `schema.table.column`,
     /// `*.column`, each optionally suffixed `:strategy`.
-    pub fn parse(rule: &str) -> Result<MaskRule, DbShieldError> {
-        let err = |reason: &str| DbShieldError::InvalidMaskRule {
+    pub fn parse(rule: &str) -> Result<MaskRule, AgentShieldrError> {
+        let err = |reason: &str| AgentShieldrError::InvalidMaskRule {
             rule: rule.to_string(),
             reason: reason.to_string(),
         };
@@ -101,7 +101,7 @@ impl MaskRule {
     }
 
     /// Parses a comma-separated rule list (the `--mask` flag value).
-    pub fn parse_list(list: &str) -> Result<Vec<MaskRule>, DbShieldError> {
+    pub fn parse_list(list: &str) -> Result<Vec<MaskRule>, AgentShieldrError> {
         list.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())

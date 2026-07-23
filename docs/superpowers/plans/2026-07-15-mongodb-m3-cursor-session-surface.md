@@ -296,7 +296,7 @@ fn op_msg_kind0_slice(reply: &Message) -> Option<&[u8]> {
     if body.len() < 5 {
         return None;
     }
-    // body = flags(4) + section-kind(1) + doc...  (dbshield replies are built
+    // body = flags(4) + section-kind(1) + doc...  (agent-shieldr replies are built
     // with a single kind-0 section first; a checksum, if present, trails the
     // doc and is ignored by the RawDocument length prefix.)
     if body[4] != 0 {
@@ -441,7 +441,7 @@ async fn refuse_unknown_cursor(
     let err = build_error_doc(
         43,
         "CursorNotFound",
-        "dbshield: cursor id not recognized (unknown to this session)",
+        "agent-shieldr: cursor id not recognized (unknown to this session)",
     );
     self.writer
         .write_frame(&build_op_msg(0, msg.request_id, &err))
@@ -669,7 +669,7 @@ fn lsid_and_endsessions_relay() {
 
 #[test]
 fn explain_inner_uses_outer_db_for_deny() {
-    use dbshield::rules::DenyTable;
+    use agent_shieldr::rules::DenyTable;
     // A qualified rule app.payments must fire for explain{find: payments} $db: app.
     let deny = vec![DenyTable::parse("app.payments")];
     let r = rejected_deny(doc! {"explain": {"find": "payments"}, "$db": "app"}, &deny);
@@ -734,14 +734,14 @@ In `src/mongo/proxy/session.rs`, find every `bail!` teardown in `run`/`handle_op
                 Ok(Err(e)) => {
                     self.audit_violation(&format!("upstream connection failed: {e:#}"));
                     let err = build_error_doc(6, "HostUnreachable",
-                        &format!("dbshield: upstream connection failed: {e:#}"));
+                        &format!("agent-shieldr: upstream connection failed: {e:#}"));
                     self.writer.write_frame(&build_op_msg(0, msg.request_id, &err)).await?;
                     bail!(e.context("lazy upstream dial"));
                 }
                 Err(_elapsed) => {
                     self.audit_violation("upstream connection timed out");
                     let err = build_error_doc(6, "HostUnreachable",
-                        "dbshield: upstream connection timed out");
+                        "agent-shieldr: upstream connection timed out");
                     self.writer.write_frame(&build_op_msg(0, msg.request_id, &err)).await?;
                     bail!("lazy upstream dial: upstream connection timed out");
                 }
@@ -832,7 +832,7 @@ async fn m3_getmore_on_forged_cursor_is_refused() {
             .unwrap_err();
         let msg = format!("{err}");
         assert!(
-            msg.contains("dbshield") || msg.contains("CursorNotFound") || msg.contains("not recognized"),
+            msg.contains("agent-shieldr") || msg.contains("CursorNotFound") || msg.contains("not recognized"),
             "[{tag}] forged getMore must be refused, got: {msg}"
         );
     }
@@ -905,7 +905,7 @@ Append to `DECISIONS.md` under a new `## MongoDB engine (M3)` heading:
   reply and the deny-active listCollections *metadata* batches.
 - **`killCursors` reconciles from the reply, not the request** — the registry
   drops the ids the server reports in `cursorsKilled`, not the ids the client
-  asked to kill, so a client cannot make dbshield forget a cursor the server
+  asked to kill, so a client cannot make agent-shieldr forget a cursor the server
   kept alive. killCursors is relayed (killing returns no data and only affects
   the proxy's own connection); it is not subjected to the getMore known-id
   refusal.

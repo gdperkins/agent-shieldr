@@ -56,7 +56,7 @@ Pure move, M2 `DenyTable` precedent: `Strategy`, `apply_strategy`, `partial_mask
 Move these items VERBATIM (byte-identical bodies) from `src/pg/masking/mod.rs` into a new `src/masking.rs`:
 
 - the module doc (lines 1-5: "Mask rule grammar and value-masking strategies…") — without the `pub mod catalog; pub mod datarow;` lines,
-- `use crate::errors::DbShieldError;`, `use serde::{Deserialize, Serialize};`, `use sha2::{Digest, Sha256};`,
+- `use crate::errors::AgentShieldrError;`, `use serde::{Deserialize, Serialize};`, `use sha2::{Digest, Sha256};`,
 - `pub enum Strategy` + `impl Strategy` (parse, name) — src/pg/masking/mod.rs:14-45,
 - `pub struct MaskRule` + `impl MaskRule` (parse, parse_list, matches_column, matches_field_name, display) — mod.rs:47-146,
 - `pub fn apply_strategy` — mod.rs:148-164,
@@ -789,7 +789,7 @@ In `serve_connection`, immediately after the `setup_guards(…)` error-handled b
     // no snapshot → masking cannot be guaranteed).
     if !shared.settings.masks.is_empty() && !shared.catalog.is_populated() {
         if let Err(e) = super::populate_catalog(&mut up, &shared.catalog).await {
-            let err = build_err(1105, "HY000", &format!("dbshield: {e:#}"));
+            let err = build_err(1105, "HY000", &format!("agent-shieldr: {e:#}"));
             let _ = writer.write_payload(0, &err).await;
             bail!(e);
         }
@@ -1922,12 +1922,12 @@ In `src/config.rs` (resolve()), delete exactly:
 
 - [x] **Step 2: Add the integration scenarios**
 
-In `tests/integration_mysql.rs` (house pattern: `scenario_*(server: Server)` + two wrappers each; seed via `direct()`, connect via `through_proxy()`; set masks via the `mutate` closure of `start_env` — `s.masks = dbshield::masking::MaskRule::parse_list("…").unwrap()`):
+In `tests/integration_mysql.rs` (house pattern: `scenario_*(server: Server)` + two wrappers each; seed via `direct()`, connect via `through_proxy()`; set masks via the `mutate` closure of `start_env` — `s.masks = agent_shieldr::masking::MaskRule::parse_list("…").unwrap()`):
 
 ```rust
 async fn scenario_masking_text_protocol(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list(
+        s.masks = agent_shieldr::masking::MaskRule::parse_list(
             "users.email:redact,*.ssn:partial,users.id:hash",
         )
         .unwrap();
@@ -1981,7 +1981,7 @@ async fn scenario_masking_text_protocol(server: Server) {
 async fn scenario_masking_binary_protocol(server: Server) {
     let env = start_env(server, |s| {
         s.masks =
-            dbshield::masking::MaskRule::parse_list("users.email:email,users.id:redact").unwrap();
+            agent_shieldr::masking::MaskRule::parse_list("users.email:email,users.id:redact").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -2018,7 +2018,7 @@ async fn scenario_masking_binary_protocol(server: Server) {
 
 async fn scenario_masking_through_view_and_join(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list("users.email:redact").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("users.email:redact").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -2059,7 +2059,7 @@ async fn scenario_masking_through_view_and_join(server: Server) {
 
 async fn scenario_masking_wildcard_rule(server: Server) {
     let env = start_env(server, |s| {
-        s.masks = dbshield::masking::MaskRule::parse_list("*.ssn:partial").unwrap();
+        s.masks = agent_shieldr::masking::MaskRule::parse_list("*.ssn:partial").unwrap();
     })
     .await;
     let mut admin = direct(&env).await;
@@ -2185,7 +2185,7 @@ Insert before `## Roadmap: next database targets (survey, 2026-07-14)`:
   relay untouched (PRD: only statements with masked columns may be
   frame-rewritten).
 - **Coldef parse failures in masking sessions tear down.** Masking cannot
-  be guaranteed over metadata dbshield cannot read. Unknown binary column
+  be guaranteed over metadata agent-shieldr cannot read. Unknown binary column
   types in a masked resultset likewise fail closed (a width guess would
   silently corrupt every later column).
 - **Audit parity with PG**: per-statement `masked` entries (strategy string

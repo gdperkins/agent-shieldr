@@ -1,10 +1,10 @@
 //! Engine-agnostic networking: the boxed async-stream type both engines pass
-//! around, and the rustls client connector implementing dbshield's sslmode
+//! around, and the rustls client connector implementing agent-shieldr's sslmode
 //! semantics (require/prefer encrypt without verification; verify-ca and
 //! verify-full verify chain + hostname — stricter than libpq, see DECISIONS.md).
 
 use crate::config::SslMode;
-use crate::errors::DbShieldError;
+use crate::errors::AgentShieldrError;
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -20,7 +20,7 @@ pub type BoxedStream = Box<dyn AsyncStream>;
 pub async fn wrap_tls(tcp: TcpStream, host: &str, mode: SslMode) -> Result<BoxedStream> {
     let connector = tls_connector(mode)?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| DbShieldError::InvalidUrl(format!("bad TLS host {host:?}")))?;
+        .map_err(|_| AgentShieldrError::InvalidUrl(format!("bad TLS host {host:?}")))?;
     let tls = connector
         .connect(server_name, tcp)
         .await

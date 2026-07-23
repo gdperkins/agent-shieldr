@@ -318,7 +318,7 @@ fn denied_target(name: &str, doc: &Document, db: &str, deny: &[DenyTable]) -> Op
     None
 }
 
-/// Aggregation stages dbshield permits. An ALLOWLIST, not a blocklist — a
+/// Aggregation stages agent-shieldr permits. An ALLOWLIST, not a blocklist — a
 /// future write-capable stage must fail closed. Excluded and rejected:
 /// $out/$merge (writes), $changeStream (non-goal), $currentOp/$listSessions/
 /// $listLocalSessions/$planCacheStats, $collStats/$indexStats (the collStats

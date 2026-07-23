@@ -1,4 +1,4 @@
-//! `dbshield log`: pretty-print the JSONL audit log, optionally following it.
+//! `agent-shieldr log`: pretty-print the JSONL audit log, optionally following it.
 
 use super::AuditEvent;
 use anyhow::{Context, Result};
