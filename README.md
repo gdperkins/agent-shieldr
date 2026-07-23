@@ -13,6 +13,7 @@ agent ──postgres wire, plaintext, 127.0.0.1──▶ agent-shieldr ──TLS
 agent ──mysql wire,    plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, caching_sha2──▶ your real MySQL/MariaDB
 agent ──mongodb wire,  plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, SCRAM─────────▶ your real MongoDB
 agent ──RESP2,         plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, AUTH──────────▶ your real Redis
+agent ──http,          plaintext, 127.0.0.1──▶ agent-shieldr ──TLS, +api key──────▶ third-party HTTP APIs
 ```
 
 The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
@@ -20,7 +21,10 @@ The upstream URL scheme picks the engine: `postgres://` for PostgreSQL,
 `redis://` (or `rediss://` for TLS) for Redis.
 Everything below applies to all engines unless noted; see
 [MySQL / MariaDB](#mysql--mariadb), [MongoDB](#mongodb), and [Redis](#redis)
-for the specifics.
+for the specifics. The same binary also ships an
+[HTTP secret broker](#http-secret-broker): give the agent a loopback base URL
+for a third-party API (OpenAI, Anthropic, …) and agent-shieldr injects the API
+key at egress — the agent can call the service but never sees the credential.
 
 Zero infrastructure changes: no database extensions, no gateway to deploy, no
 accounts, **no telemetry, ever**.
@@ -120,6 +124,25 @@ SET user:1000 x            # ❌ NOPERM agent-shieldr: command 'set' is not allo
 KEYS *                     # ❌ NOPERM agent-shieldr: KEYS scans and returns the entire keyspace; use SCAN instead
 ```
 
+**HTTP APIs** (the [secret broker](#http-secret-broker)) — point any HTTP
+client or SDK at `http://127.0.0.1:7070/<name>`; the real API key is injected
+at egress, so the agent never holds it:
+
+```sh
+curl http://127.0.0.1:7070/openai/v1/models      # ✅ relayed with the real Authorization header
+curl http://127.0.0.1:7070/stripe/v1/charges     # ❌ 404 — upstream "stripe" not configured
+```
+
+For SDKs, set the base-URL environment variable (or constructor argument)
+that every mainstream SDK supports. If the SDK refuses to start without an
+API key, give it any placeholder — the broker strips the client-supplied
+credential and injects the real one:
+
+```sh
+OPENAI_BASE_URL=http://127.0.0.1:7070/openai       OPENAI_API_KEY=unused     python agent.py
+ANTHROPIC_BASE_URL=http://127.0.0.1:7070/anthropic ANTHROPIC_API_KEY=unused  python agent.py
+```
+
 Every attempt above — allowed or rejected — is written to the audit log.
 Follow it live:
 
@@ -166,6 +189,8 @@ correct error semantics.
 ```
 agent-shieldr <UPSTREAM_URL> [flags]     # start the proxy (default subcommand)
 agent-shieldr run --profile prod         # start from a named profile in the config
+agent-shieldr broker                     # start the HTTP secret broker standalone
+agent-shieldr broker add|list|rm …       # edit [[broker.upstream]] blocks in the config
 agent-shieldr log [--tail] [--file P]    # pretty-print / follow the audit log
 agent-shieldr check <UPSTREAM_URL>       # connectivity + catalog snapshot test
 agent-shieldr init                       # write a commented agent-shieldr.toml template
@@ -524,7 +549,8 @@ The DB proxy and `agent-shieldr broker` both resolve `[broker]` from the same
 whenever a `[broker]` section is present, `agent-shieldr <UPSTREAM_URL>` and
 `agent-shieldr run --profile …` bring it up alongside the DB proxy and shut it down
 together. `--broker-listen` overrides the listen address on any of the three
-forms.
+forms; a non-loopback bind is refused without `--allow-remote` (the agent side
+is plaintext HTTP), same as the DB proxy.
 
 ```toml
 [broker]
@@ -534,21 +560,52 @@ listen = "127.0.0.1:7070"
 name = "openai"
 base_url = "https://api.openai.com"
 secret = "${OPENAI_KEY}"          # default header: Authorization: Bearer {secret}
+
+[[broker.upstream]]
+name = "anthropic"
+base_url = "https://api.anthropic.com"
+header = "x-api-key: {secret}"    # services that don't take a Bearer token
+secret = "${ANTHROPIC_KEY}"
 ```
+
+Each `[[broker.upstream]]` block registers one HTTP service, reachable at
+`http://<listen>/<name>/…`. The credential is injected from the `header`
+template — `"Header-Name: value with {secret}"` — which defaults to
+`Authorization: Bearer {secret}`; set it for services that take their API key
+in another header (`x-api-key`, `X-Api-Key`, a `Token …` scheme, etc.). The
+`{secret}` placeholder is required, and `Host`/hop-by-hop header names are
+rejected as injection targets. A `base_url` may carry a path prefix
+(`base_url = "https://api.example.com/v1"`), which is prepended to every
+proxied request path.
+
+`agent-shieldr broker add|list|rm` edits these blocks for you — never the
+secrets:
 
 ```sh
 agent-shieldr broker add openai https://api.openai.com   # write the (non-secret) block for you
+agent-shieldr broker add anthropic https://api.anthropic.com --header 'x-api-key: {secret}'
 agent-shieldr broker list                                # shows OPENAI_KEY: set/unset, never the value
 agent-shieldr broker rm openai                           # remove the block
 ```
 
+`broker add` derives the secret's env-var name from the upstream name —
+uppercased, non-alphanumeric runs become `_`, suffixed `_KEY` (`openai` →
+`OPENAI_KEY`, `my-svc` → `MY_SVC_KEY`) — and tells you which variable to set
+in agent-shieldr's environment.
+
 The agent sets `OPENAI_BASE_URL=http://127.0.0.1:7070/openai` and calls it
-with no key; a request to `/openai/v1/models` reaches
+with no key (an SDK that insists on a non-empty key can be given any
+placeholder — see [Using it](#using-it--connect-your-agent) for curl/SDK
+examples); a request to `/openai/v1/models` reaches
 `https://api.openai.com/v1/models` with the real `Authorization` header
 injected, any client-supplied `Authorization` (or the injected header itself)
 stripped, and the request/response bodies streamed through unbuffered. An
 unconfigured upstream name (e.g. `/stripe/…`) gets a `404` without ever
-leaving the machine. Secrets are **env-only**: the `secret` field must be a
+leaving the machine. Every request — relayed or 404'd — writes one row to the
+same JSONL audit log as the DB proxies (upstream name, method, path, response
+status, request/response byte counts, duration), emitted once the response
+body finishes so the byte counts are final; follow it with `agent-shieldr log
+--tail`. Secrets are **env-only**: the `secret` field must be a
 single whole `${ENV_VAR}` reference — agent-shieldr never writes a secret to disk
 and never takes one as a CLI argument, and a literal or partially-templated
 `secret` value is rejected at startup.
