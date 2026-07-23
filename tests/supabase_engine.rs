@@ -79,6 +79,7 @@ async fn engine_delta_supabase_postgres() {
             MaskRule::parse("users.email:email").unwrap(),
             MaskRule::parse("*.ssn:partial").unwrap(),
         ],
+        redis_masks: vec![],
         audit_path: tmp.path().join("audit.jsonl"),
         allow_copy_to: false,
         layer1_enforce: true,

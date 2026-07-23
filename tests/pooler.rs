@@ -124,6 +124,7 @@ fn pooler_settings(env: &PoolerEnv, audit_path: std::path::PathBuf) -> Settings 
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
         masks: vec![MaskRule::parse("users.email:email").unwrap()],
+        redis_masks: vec![],
         audit_path,
         allow_copy_to: false,
         layer1_enforce: true,

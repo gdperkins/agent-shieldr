@@ -269,6 +269,7 @@ pub enum Engine {
     Postgres,
     MySql,
     MongoDb,
+    Redis,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +296,10 @@ pub struct Settings {
     pub timeout: Duration,
     pub deny_tables: Vec<String>,
     pub masks: Vec<MaskRule>,
+    /// Redis only: key-glob/field masking rules. Empty for every other
+    /// engine (Redis has no schema/table/column model, so it can't share
+    /// `MaskRule`).
+    pub redis_masks: Vec<crate::redis::masks::RedisMaskRule>,
     pub audit_path: PathBuf,
     pub allow_copy_to: bool,
     /// Layer-1 (classifier) enforcement. Always true in production; the
@@ -394,26 +399,56 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         }
     }
 
-    let masks: Vec<MaskRule> = if args.mask.is_empty() {
-        profile
-            .mask
-            .iter()
-            .map(|m| {
-                let rule = match &m.strategy {
-                    Some(s) => format!("{}:{}", m.match_, s),
-                    None => m.match_.clone(),
-                };
-                MaskRule::parse(&rule).map_err(anyhow::Error::from)
-            })
-            .collect::<Result<_>>()?
+    let (masks, redis_masks): (Vec<MaskRule>, Vec<crate::redis::masks::RedisMaskRule>) = if engine
+        == Engine::Redis
+    {
+        let redis_masks = if args.mask.is_empty() {
+            profile
+                .mask
+                .iter()
+                .map(|m| {
+                    let rule = match &m.strategy {
+                        Some(s) => format!("{}:{}", m.match_, s),
+                        None => m.match_.clone(),
+                    };
+                    crate::redis::masks::RedisMaskRule::parse(&rule).map_err(anyhow::Error::from)
+                })
+                .collect::<Result<_>>()?
+        } else {
+            args.mask
+                .iter()
+                .map(|m| {
+                    crate::redis::masks::RedisMaskRule::parse_list(m).map_err(anyhow::Error::from)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        (Vec::new(), redis_masks)
     } else {
-        args.mask
-            .iter()
-            .map(|m| MaskRule::parse_list(m).map_err(anyhow::Error::from))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect()
+        let masks = if args.mask.is_empty() {
+            profile
+                .mask
+                .iter()
+                .map(|m| {
+                    let rule = match &m.strategy {
+                        Some(s) => format!("{}:{}", m.match_, s),
+                        None => m.match_.clone(),
+                    };
+                    MaskRule::parse(&rule).map_err(anyhow::Error::from)
+                })
+                .collect::<Result<_>>()?
+        } else {
+            args.mask
+                .iter()
+                .map(|m| MaskRule::parse_list(m).map_err(anyhow::Error::from))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        (masks, Vec::new())
     };
 
     let audit_path = args
@@ -437,6 +472,7 @@ pub fn resolve(args: &RunArgs) -> Result<Settings> {
         timeout,
         deny_tables,
         masks,
+        redis_masks,
         audit_path,
         allow_copy_to,
         layer1_enforce: true,
@@ -797,8 +833,126 @@ pub fn parse_mongo_url(url: &str) -> Result<UpstreamConfig> {
     })
 }
 
+/// Parses `redis://[user[:pass]@]host[:port][/db][?tls=...|sslmode=...]`.
+/// `rediss://` implies TLS (sslmode=require unless a stricter verify-* is given).
+pub fn parse_redis_url(url: &str) -> Result<UpstreamConfig> {
+    let invalid = |reason: &str| DbShieldError::InvalidUrl(format!("{reason} (in {url:?})"));
+
+    let (secure, rest) = if let Some(r) = url.strip_prefix("rediss://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("redis://") {
+        (false, r)
+    } else {
+        return Err(invalid("must start with redis:// or rediss://").into());
+    };
+
+    let (main, query) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+
+    let (userinfo, hostpart) = match main.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, main),
+    };
+
+    // db index path is OPTIONAL (default "0"), unlike mysql/mongo.
+    let (hostport, database) = match hostpart.split_once('/') {
+        Some((hp, db)) if !db.is_empty() => (hp, db.to_string()),
+        Some((hp, _)) => (hp, "0".to_string()),
+        None => (hostpart, "0".to_string()),
+    };
+    if !database.chars().all(|c| c.is_ascii_digit())
+        || database.parse::<u32>().map(|n| n > 15).unwrap_or(true)
+    {
+        return Err(invalid("db path must be an index 0-15").into());
+    }
+
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        // [ipv6]:port
+        let (h, rest) = stripped
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed [ in host"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            None => 6379,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| invalid("bad port"))?,
+            ),
+            None => (hostport.to_string(), 6379),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("missing host").into());
+    }
+
+    let (user, password) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (percent_decode(u)?, percent_decode(p)?),
+            None => (percent_decode(ui)?, String::new()),
+        },
+        // Redis's default user is the ACL "default" user, not the OS user.
+        None => ("default".to_string(), String::new()),
+    };
+    if user.is_empty() {
+        return Err(invalid("empty user").into());
+    }
+
+    let mut sslmode = if secure {
+        SslMode::Require
+    } else {
+        SslMode::Disable
+    };
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key.to_ascii_lowercase().as_str() {
+                "tls" => {
+                    sslmode = match value.to_ascii_lowercase().as_str() {
+                        "true" => SslMode::Require,
+                        "false" => SslMode::Disable,
+                        other => bail!(DbShieldError::InvalidUrl(format!(
+                            "tls must be true or false, got {other:?}"
+                        ))),
+                    }
+                }
+                "sslmode" | "ssl-mode" => {
+                    sslmode = mysql_ssl_mode(value).map_err(|e| invalid(&e.to_string()))?;
+                }
+                other => bail!(DbShieldError::InvalidUrl(format!(
+                    "unsupported query parameter {other:?} (dbshield supports tls and sslmode/ssl-mode)"
+                ))),
+            }
+        }
+    }
+
+    // rediss:// URLs must guarantee TLS; deny downgrades via query params
+    if secure && matches!(sslmode, SslMode::Disable | SslMode::Prefer) {
+        return Err(invalid(
+            "rediss:// requires TLS (sslmode require or stricter); remove tls=false / sslmode=disable/prefer",
+        )
+        .into());
+    }
+
+    Ok(UpstreamConfig {
+        host,
+        port,
+        user,
+        password,
+        database: percent_decode(&database)?,
+        auth_database: None,
+        sslmode,
+    })
+}
+
 /// Dispatches on URL scheme: `postgres`/`postgresql` → PostgreSQL,
-/// `mysql`/`mariadb` → MySQL/MariaDB, `mongodb` → MongoDB.
+/// `mysql`/`mariadb` → MySQL/MariaDB, `mongodb` → MongoDB,
+/// `redis`/`rediss` → Redis.
 pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
     let scheme = url
         .split("://")
@@ -815,8 +969,10 @@ pub fn parse_upstream_url(url: &str) -> Result<(Engine, UpstreamConfig)> {
              'standard connection string')"
                 .into()
         )),
+        "redis" | "rediss" => Ok((Engine::Redis, parse_redis_url(url)?)),
         other => bail!(DbShieldError::InvalidUrl(format!(
-            "unsupported scheme {other:?} (expected postgres:// or mysql://)"
+            "unsupported scheme {other:?} (expected postgres://, mysql://, mongodb://, \
+             or redis://)"
         ))),
     }
 }
@@ -871,6 +1027,12 @@ upstream = "postgres://user:${DB_PASSWORD}@db.internal:5432/app?sslmode=require"
 # For MongoDB, use the mongodb:// scheme (?tls= and ?authSource= supported); the
 # upstream user must be verified read-only — a built-in `read` role, not root:
 # upstream = "mongodb://user:${DB_PASSWORD}@db.internal:27017/app?tls=true&authSource=admin"
+# For Redis, use the redis:// (or rediss:// for TLS) scheme; the path is an
+# optional db index 0-15 (default 0). The upstream user is verified
+# behaviorally read-only at startup (admin commands and writes must be
+# denied) — create one with:
+#   ACL SETUSER shield_ro on >PASSWORD ~* resetchannels -@all +@read +@connection +info +command +select +dbsize +time +memory|usage +client|setname +client|getname +client|setinfo
+# upstream = "rediss://shield_ro:${DB_PASSWORD}@db.internal:6379/0"
 listen = "127.0.0.1:6432"
 max_rows = 1000
 timeout = "15s"
@@ -998,14 +1160,31 @@ mod tests {
 
     #[test]
     fn init_template_documents_every_engine_scheme() {
-        // `dbshield init` must hand the user a starting point for all three
-        // engines. The postgres line is live; mysql:// and mongodb:// are
-        // commented examples (uncomment + edit to switch engines).
+        // `dbshield init` must hand the user a starting point for all four
+        // engines. The postgres line is live; mysql://, mongodb://, and
+        // redis:// are commented examples (uncomment + edit to switch
+        // engines).
         assert!(INIT_TEMPLATE.contains("postgres://"));
         assert!(INIT_TEMPLATE.contains("mysql://"));
         assert!(
             INIT_TEMPLATE.contains("mongodb://"),
             "init template must document a mongodb:// example (M6 engine-awareness)"
+        );
+        assert!(
+            INIT_TEMPLATE.contains("redis://"),
+            "init template must document a redis:// example (Redis engine scaffolding)"
+        );
+        assert!(
+            INIT_TEMPLATE.contains("rediss://"),
+            "init template must document rediss:// for TLS"
+        );
+        assert!(
+            INIT_TEMPLATE.contains("ACL SETUSER"),
+            "init template must document the read-only ACL recipe for the upstream user"
+        );
+        assert!(
+            INIT_TEMPLATE.contains(crate::redis::proxy::preflight::READ_ONLY_ACL_RECIPE),
+            "init template ACL recipe drifted from READ_ONLY_ACL_RECIPE"
         );
     }
 
@@ -1171,6 +1350,49 @@ mod tests {
         assert!(parse_upstream_url("mongodb://u:p@h").is_err());
         let (_, cfg) = parse_upstream_url("mongodb://u:p%40ss@h/app").unwrap();
         assert_eq!(cfg.password, "p@ss");
+    }
+
+    #[test]
+    fn parses_redis_url() {
+        let (engine, cfg) = parse_upstream_url("redis://shield:pw@db.example.com:6380/2").unwrap();
+        assert_eq!(engine, Engine::Redis);
+        assert_eq!(cfg.host, "db.example.com");
+        assert_eq!(cfg.port, 6380);
+        assert_eq!(cfg.user, "shield");
+        assert_eq!(cfg.password, "pw");
+        assert_eq!(cfg.database, "2");
+        assert_eq!(cfg.sslmode, SslMode::Disable);
+    }
+
+    #[test]
+    fn redis_url_defaults() {
+        let (_, cfg) = parse_upstream_url("redis://localhost").unwrap();
+        assert_eq!(cfg.port, 6379);
+        assert_eq!(cfg.user, "default");
+        assert_eq!(cfg.password, "");
+        assert_eq!(cfg.database, "0");
+    }
+
+    #[test]
+    fn rediss_scheme_requires_tls() {
+        // Valid: rediss:// with default or stricter modes
+        let (_, cfg) = parse_upstream_url("rediss://u:p@host/0").unwrap();
+        assert_eq!(cfg.sslmode, SslMode::Require);
+        let (_, cfg) = parse_upstream_url("redis://u:p@host/0?tls=true").unwrap();
+        assert_eq!(cfg.sslmode, SslMode::Require);
+        let (_, cfg) = parse_upstream_url("rediss://u:p@host/0?sslmode=verify-full").unwrap();
+        assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+
+        // Invalid: rediss:// with query params trying to downgrade TLS
+        assert!(parse_upstream_url("rediss://u:p@host/0?tls=false").is_err());
+        assert!(parse_upstream_url("rediss://u:p@host/0?sslmode=disable").is_err());
+        assert!(parse_upstream_url("rediss://u:p@host/0?sslmode=prefer").is_err());
+    }
+
+    #[test]
+    fn redis_url_rejects_bad_db_index() {
+        assert!(parse_upstream_url("redis://h/xyz").is_err());
+        assert!(parse_upstream_url("redis://h/16").is_err());
     }
 
     #[test]

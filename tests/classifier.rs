@@ -23,6 +23,7 @@ fn settings() -> Settings {
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
         masks: vec![],
+        redis_masks: vec![],
         audit_path: "/dev/null".into(),
         allow_copy_to: false,
         layer1_enforce: true,

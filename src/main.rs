@@ -43,6 +43,7 @@ async fn run(args: RunArgs) -> Result<()> {
         config::Engine::Postgres => "postgres",
         config::Engine::MySql => "mysql",
         config::Engine::MongoDb => "mongodb",
+        config::Engine::Redis => "redis",
     };
 
     print_banner(&settings);
@@ -90,6 +91,12 @@ async fn run(args: RunArgs) -> Result<()> {
         }
         config::Engine::MongoDb => {
             let proxy = dbshield::mongo::proxy::Proxy::bind(settings, audit).await?;
+            let addr = proxy.local_addr()?;
+            print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
+            proxy.run_until(db_shutdown).await
+        }
+        config::Engine::Redis => {
+            let proxy = dbshield::redis::proxy::Proxy::bind(settings, audit).await?;
             let addr = proxy.local_addr()?;
             print_agent_url(scheme, listen.ip(), addr.port(), &dbname);
             proxy.run_until(db_shutdown).await
@@ -162,16 +169,29 @@ fn print_banner(settings: &config::Settings) {
         "  policy       read-only (3 layers), row cap {}, timeout {:?}",
         settings.max_rows, settings.timeout
     );
-    if settings.deny_tables.is_empty() {
-        println!("  deny-tables  (none)");
+    // Redis keys are a flat namespace, not schema.table, so the deny list is
+    // labeled "deny-keys" there; every other engine keeps "deny-tables".
+    let deny_label = if settings.engine == config::Engine::Redis {
+        "deny-keys"
     } else {
-        println!("  deny-tables  {}", settings.deny_tables.join(", "));
+        "deny-tables"
+    };
+    if settings.deny_tables.is_empty() {
+        println!("  {deny_label:<12} (none)");
+    } else {
+        println!("  {deny_label:<12} {}", settings.deny_tables.join(", "));
     }
-    if settings.masks.is_empty() {
+    // Redis masking rules live in `redis_masks` (its own key-glob/field rule
+    // type); every other engine uses the shared `masks` (MaskRule).
+    let mask_rules: Vec<String> = if settings.engine == config::Engine::Redis {
+        settings.redis_masks.iter().map(|m| m.display()).collect()
+    } else {
+        settings.masks.iter().map(|m| m.display()).collect()
+    };
+    if mask_rules.is_empty() {
         println!("  masking      (none)");
     } else {
-        let rules: Vec<String> = settings.masks.iter().map(|m| m.display()).collect();
-        println!("  masking      {}", rules.join(", "));
+        println!("  masking      {}", mask_rules.join(", "));
     }
     println!(
         "  copy-to      {}",
@@ -306,6 +326,28 @@ async fn check(args: CheckArgs) -> Result<()> {
             } else {
                 println!("✓ view catalog snapshotted");
             }
+            println!("all checks passed");
+            Ok(())
+        }
+        config::Engine::Redis => {
+            println!(
+                "connecting to {}:{}/db{} as {} ...",
+                cfg.host, cfg.port, cfg.database, cfg.user
+            );
+            let snapshot = dbshield::redis::proxy::preflight::snapshot(
+                &cfg,
+                std::time::Duration::from_secs(15),
+            )
+            .await
+            .context("Redis preflight failed")?;
+            println!("✓ connected + authenticated");
+            println!(
+                "✓ server {} (role {}, standalone)",
+                snapshot.version, snapshot.role
+            );
+            println!(
+                "✓ upstream user verified read-only (admin refused, write probes denied, read allowed)"
+            );
             println!("all checks passed");
             Ok(())
         }

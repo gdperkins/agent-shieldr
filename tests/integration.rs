@@ -52,6 +52,7 @@ async fn start_env(mutate: impl FnOnce(&mut Settings)) -> TestEnv {
         timeout: std::time::Duration::from_secs(15),
         deny_tables: vec![],
         masks: vec![],
+        redis_masks: vec![],
         audit_path: audit_path.clone(),
         allow_copy_to: false,
         layer1_enforce: true,

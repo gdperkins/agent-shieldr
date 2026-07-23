@@ -889,6 +889,272 @@ rule (§17): when genuinely ambiguous, choose the more restrictive option.
 deny-collections, field masking, and result caps across PostgreSQL,
 MySQL/MariaDB, and MongoDB, behind one binary, config, and audit log.**
 
+## Redis engine (M1–M6)
+
+The fourth engine, built as one continuous plan under the same M1→M6 gate
+discipline (spec: `docs/superpowers/specs/2026-07-22-redis-engine-design.md`).
+One section because one plan; grouped below.
+
+### Scope and the roadmap reversal
+
+- **The 2026-07-14 survey's deprioritization of Redis is reversed.** The
+  survey's observation — native ACLs (`+@read`) already solve read-only — was
+  true but incomplete: ACLs solve read-only, not deny-keys, masking, result
+  caps, or the audit log, and dbshield's pitch is one uniform read-only tool
+  an agent can be pointed at any of the four databases. The ACL observation
+  survives inverted: a `+@read`-style ACL user is *required* and
+  startup-verified as layer 2 (below). The roadmap bullet now points here.
+- **Tested targets are Redis 7 and 8** (`redis:7-alpine` + `redis:8-alpine` —
+  the ACL-era floor plus current). Valkey, KeyDB, ElastiCache, and Upstash
+  speak the same protocol and are expected-compatible but untested and
+  unpromised; managed-service quirks (restricted `INFO`/`ACL`, RESP proxies)
+  fail closed at preflight. Standalone only: a cluster-enabled upstream
+  (`INFO` `cluster_enabled:1`) is refused — MOVED/ASK redirects can never
+  reach a client through dbshield; Sentinel discovery is out of scope.
+  Replica upstreams are allowed (`role` reported honestly in the proxy-built
+  `HELLO` reply).
+
+### Wire and session model
+
+- **RESP2 only, both sides.** The proxy never sends `HELLO 3` upstream and
+  answers a client's `HELLO 3` with `-NOPROTO` — the standard downgrade path
+  every mainstream client follows to RESP2 (integration-proven with the
+  `redis` crate client). This halves the reply-type surface (no maps/sets/
+  doubles/big numbers/push frames) and structurally eliminates pub/sub push
+  and client-tracking invalidation — the `OP_COMPRESSED`-refusal analog.
+  Inline (non-RESP plaintext) commands are refused.
+- **No new runtime dependency.** RESP2 is five length-/line-delimited types;
+  `src/redis/wire.rs` hand-rolls it (the `postgres-protocol`/`mysql_common`/
+  `bson` analog). Considered and rejected: a `redis`-crate data path (buffers
+  whole replies, violating the raw-frame rule) and the `redis-protocol` crate
+  (a runtime dependency to avoid ~400 lines of trivial framing). The glob
+  matcher is likewise hand-rolled (Redis glob ≠ regex; no crate).
+- **Trust on loopback; `AUTH`/`HELLO`/`RESET`/`QUIT` are proxy-terminated,
+  never relayed.** A client `AUTH` gets `+OK` without comparison or relay
+  (the same trust posture as every engine's client side); `HELLO`/`HELLO 2`
+  gets a proxy-built reply from the preflight snapshot (honest `role`,
+  `proto:2` — never relayed upstream, so no upstream identity/topology
+  leak); `RESET` answers `+RESET` and clears session-local state (db index
+  and the scan registry). Each session opens its own upstream connection and
+  authenticates with the URL credentials.
+- **Proxy-terminated verbs emit NO audit events — recorded stance.**
+  Connect/disconnect events bracket the session and every classified command
+  (relayed or refused) is audited, but `AUTH`/`HELLO`/`RESET`/`QUIT` —
+  including a client's `HELLO 3` attempt — leave no per-command trace. A
+  `HELLO 3` probe is therefore forensically invisible today. If that
+  visibility is ever wanted, these should get their own event kind — they
+  succeed from the client's view, so labeling them `rejected` would be
+  wrong. Two adjacent audit gaps, same honesty: a command whose relay fails
+  mid-reply tears the session down without its `statement` event
+  (forwarded-yet-unlogged), and Redis `statement` events carry no
+  `duration_ms` (PG/MySQL/Mongo populate it) — both candidates for a later
+  audit-polish pass, neither hides a *policy* decision (refusals always
+  audit before any relay).
+- **`rediss://` is a TLS floor, not a hint.** Query parameters that would
+  downgrade it (`tls=false`, `sslmode=disable`/`sslmode=prefer`) are
+  rejected at URL parse — deny-by-default reject, not a silent clamp.
+- **The `timeout` setting is a per-command reply deadline that fails
+  closed.** Redis has no way to cancel an in-flight command (no
+  `maxTimeMS`/`KILL QUERY`/`killCursors` analog), so an overdue reply tears
+  the session down rather than leave an unbounded command owning the
+  connection.
+
+### Preflight (layer 2): behavioral verification by inversion
+
+- **No `ACL GETUSER` output parsing — verification is behavioral.** Parsing
+  was considered during planning and rejected twice over: ACL syntax and
+  default-permission semantics have shifted across Redis versions (a parser
+  is one more thing to drift), and a properly restricted user is not
+  permitted to run `ACL GETUSER` at all (admin-gated) — so the verification
+  *inverts*: an admin command SUCCEEDING is the failure signal. Preflight
+  runs `ACL GETUSER <user>` and `CONFIG GET maxmemory` (both must **fail**;
+  success proves admin privilege → refuse startup), `DEL` and `EXPIRE` of a
+  random 128-bit hex key (both must fail `NOPERM`, or `READONLY` on a
+  replica — two independent `@write`-category probes that are no-ops on a
+  nonexistent key even if they slipped through), and one `GET` of a random
+  key (must **succeed**, proving the read grant works). All five must pass;
+  no opt-out — the MongoDB `connectionStatus`-preflight posture. Behavioral
+  checks hold identically on 7, 8, and managed offerings.
+- **One canonical ACL recipe, drift-guarded.** `READ_ONLY_ACL_RECIPE`
+  (`src/redis/proxy/preflight.rs`) is referenced by every preflight bail
+  message and embedded verbatim in the `init` template and README; a test
+  asserts the template contains the const verbatim, so the documented recipe
+  cannot drift from the one the errors name.
+
+### Classifier (layer 1) and deny-keys
+
+- **Command-name allowlist with per-command key-position specs**; unknown or
+  unlisted commands refuse with `-NOPERM dbshield: …` (the error class SDKs
+  already handle as a normal ACL denial) and audit `rejected`. Notable
+  denies, each with its recorded reason: `KEYS` (O(N) over the keyspace with
+  no per-command timeout to inject; `SCAN` is the strictly better,
+  cap-accountable path — the rejection message says "use SCAN");
+  `SORT`/`SORT_RO` (`BY`/`GET` patterns dereference arbitrary keys — a
+  deny-keys bypass); `DUMP` (opaque serialization bypasses masking);
+  `RANDOMKEY`/`SRANDMEMBER`/`ZRANDMEMBER`/`HRANDFIELD` (uncontrolled
+  key/field disclosure; random sampling defeats deterministic policy);
+  `XREAD` (blocking mode; ranges are covered by `XRANGE`); the `MULTI`
+  family (queues server-side state; read-only MULTI/EXEC is a named
+  follow-up spec); all scripting (`EVAL*`/`FCALL*` — opaque code, the
+  `$where`/JS-deny-walk analog); `OBJECT`/`DEBUG`/`MONITOR`/`CONFIG`/`ACL`/
+  `CLIENT LIST|KILL|…` (introspection/admin); `TOUCH` (mutates access
+  clocks); `GETEX`/`GETDEL` (read-shaped writes); all pub/sub (denied
+  explicitly, and structurally impossible under RESP2 anyway); all writes.
+- **Deny-keys are RAW Redis globs carried in the existing `--deny-table`
+  flag** — `rules::DenyTable` is deliberately NOT reused (unlike the Mongo
+  engine, which shares it): its `schema.table` dot-split would corrupt any
+  glob containing `.`, a perfectly ordinary key character. One hand-rolled
+  matcher (`masks::glob_match`) serves both deny-keys and mask-rule key
+  globs. Matching is db-agnostic — globs apply in every `SELECT`-ed db —
+  and runs on every key argument of every allowed command, plus on `SCAN`
+  discovery replies (existence-hiding, the `listCollections`-filter analog).
+- **The glob matcher is an iterative O(n·m) single-backtrack matcher, not a
+  byte-port of Redis's `stringmatchlen`.** The first implementation was a
+  clean recursive matcher with an exponential worst case (~72 s on a crafted
+  pattern — a DoS on the classify path); the rewrite is iterative with one
+  `*` backtrack point (~209 ns on the same input) and was differential-fuzzed
+  clean over 36.5 M cases.
+- **`MEMORY USAGE` refuses a denied key even with `layer1_enforce = false`.**
+  The `MEMORY`/`COMMAND`/`CLIENT` subcommand families are validated before
+  the test-only layer-1 bypass (their gating is not part of the
+  read-vs-write allowlist that flag exists to toggle), so a denied key's
+  size is never disclosed under any configuration — more restrictive than
+  strictly required; kept.
+
+### Caps
+
+- **Layer A clamps via a per-family option-grammar walk, not token
+  scanning.** `walk_options` knows each command family's option grammar
+  (`MATCH pat`, `COUNT n`, `LIMIT off n`, `WITHSCORES`, `NOVALUES`, …) and
+  steps by declared arity, so a key or pattern argument literally spelled
+  `COUNT`/`LIMIT` can never be misread as an option keyword and rewritten —
+  a real rewrite-corruption bug caught in review and closed with
+  full-args-equality regression tests. Unrecognized or malformed grammars
+  leave the args untouched (Layer B still truncates the reply). Index
+  ranges (`LRANGE`/`ZRANGE`-family) get their stop rewritten to
+  `start + max_rows − 1`; a missing `COUNT` on SCAN defaults to 10
+  server-side and is left alone.
+- **Scan-family option denial (deny-by-default).** The scan family
+  (SCAN/SSCAN/HSCAN/ZSCAN) refuses any option token the proxy doesn't
+  recognize — unknown options are rejected rather than relayed. This closes
+  a masking-bypass where an unrecognized option like `NOSCORES` (Redis 8)
+  changes the reply shape (ZSCAN returns members-only instead of
+  member/score pairs), and the mask engine assumes the documented reply
+  shape.
+- **`COUNT`/`LIMIT` values of `-1` are treated as unbounded and clamped.**
+  For the `ZRANGEBYSCORE`/`ZRANGEBYLEX` `LIMIT` families `-1` legitimately
+  means "all" upstream; for `XRANGE`/`XREVRANGE` `COUNT`, `-1` is an
+  upstream *error* — so the clamp deliberately turns a would-be error reply
+  into a successful capped read. Recorded because it is the one place the
+  proxy is more permissive than the server about a malformed input.
+- **Positional requests are refused, never truncated.**
+  `MGET`/`HMGET`/`SMISMEMBER`/`ZMSCORE` replies map 1:1 to the requested
+  keys/fields/members; naming more than `max_rows` of them refuses at
+  classify time, because a truncated reply would silently misalign values
+  against what was asked for.
+- **Metadata (`Opaque`-shaped) replies are exempt from caps and masks.**
+  Scalar and metadata replies (`TTL`, `HKEYS`, `INFO`, `COMMAND DOCS`, …)
+  relay verbatim; the row cap counts *logical rows* on data-bearing array
+  shapes only — pairs for `HGETALL`/`HSCAN`/`WITHSCORES` (truncation is
+  pair-aligned, never splitting a field/value or member/score pair), keys
+  for `SCAN`, elements otherwise. This is the plan-level sharpening of the
+  spec's "non-positional array replies" wording. Single values
+  (`GET`/`GETRANGE`) are never capped — the cap counts rows, not bytes, on
+  every engine.
+- **`ScanRegistry`: known-cursor policy, per-cursor budget, cursor
+  zeroing.** Per session, fingerprinted by (db, command, key/keyspace): a
+  cursor argument that is neither `0` nor one the proxy itself returned for
+  that fingerprint is refused *without contacting the upstream* (a
+  fabricated cursor would otherwise skip accounting — the Mongo `getMore`
+  known-id policy transplanted); each iteration carries a cumulative
+  `max_rows` budget; on exhaustion the returned cursor is rewritten to `0`,
+  cleanly ending the iteration (SCAN cursors are stateless server-side, so
+  there is no `killCursors` analog to run). The registry is bounded (fixed
+  capacity, oldest evicted); eviction or capacity pressure can only cause a
+  *refusal* of a since-forgotten cursor, never an accounting bypass — the
+  refusal-only failure mode, accepted as restrictive-by-design.
+- **An exactly-exhausted SCAN budget costs one empty round-trip.** When
+  earlier batches consume the budget exactly, the cursor is still returned
+  live; the next `SCAN` is admitted with `remaining = 0`, its batch
+  truncates to empty, and *that* reply carries the zeroed cursor. One wasted
+  round-trip; never an over-delivery.
+- **Volume-vs-count caveat (cap truncation).** Layer B truncation
+  read-and-discards over-cap elements to stay frame-synced, so discarded
+  elements still cross the upstream→proxy link even though the client never
+  sees them (the discard path reuses the same streaming parser as the
+  forward path — one consumer, two sinks). The cap bounds what the client
+  receives, not what the upstream transmits — the same caveat as the Mongo
+  cap, in RESP form. Layer A clamps keep the common cases (explicit ranges,
+  SCAN `COUNT`) from over-fetching at all.
+
+### Masking
+
+- **Mask rules get a Redis-aware parser** (`glob[.field][:strategy]`): the
+  strategy is split off the *last* `:` only when the suffix is a known
+  strategy name (conventional key names contain `:`); then `glob.field`
+  masks a hash field on matching keys and a bare `glob` (or `glob.*`) masks
+  the whole value. Documented caveat: a key glob containing `.` parses as a
+  field rule — write `glob.*` to force whole-value semantics. One
+  sharp-edge note: the known-strategy check is alphabetic-suffix-only, so a
+  typo'd `:bogus2` suffix folds into the glob silently rather than erroring.
+- **Field rules are INERT on `Values`-shaped replies (streams) — pinned by
+  test, not a bug.** `XRANGE`/`XREVRANGE` replies are flat
+  `[id, [field, value, …]]` entry arrays with no per-field attribution in
+  the reply walk, so a hash-field rule (`stream:*.email`) does nothing
+  there; a *whole-value* rule on the stream key masks every bulk string in
+  the entry — over-masking entry IDs and field names along with values
+  (recursive over-mask, ratified fail-closed). The integration probe
+  `stream_field_rule_inert_probe` pins both halves: use whole-value rules
+  for streams.
+- **`HVALS` over-masks.** A key with *any* matching field rule has every
+  `HVALS` value masked (whole-rule-else-first-field-rule) — field names are
+  not present in the reply to attribute against, the `plan_by_name`
+  fail-closed precedent. `HKEYS`/`HEXISTS`/`HSTRLEN` are field-name/metadata
+  reads, not values: unmasked.
+- **`HSCAN` replies are always processed with `Pairs` semantics — NOVALUES
+  is deliberately not sniffed from the request.** An `HSCAN … NOVALUES`
+  reply (field names only) may get odd-position *names* over-masked as if
+  they were values. Sniffing `NOVALUES` out of the raw args to special-case
+  it could be spoofed by a `MATCH` pattern of the same spelling, and
+  under-masking is the failure mode that matters — fail closed.
+- **Other ratified fail-closed masking calls**: field-rule-over-whole-rule
+  precedence per field; a positional anomaly (more reply elements than
+  requested keys/fields — an upstream protocol surprise) suppresses the
+  unattributable element to `NullBulk` rather than forwarding it;
+  `Error` replies pass unmasked (they carry no data value); integer replies
+  for masked values degrade to null bulk (`$-1`), the
+  non-string-degrades-to-null analog. A single-value reply that must be
+  masked but exceeds the 16 MiB buffered-read cap tears the session down —
+  a value that cannot be masked is never forwarded.
+- **Masking is output-only — the oracle limitation, as on every engine.**
+  Predicate/membership reads against masked values (`SISMEMBER`, `ZSCORE`,
+  `ZRANK`, `LPOS`, `BITCOUNT`-derived reads) remain possible for allowed
+  keys, the same documented limitation as filtering on a masked column in
+  the SQL engines.
+
+### Dependencies and testing
+
+- **Runtime: none added.** Dev-dependencies: `redis` 1.4.1 (`tokio-comp`) as
+  the integration-test client only — the
+  `tokio-postgres`/`mysql_async`/`mongodb` analog, never on the data path —
+  plus testcontainers images `redis:7-alpine` and `redis:8-alpine`, pinned
+  and pre-pulled. During M5 testing the crate's
+  `StreamId::from_array_value` was found to double-consume via `first_mut`
+  (verified against vendored source); the stream tests work around it by
+  walking raw `redis::Value` replies instead — a candidate for an upstream
+  report, no effect on dbshield's own code.
+- **The full five-database CI matrix** runs both Redis images through
+  `cargo test --test classifier_redis` and `--test integration_redis`
+  alongside the PG/MySQL/MariaDB/Mongo suites (wired into
+  `.github/workflows/ci.yml` in this final milestone — the plan had left CI
+  untouched; caught in the docs audit); the musl static build includes the
+  Redis engine with no C-toolchain impact (the engine adds no runtime
+  dependency at all).
+
+**Redis parity project complete (M1–M6). dbshield now enforces read-only,
+deny-keys, masking, and result caps across PostgreSQL, MySQL/MariaDB,
+MongoDB, and Redis, behind one binary, config, and audit log.**
+
 ## Roadmap: next database targets (survey, 2026-07-14)
 
 Surveyed candidates for extending engine compatibility. Conclusions recorded
@@ -919,9 +1185,13 @@ these next-engine candidates are unblocked.
   lift of the candidates (TDS framing, NTLM/Kerberos/Entra auth) and
   sqlparser-rs T-SQL coverage is weaker than its MySQL dialect.
 - **Deprioritized:** Redis (native ACLs `+@read` already solve read-only;
-  proxy adds little beyond audit), SQLite/DuckDB (embedded, no wire
-  protocol — a network proxy is the wrong shape), Oracle (proprietary,
-  undocumented protocol).
+  proxy adds little beyond audit) — **reversed 2026-07-22**: ACLs solve
+  read-only but not deny-keys, masking, result caps, or audit, and the
+  pitch is one uniform read-only tool across all four databases; Redis is
+  now the shipped fourth engine — see "Redis engine (M1–M6)" above.
+  SQLite/DuckDB (embedded, no wire protocol — a network proxy is the wrong
+  shape) and Oracle (proprietary, undocumented protocol) remain
+  deprioritized.
 
 ## Dependencies
 

@@ -10,15 +10,18 @@ test-unit:
     cargo test --test classifier
     cargo test --test classifier_mysql
     cargo test --test classifier_mongo
+    cargo test --test classifier_redis
 
 # Integration tests (testcontainers; postgres:16-alpine, bitnamilegacy/pgbouncer,
-# supabase/postgres, mysql:8.0, mariadb:10.6). Docker must run.
+# supabase/postgres, mysql:8.0, mariadb:10.6, mongo:7.0/8.0, redis:7-alpine/8-alpine).
+# Docker must run.
 test-integration:
     cargo test --test integration -- --test-threads=1
     cargo test --test pooler -- --test-threads=1
     cargo test --test supabase_engine -- --test-threads=1
     cargo test --test integration_mysql -- --test-threads=1
     cargo test --test integration_mongo -- --test-threads=1
+    cargo test --test integration_redis -- --test-threads=1
 
 # Formatting + linting gate (matches CI).
 lint:
@@ -52,6 +55,10 @@ demo-mysql:
 # Run the interactive MongoDB demo (needs Docker + mongosh).
 demo-mongo:
     ./scripts/demo-mongo.sh
+
+# Run the interactive Redis demo (needs Docker; uses redis-cli if present, else a dockerized client).
+demo-redis:
+    ./scripts/demo-redis.sh
 
 # Live Supabase smoke test. Needs DBSHIELD_SUPABASE_URL: a SESSION-pooler URL,
 # postgres://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
